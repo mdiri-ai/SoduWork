@@ -675,6 +675,9 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
                                 self.assertEqual(row.pop("target_desktop_id"), "")
                                 self.assertEqual(json.loads(row.pop("source_requirement")),
                                                  expected_source if row["id"] == "schedule-enabled" else {})
+                                # 0093 backfills the reused-conversation fields on old rows.
+                                self.assertEqual(row.pop("session_mode"), "fresh")
+                                self.assertEqual(row.pop("recurring_conversation_id"), "")
                             self.assertEqual(actual, old_schedules)
                             self.assertEqual([dict(row) for row in connection.execute("SELECT * FROM task")],
                                              [{**row, "review_recipient_user_id": None} for row in old_tasks])

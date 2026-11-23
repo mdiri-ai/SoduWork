@@ -194,6 +194,9 @@ _WANT_COLUMNS = {
         ("model_source", "VARCHAR(16) NOT NULL DEFAULT 'managed'"),
         ("device_bound_runner", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("target_desktop_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        # Adopt the reused-conversation fields in legacy databases, matching 0093.
+        ("session_mode", "VARCHAR(16) NOT NULL DEFAULT 'fresh'"),
+        ("recurring_conversation_id", "VARCHAR(180) NOT NULL DEFAULT ''"),
         ("created_by", "VARCHAR(36)"),
         ("time_zone", "VARCHAR(64) NOT NULL DEFAULT 'Asia/Shanghai'"),
         ("required_capabilities", "{json} NOT NULL DEFAULT '[]'"),
