@@ -177,7 +177,7 @@ test('large command results and bridge details never enter transcript markup', (
 });
 
 test('consecutive command groups retain a status line without a remembered expansion', () => {
-  const { tools } = harness();
+  const { tools, renderer } = harness();
   const commands = [1, 2].map(after => unreadableOutput({ id: 'cmd-' + after,
     name: 'bash', state: after === 2 ? 'running' : 'done', args: { command: 'npm test' }, after }));
   const messages = [{ role: 'user', text: 'Check' }, ...[1, 2].map(() => ({
