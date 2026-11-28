@@ -72,12 +72,12 @@ test('third-party MCP names and user command text retain their original spelling
     const tool = { name: 'bash', state: 'done', args: { command: 'node mcp.mjs list ' + server } };
     assert.equal(tools.render(tool).sub, '查看 ' + server + ' 的工具');
   }
-  // Show compact command activity while retaining raw commands in execution records.
+  // Show compact command activity with its content; raw commands stay in execution records.
   const tool = { name: 'bash', state: 'done', args: { command: 'echo soduwork' } };
   const plain = tools.render(tool);
-  assert.equal(plain.sub, '');
-  assert.equal(plain.body, '');
+  assert.equal(plain.sub, 'echo soduwork');
   assert.equal(plain.summaryOnly, true);
+  assert.match(plain.body, /echo soduwork/);
   assert.equal(tool.args.command, 'echo soduwork');
   assert.equal(tools.render({ name: 'bash', state: 'done', args: { command: 'node mcp.mjs list soduwork-plugin' } }).sub, '读取本轮连接器工具');
 });

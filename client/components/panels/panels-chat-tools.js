@@ -279,12 +279,13 @@
     const summary = batchSummary(items);
     const id = String(key || (items[0] && items[0].id) || 'batch');
     let detail = summary.detail;
-    if (summary.commandsOnly || summary.errors) {
+    if (summary.errors) {
       /* 失败统一在后面标识，与纯命令组一致。 */
-      detail = summary.errors ? '失败了 ' + summary.errors + ' 次' : '';
+      detail = '失败了 ' + summary.errors + ' 次';
     }
     const detailHtml = detail ? '<span class="ntool-batch-detail">' + esc(detail) + '</span>' : '';
-    const rows = typeof itemHtml === 'function' ? items.map(itemHtml).join('') : '';
+    // 折叠的组只渲染摘要行，展开时才挂每条命令，避免命令文本进入折叠快照。
+    const rows = typeof itemHtml === 'function' && open ? items.map(itemHtml).join('') : '';
     return '<div class="ntool-batch ' + summary.state + (open ? ' open' : '') +
       '" data-tool-node="batch:' + esc(id) + '">' +
       '<button class="ntool-batch-head" type="button" data-tool-group="' + esc(id) +
@@ -294,7 +295,7 @@
           detailHtml + '</span>' +
         (summary.total > 0 ? '<span class="ntool-batch-count">' + summary.total + ' 个项目</span>' : '') +
         '<svg class="ntool-batch-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>' +
-      '</button><div class="ntool-batch-body">' + rows + '</div></div>';
+      '</button>' + (rows ? '<div class="ntool-batch-body">' + rows + '</div>' : '') + '</div>';
   }
   const MCP_SAY = Object.freeze({
     task_options: '查看执行机和流程',
@@ -422,7 +423,7 @@
       const stdin = t.name === 'write_stdin';
       return {
         title: !done ? (stdin ? '输入' : '执行中')
-          : (t.isError || /^(?:error|failed)$/i.test(t.state) ? (stdin ? '输入失败' : '执行失败') : (stdin ? '输入了' : '执行了')),
+          : (t.isError || /^(?:error|failed|cancelled)$/i.test(t.state) ? (stdin ? '输入失败' : '执行失败') : (stdin ? '输入了' : '执行了')),
         sub: raw ? (raw.length > 40 ? raw.slice(0, 40) + '…' : raw) : '',
         commandOnly: true, summaryOnly: true, recordAvailable: finishedCommand(t), tip: '',
         get body() { const cmd = String(t.args?.command || t.args?.cmd || t.args?.chars || ''); return (cmd ? '<div data-user-content>' + esc(cmd) + '</div>' : '') + uiOutput(t.result, done ? '（没有输出）' : '（还没有输出）'); },
