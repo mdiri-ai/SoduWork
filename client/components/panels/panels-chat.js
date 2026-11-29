@@ -180,8 +180,13 @@
   // An archive/runtime open must always reach a terminal UI state.  The
   // underlying SDK is third-party code and may leave a Promise pending when a
   // model adapter or extension stalls; without this guard the opening skeleton
-  // remained on screen forever.
-  const OPEN_TIMEOUT_MS = 30000;
+  // remained on screen forever.  This renderer watchdog is a last resort for a
+  // silent bridge, so it must stay above the main-process open budget
+  // (OPEN_TIMEOUT_MS in main/pi-session/ipc.js): a cold first open may
+  // legitimately need the whole main-process budget (for example a model
+  // adapter warming up right after client start), and the main process's own
+  // timeout result should arrive first and carry the authoritative reason.
+  const OPEN_TIMEOUT_MS = 60000;
   let _submitTail = Promise.resolve();
   let _model = null;
   let _composerControls = null;
