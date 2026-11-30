@@ -17,7 +17,8 @@ async function withPlatform(value, fn) {
   }
 }
 
-function fixture(platform = 'win32', arch = 'x64', name = 'SoduWork-1.2.11-Setup.exe') {
+function fixture(platform = 'win32', arch = 'x64', name = 'SoduWork-1.2.11-Setup.exe',
+                 url = '/api/v1/client-updates/artifacts/12345678-1234-4234-8234-123456789abc') {
   const pair = crypto.generateKeyPairSync('ed25519');
   const keyId = 'smoke-key';
   const manifest = {
@@ -27,7 +28,7 @@ function fixture(platform = 'win32', arch = 'x64', name = 'SoduWork-1.2.11-Setup
     artifact: {
       name, size: 2 * 1024 * 1024,
       sha256: 'a'.repeat(64),
-      url: '/api/v1/client-updates/artifacts/12345678-1234-4234-8234-123456789abc',
+      url,
     },
     mandatory: false, minVersion: '', notes: '安全升级',
     publishedAt: '2026-08-12T08:00:00Z', keyId,
@@ -60,6 +61,43 @@ test('signed canonical manifest verifies and any mutation fails', async () => {
   changed.artifact.size += 1;
   await withPlatform('win32', async () => {
     assert.throws(() => contract.validateManifest(changed, trust), /签名校验失败/);
+  });
+});
+
+test('absolute http(s) installer addresses verify and other shapes fail closed', async () => {
+  // A mirror fixed at publish time signs exactly like the Hub endpoint.
+  const httpMirror = fixture('win32', 'x64', 'SoduWork-1.2.11-Setup.exe',
+    'http://mirror.example.com:9000/pkg/SoduWork-1.2.11-Setup.exe');
+  await withPlatform('win32', async () => {
+    assert.equal(contract.validateManifest(httpMirror.manifest, httpMirror.trust), httpMirror.manifest);
+  });
+  const httpsMirror = fixture('win32', 'x64', 'SoduWork-1.2.11-Setup.exe',
+    'https://mirror.example.com/pkg/SoduWork-1.2.11-Setup.exe');
+  await withPlatform('win32', async () => {
+    assert.equal(contract.validateManifest(httpsMirror.manifest, httpsMirror.trust), httpsMirror.manifest);
+  });
+  // Any other scheme, a protocol-relative address or a corrupted Hub path fails.
+  for (const bad of ['ftp://mirror.example.com/a.exe', '//mirror.example.com/a.exe',
+    '/api/v1/client-updates/artifacts/not-a-uuid']) {
+    const broken = fixture('win32', 'x64', 'SoduWork-1.2.11-Setup.exe', bad);
+    await withPlatform('win32', async () => {
+      assert.throws(() => contract.validateManifest(broken.manifest, broken.trust), /安装包地址无效/);
+    });
+  }
+  const tooLong = fixture('win32', 'x64', 'SoduWork-1.2.11-Setup.exe',
+    'https://mirror.example.com/' + 'a'.repeat(2048));
+  await withPlatform('win32', async () => {
+    assert.throws(() => contract.validateManifest(tooLong.manifest, tooLong.trust), /安装包地址无效/);
+  });
+});
+
+test('mutating the download address after signing breaks the signature', async () => {
+  const { manifest, trust } = fixture('win32', 'x64', 'SoduWork-1.2.11-Setup.exe',
+    'http://mirror.example.com/pkg/SoduWork-1.2.11-Setup.exe');
+  const swapped = structuredClone(manifest);
+  swapped.artifact.url = '/api/v1/client-updates/artifacts/12345678-1234-4234-8234-123456789abc';
+  await withPlatform('win32', async () => {
+    assert.throws(() => contract.validateManifest(swapped, trust), /签名校验失败/);
   });
 });
 

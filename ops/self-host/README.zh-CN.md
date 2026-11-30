@@ -76,13 +76,13 @@ python3 ops/self-host/deploy.py up --no-build
 
 ## 团队访问与执行环境
 
-Hub 与 PostgreSQL 默认都不会裸露在局域网：Hub 仅映射 `127.0.0.1`，PostgreSQL 不映射主机端口。需要团队使用时，在这台服务器配置自己的 HTTPS 反向代理，将其转发到 `127.0.0.1:18989`，支持 WebSocket 和长时间流式响应。首次初始化时设置公开地址：
+Hub 会将所选主机端口（默认 18989）映射到所有网卡，PostgreSQL 不映射主机端口。HTTP 明文传输凭据——请用系统防火墙限制访问，或在前面配置自己的 HTTPS 反向代理转发到 `127.0.0.1:18989`，支持 WebSocket 和长时间流式响应。首次初始化时设置公开地址：
 
 ```sh
 python3 ops/self-host/deploy.py up --public-url https://work.example.com
 ```
 
-`example.com` 是占位地址，必须换成自己的域名。已有实例在停止后修改私有 `deployment.json` 的 `publicUrl`，再运行 `up --no-build`。域名必须为 HTTPS 源地址，不带 `/api`、账号或查询参数。脚本不申请证书、不修改 DNS 或系统防火墙；反向代理上线后仍需验证自己的 HTTPS 登录、文件上传、WebSocket 与流式对话。
+`example.com` 是占位地址，必须换成自己的地址。已有实例在停止后修改私有 `deployment.json` 的 `publicUrl`，再运行 `up --no-build`。源地址为 HTTP(S) 均可，不带 `/api`、账号或查询参数。脚本不申请证书、不修改 DNS 或系统防火墙；配置好访问方式后仍需验证登录、文件上传、WebSocket 与流式对话。
 
 桌面客户端连接这个 Hub 地址并登录。模型与连接器使用用户自己的合法授权；仓库不提供服务密钥。默认不在管理容器内自动执行 Agent，云端任务应在管理端登记独立 Runner，本地任务由客户端的 Runner 处理。这样管理服务不会自动获得宿主机 Docker socket 或 SSH 凭据。容器内以普通用户运行，不挂载 Docker socket。
 
