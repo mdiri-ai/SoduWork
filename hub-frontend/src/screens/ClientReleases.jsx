@@ -268,9 +268,12 @@ export default function ClientReleases() {
                 <span className="cr-platform">
                   <i className="cr-mark" data-platform={row.platform}>{plat.mark}</i>{plat.label}<small className="cr-arch">{row.arch}</small>
                 </span>
-                <span className="cr-artifact" title={row.artifactName}>
+                <span className="cr-artifact" title={row.downloadUrl || row.artifactName}>
                   <b>{row.artifactName}</b>
                   <small>{fmtSize(row.artifactSize)}</small>
+                  {row.downloadUrl
+                    ? <small className="cr-mirror">{row.downloadUrl}</small>
+                    : <small className="cr-mirror cr-mirror-hub">{tx("本服务器下载")}</small>}
                 </span>
                 <span className="cr-sha" title={row.sha256}>{String(row.sha256 || '').slice(0, 10) || '—'}</span>
                 <span className="cr-state">
@@ -424,6 +427,7 @@ function UploadModal({ onClose, onDone }) {
   useLocale()
   const installerRef = useRef(null)
   const [channel, setChannel] = useState('')
+  const [downloadUrl, setDownloadUrl] = useState('')
   const [installerName, setInstallerName] = useState('')
   const [busy, setBusy] = useState(false)
   const controller = useRef(null)
@@ -437,6 +441,10 @@ function UploadModal({ onClose, onDone }) {
   async function submit() {
     const installer = installerRef.current && installerRef.current.files[0]
     if (!installer) { setError(tx("请选择安装包文件")); return }
+    const mirror = downloadUrl.trim()
+    if (mirror && !/^https?:\/\//i.test(mirror)) {
+      setError(tx("下载地址必须是 http(s) 链接")); return
+    }
     if (controller.current) return
     const transfer = new AbortController()
     controller.current = transfer
@@ -446,6 +454,7 @@ function UploadModal({ onClose, onDone }) {
     try {
       const data = await api.uploadClientRelease(installer, {
         channel,
+        downloadUrl: mirror,
         signal: transfer.signal, onProgress: (loaded, total, sent) => {
           if (controller.current === transfer) setProgress({ loaded, total, sent })
         },
@@ -465,7 +474,7 @@ function UploadModal({ onClose, onDone }) {
     setBusy(false)
   }
 
-  return <Modal dirty={!busy && Boolean(channel || installerName)} title={tx("上传客户端发布")} icon="send" busy={busy} onClose={onClose}
+  return <Modal dirty={!busy && Boolean(channel || installerName || downloadUrl)} title={tx("上传客户端发布")} icon="send" busy={busy} onClose={onClose}
     foot={dismiss => <>
       <button className="btn btn-ghost" disabled={busy && progress.sent} onClick={() => busy ? controller.current?.abort() : dismiss()}>
         {busy ? tx("取消上传") : tx("取消")}
@@ -484,6 +493,14 @@ function UploadModal({ onClose, onDone }) {
           <option value="beta">Beta</option>
         </select>
         {channel === 'beta' && <small>{tx("选择 beta 通道不会更改安装包版本；无 beta 后缀的包仅供手动安装。")}</small>}
+      </label>
+      <label className="cr-file-field">
+        <span>{tx("下载地址")}</span>
+        <input type="text" spellCheck={false} disabled={busy} value={downloadUrl}
+          className="cr-url-input" inputMode="url" autoComplete="off"
+          placeholder="https://mirror.example.com/SoduWork-1.2.3-Setup.exe"
+          onChange={(e) => setDownloadUrl(e.target.value)} />
+        <small>{tx("选填。填写后客户端从该地址下载安装包，不占用本服务器带宽；留空则由本服务器提供下载。地址会先写入签名清单再签名，随版本固定，改动需发布新版本。")}</small>
       </label>
       <label className="cr-file-field cr-file-picker">
         <Icon name="file" aria-hidden="true" />
