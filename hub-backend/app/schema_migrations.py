@@ -95,7 +95,12 @@ def _database_state(connection) -> tuple[Literal["empty", "legacy", "versioned"]
     )
 
 
-def _validate_legacy_schema(connection, metadata) -> None:
+def _validate_schema_matches_metadata(connection, metadata, *, context: str) -> None:
+    """Compare the physical schema with the ORM metadata and fail on drift.
+
+    Only tables and columns are compared; types and constraints stay the
+    migration's responsibility so normal dialect differences never trip it.
+    """
     inspector = inspect(connection)
     actual_tables = set(inspector.get_table_names())
     problems: list[str] = []
@@ -108,7 +113,12 @@ def _validate_legacy_schema(connection, metadata) -> None:
         if missing:
             problems.append(f"{table.name} missing columns: {', '.join(missing)}")
     if problems:
-        raise SchemaMigrationError("Legacy database adoption failed: " + "; ".join(problems[:20]))
+        raise SchemaMigrationError(context + ": " + "; ".join(problems[:20]))
+
+
+def _validate_legacy_schema(connection, metadata) -> None:
+    _validate_schema_matches_metadata(
+        connection, metadata, context="Legacy database adoption failed")
 
 
 async def migrate_database(
@@ -156,6 +166,18 @@ async def migrate_database(
         await asyncio.to_thread(_stamp_adopted_schema)
 
     await asyncio.to_thread(_upgrade_head)
+
+    # Versioned databases skip reconciliation by design ("all later changes
+    # require revisions"), but a version marker alone cannot prove the physical
+    # schema still matches the current ORM. An older checkout may have stamped a
+    # database after running superseded revision bodies whose files were later
+    # amended, so columns adopted into an already-applied revision never replay.
+    # Validate the complete metadata after reaching head so such drift fails
+    # startup with the exact missing object instead of surfacing as per-route
+    # 500s once the API serves traffic.
+    async with engine.begin() as connection:
+        await connection.run_sync(lambda conn: _validate_schema_matches_metadata(
+            conn, metadata, context="Database schema drifted from the current ORM"))
 
     async with engine.begin() as connection:
         final_state, final_revision = await connection.run_sync(_database_state)
