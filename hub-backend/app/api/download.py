@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import select
 
 from ..config import get_settings
@@ -39,6 +39,19 @@ _LINUX_FORMAT_SUFFIXES = (("deb", ".deb"), ("rpm", ".rpm"), ("tar.gz", ".tar.gz"
 def _public_channel() -> str:
     import os
     return os.environ.get("SODUWORK_PUBLIC_DOWNLOAD_CHANNEL", "stable")
+
+
+def _trusted_redirect_url(row) -> str:
+    """Return the row's registered mirror URL when it is a safe absolute http(s) link.
+
+    Registered mirror links keep installer traffic off the Hub host; local artifacts
+    remain the fallback for releases without one. Anything other than an absolute
+    http(s) URL stays on the local file path.
+    """
+    url = str(getattr(row, "download_url", "") or "").strip()
+    if url.lower().startswith(("http://", "https://")):
+        return url
+    return ""
 
 
 def _linux_format(artifact_name: str) -> str:
@@ -135,6 +148,9 @@ async def client_release_download(release_id: str, session=Depends(get_session))
         client_contract.assert_trusted_release(row)
     except client_contract.UpdateContractError as exc:
         raise HTTPException(status_code=503, detail="安装包签名不可用") from exc
+    mirror = _trusted_redirect_url(row)
+    if mirror:
+        return RedirectResponse(mirror, status_code=302)
     path = await _verified_row_async(row)
     if path is None:
         raise HTTPException(status_code=503, detail="安装包完整性校验失败")
@@ -278,6 +294,21 @@ async def client_info(session=Depends(get_session)):
     back to downloads/. Missing files return available=False rather than an error.
     """
     for row in await _windows_release_rows(session):
+        mirror = _trusted_redirect_url(row)
+        if mirror:
+            # Mirror-backed releases stay listed even when the Hub holds no local copy.
+            size = int(row.artifact_size or 0)
+            return {
+                "available": True,
+                "filename": _DISPLAY_NAME,
+                "artifactFilename": row.artifact_name,
+                "version": row.version,
+                "size": size,
+                "sizeText": f"{size / 1024 / 1024:.1f} MB",
+                "sha256": row.sha256,
+                "updatedAt": (row.created_at.astimezone(timezone.utc).isoformat()
+                              if row.created_at else ""),
+            }
         path = await _verified_row_async(row)
         if path is None:
             continue
@@ -311,6 +342,10 @@ async def client_info(session=Depends(get_session)):
 @router.get("/client")
 async def client_download(session=Depends(get_session)):
     for row in await _windows_release_rows(session):
+        mirror = _trusted_redirect_url(row)
+        if mirror:
+            # Registered mirror links keep installer traffic off the Hub host.
+            return RedirectResponse(mirror, status_code=302)
         path = await _verified_row_async(row)
         if path is None:
             raise HTTPException(status_code=503, detail="安装包不可用，请联系管理员重新发布")
