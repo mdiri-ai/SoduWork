@@ -448,6 +448,10 @@ class ClientRelease(Base):
     sha256: Mapped[str] = mapped_column(String(64))
     signature: Mapped[str] = mapped_column(String(128))
     key_id: Mapped[str] = mapped_column(String(64))
+    # Optional external installer address fixed at publish time. When set, the
+    # signed manifest points devices at this URL instead of the Hub artifact
+    # endpoint, keeping 100MB+ installer traffic off the Hub bandwidth.
+    download_url: Mapped[str] = mapped_column(String(2048), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
     mandatory: Mapped[bool] = mapped_column(Boolean, default=False)
     min_version: Mapped[str] = mapped_column(String(32), default="")
