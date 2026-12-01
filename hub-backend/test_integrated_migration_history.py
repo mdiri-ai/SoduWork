@@ -29,7 +29,7 @@ from app.schema_migrations import (
 
 OLD_MERGE = "0067_merge_release_account_ownership"
 CANONICAL_MERGE = "0067_merge_account_ownership"
-CURRENT_HEAD = "0097_model_advertised_window"
+CURRENT_HEAD = "0099_client_release_download_url"
 
 
 class IntegratedMigrationHistoryTests(unittest.TestCase):
@@ -130,6 +130,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         script = ScriptDirectory.from_config(_config())
         self.assertEqual(script.get_heads(), [CURRENT_HEAD])
         expected = {
+            "0099_client_release_download_url": "0097_model_advertised_window",
             "0095_business_record_source": "0094_review_recipient",
             "0097_model_advertised_window": "0096_usage_chat_source",
             "0096_usage_chat_source": "0095_business_record_source",
