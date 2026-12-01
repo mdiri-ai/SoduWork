@@ -29,7 +29,7 @@ from app.schema_migrations import (
 
 OLD_MERGE = "0067_merge_release_account_ownership"
 CANONICAL_MERGE = "0067_merge_account_ownership"
-CURRENT_HEAD = "0104_plugin_cover_image"
+CURRENT_HEAD = "0105_client_release_download_url"
 
 
 class IntegratedMigrationHistoryTests(unittest.TestCase):
@@ -438,7 +438,8 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         script = ScriptDirectory.from_config(_config())
         self.assertEqual(script.get_heads(), [CURRENT_HEAD])
         expected = {
-            CURRENT_HEAD: "0103_client_inventory",
+            CURRENT_HEAD: "0104_plugin_cover_image",
+            "0104_plugin_cover_image": "0103_client_inventory",
             "0103_client_inventory": "0102_merge_main_release_114",
             "0102_merge_main_release_114": ("0101_attachment_write_order", "0101_mcp_task_create_receipts"),
             '0101_attachment_write_order': "0100_library_purge_attempts",
