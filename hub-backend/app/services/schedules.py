@@ -60,7 +60,6 @@ from .schedule_run_contracts import (
     derive_run_state,
     error_text,
     is_local_model_reference,
-    latest_run_active,
     personal_plugin_spec,
     sanitize_schedule_model_payload,
     schedule_model_source,
@@ -433,6 +432,7 @@ async def execute_one(session: AsyncSession, s, trigger: str = "timer",
     # so manual endpoints return it as a successful no-op, not a dispatch
     # failure; the timer loop ignores the response either way.
     if str(getattr(s, "session_mode", "") or "fresh") == "reuse":
+        from .schedule_run_contracts import latest_run_active
         if await latest_run_active(session, s.id):
             return {"ok": True, "skipped": True,
                     "skipReason": "上一轮自动化仍在执行，本次已跳过",
