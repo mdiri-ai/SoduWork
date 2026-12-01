@@ -6,15 +6,14 @@ release artifacts before download.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timezone
 from pathlib import Path
-import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import select
 
-from ..config import get_settings
 from ..deps import get_session
 from ..models import ClientRelease
 from ..services import client_updates as client_contract
