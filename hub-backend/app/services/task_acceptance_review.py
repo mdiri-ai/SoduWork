@@ -107,7 +107,15 @@ async def context(session, client, tid):
         bundle = {"filename": delivery_bundle.archive_filename(task.title), "artifactVersionId": artifact.id,
                   "attachmentIds": [row.id for row in selected], "fileCount": len(selected)}
     timeline = await requirement_timeline.packet(session, client, task)
-    return {"task": await tasks.task_to_api_live(session, task) if execution else requirement_review_access.review_summary(task),
+    saved = dict(dict(request.context or {}).get("aiAcceptanceReports") or {}).get(actor.id) if request else None
+    previous = None
+    if (allowed and saved and saved.get("artifactVersionId") == artifact.id
+            and saved.get("requirementVersion") == task.requirement_version
+            and saved.get("requirementTimelineRevision") == timeline["revision"]
+            and saved.get("report", {}).get("verdict") == "defer"):
+        previous = saved["report"]
+    return {"supportsDeferredAcceptance": True, "previousAcceptanceReport": previous,
+            "task": await tasks.task_to_api_live(session, task) if execution else requirement_review_access.review_summary(task),
             "approvalId": request.id if request else "direct:" + task.id,
             "artifactVersionId": artifact.id, "requirementVersion": task.requirement_version,
             "criteria": _criteria(task, request), "evidence": gate.get("evidence") or [],
@@ -128,7 +136,7 @@ def validate_report(body, criteria):
         raise HTTPException(422, "自动验收需要 Agent 实际核验后的逐项报告，不能仅按附件存在批准")
     verdict, summary = report.get("verdict"), report.get("summary")
     checks = report.get("checks")
-    if verdict not in {"approve", "reject"} or not isinstance(summary, str) or not summary.strip() or len(summary) > 4000:
+    if verdict not in {"approve", "reject", "defer"} or not isinstance(summary, str) or not summary.strip() or len(summary) > 4000:
         raise HTTPException(422, "验收报告缺少有效结论或复核摘要")
     if not criteria:
         raise HTTPException(422, "需求尚未填写验收标准，请先补充标准或改用人工验收")
@@ -142,7 +150,7 @@ def validate_report(body, criteria):
             raise HTTPException(422, "验收报告检查项格式不正确")
         item = labels.get(str(check.get("criterion") or ""))
         evidence = check.get("evidence")
-        if not item or item["id"] in seen or check.get("result") not in {"pass", "fail"}:
+        if not item or item["id"] in seen or check.get("result") not in {"pass", "fail", "blocked"}:
             raise HTTPException(422, "验收报告包含重复、未知标准或无效判断")
         if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 8000:
             raise HTTPException(422, "每项验收结论都必须附上实际核验依据")
@@ -150,7 +158,9 @@ def validate_report(body, criteria):
         normalized.append({"criterion": item["id"], "label": item["label"],
                            "result": check["result"], "evidence": evidence.strip()})
     failed = any(item["result"] == "fail" for item in normalized)
-    if (verdict == "approve") == failed:
+    blocked = any(item["result"] == "blocked" for item in normalized)
+    expected = "reject" if failed else "defer" if blocked else "approve"
+    if verdict != expected:
         raise HTTPException(422, "验收总论与逐项核验结果不一致")
     return {"verdict": verdict, "summary": summary.strip(), "checks": normalized}
 
@@ -201,6 +211,8 @@ async def _apply(session, client, tid, body):
                     "closed": request.status == "approved" and bool(task.reviewed_at) and task.status == "done"}
         if request.status != "pending":
             raise HTTPException(409, "这项验收已由其他人处理，请刷新")
+    if report["verdict"] == "defer" and not body.get("requirementTimelineRevision"):
+        raise HTTPException(422, "暂缓验收需要完整的需求修改版本，请刷新后重试")
     if "requirementTimelineRevision" in body:
         from . import requirement_timeline
         await requirement_timeline.verify(session, client, task, body["requirementTimelineRevision"])
@@ -214,8 +226,23 @@ async def _apply(session, client, tid, body):
     reports = dict(dict(request.context or {}).get("aiAcceptanceReports") or {})
     reports[actor.id] = {"report": report, "execution": origin,
                          "sourceApprovalId": body.get("approvalId"),
-                         "requirementVersion": task.requirement_version, "artifactVersionId": artifact.id}
+                         "requirementVersion": task.requirement_version, "artifactVersionId": artifact.id,
+                         "requirementTimelineRevision": body.get("requirementTimelineRevision")}
     request.context = {**dict(request.context or {}), "aiAcceptanceReports": reports}
+    if report["verdict"] == "defer":
+        # Save evidence without casting an approval vote or authorizing executor rework.
+        task_events.record(session, tid, "artifact.acceptance_deferred", {
+            "by": who, "requestId": request.id, "versionId": artifact.id,
+            "requirementVersion": task.requirement_version, "report": report}, actor=who)
+        await audit.log(session, actor, "task.artifact_acceptance_deferred", "task", tid,
+                        task.title, {"requestId": request.id})
+        await session.commit()
+        api = await tasks.task_to_api_live(session, task)
+        await task_access.publish_task(session, task, "task.updated", api)
+        return {"ok": True, "verdict": "deferred", "closed": False, "rework": None,
+                "request": release_control.request_api(request),
+                "task": api if await task_access.can_view(session, client, task)
+                else requirement_review_access.review_summary(task)}
     note = "AI 验收：" + report["summary"][:600]
     failures = [item for item in report["checks"] if item["result"] == "fail"]
     if failures:

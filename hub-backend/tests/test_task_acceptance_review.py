@@ -440,6 +440,71 @@ class AcceptanceReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.context())['attachmentIds'],['legacy-fixed'])
 
 
+    async def deferred_body(self):
+        body = self.body()
+        body["requirementTimelineRevision"] = (await self.context())["requirementTimelineRevision"]
+        body["report"]["verdict"] = "defer"
+        body["report"]["checks"][1].update(result="blocked", evidence="Preview unavailable; start the preview service")
+        return body
+
+    async def test_defer_persists_without_vote_or_rework_and_can_resume(self):
+        body = await self.deferred_body()
+        result = await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(result["verdict"], "deferred")
+        self.assertFalse(result["closed"])
+        self.assertIsNone(result["rework"])
+        self.assertEqual(self.request.status, "pending")
+        self.assertIsNone(self.task.reviewed_at)
+        self.assertFalse((self.task.work_routing or {}).get("reworkPending"))
+        self.assertEqual(list((await self.session.execute(select(am.ApprovalDecision))).scalars()), [])
+        context = await self.context()
+        self.assertTrue(context["canDecide"])
+        self.assertEqual(context["previousAcceptanceReport"]["checks"][1]["result"], "blocked")
+        result = await api.auto_review_task_artifact(self.task.id, self.body(), self.client, self.session)
+        self.assertEqual(result["verdict"], "approved")
+        self.assertIsNone((await self.context())["previousAcceptanceReport"])
+
+    async def test_defer_cannot_hide_real_failure(self):
+        body = await self.deferred_body()
+        body["report"]["checks"][0]["result"] = "fail"
+        with self.assertRaises(HTTPException) as caught:
+            await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(caught.exception.status_code, 422)
+        body["report"]["verdict"] = "reject"
+        result = await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertTrue(result["rework"]["waitingForExecutor"])
+
+    async def test_blocked_check_cannot_approve(self):
+        body = await self.deferred_body()
+        body["report"]["verdict"] = "approve"
+        with self.assertRaises(HTTPException) as caught:
+            await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(caught.exception.status_code, 422)
+
+    async def test_defer_requires_current_timeline(self):
+        body = await self.deferred_body()
+        body.pop("requirementTimelineRevision")
+        with self.assertRaises(HTTPException) as caught:
+            await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(caught.exception.status_code, 422)
+        body["requirementTimelineRevision"] = "0" * 64
+        with self.assertRaises(HTTPException) as caught:
+            await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(caught.exception.status_code, 409)
+
+    async def test_deferred_evidence_not_reused_after_requirement_change(self):
+        await api.auto_review_task_artifact(self.task.id, await self.deferred_body(), self.client, self.session)
+        self.task.requirement_version += 1
+        await self.session.commit()
+        self.assertIsNone((await self.context())["previousAcceptanceReport"])
+
+    async def test_defer_still_requires_reviewer_permission(self):
+        body = await self.deferred_body()
+        with patch("app.services.task_acceptance_review._allowed", new_callable=AsyncMock, return_value=False):
+            with self.assertRaises(HTTPException) as caught:
+                await api.auto_review_task_artifact(self.task.id, body, self.client, self.session)
+        self.assertEqual(caught.exception.status_code, 403)
+
 class DeliveryCategoryApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_windows_paths_keep_explicit_delivery_categories(self):
         import io
