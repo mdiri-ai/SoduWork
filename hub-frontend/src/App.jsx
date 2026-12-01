@@ -48,6 +48,23 @@ function rememberScreen(id) {
 const screenHash = id => '#/' + id
 const adminHash = hash => hash.startsWith('#/')
 
+// The public homepage must stay reachable without logging out. `?view=public`
+// forces the public landing even when a localStorage token is present, and the
+// parameter is removed once the account moves back into the console.
+const publicHomeHref = '/?view=public'
+function wantsPublicView() {
+  try { return new URLSearchParams(window.location.search).get('view') === 'public' } catch { return false }
+}
+function clearPublicView() {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    if (!params.has('view')) return
+    params.delete('view')
+    const rest = params.toString()
+    window.history.replaceState(window.history.state, '', window.location.pathname + (rest ? '?' + rest : '') + window.location.hash)
+  } catch { /* Keep the current view when history is unavailable. */ }
+}
+
 let SSO_ERROR = ''
 try {
   const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
@@ -104,6 +121,8 @@ const canLeavePage = proceed => {
 export default function App() {
   const uiLocale = useLocale();
   const [authed, setAuthed] = useState(!!getToken())
+  const [publicView, setPublicView] = useState(wantsPublicView)
+  const exitPublicView = useCallback(() => { clearPublicView(); setPublicView(false) }, [])
   const [showLogin, setShowLogin] = useState(!!SSO_ERROR)   // Explain SSO callback failures directly.
   const [me, setMe] = useState(getUser())
   const [permissionsReady, setPermissionsReady] = useState(false)
@@ -188,15 +207,15 @@ export default function App() {
 
   // Refresh /me after login to obtain current permissions.
   useEffect(() => {
-    if (!authed) return
+    if (!authed || publicView) return
     let alive = true
     api.me().then(u => { if (alive) { setUser(u); setMe(u) } }).catch(() => {})
       .finally(() => { if (alive) setPermissionsReady(true) })
     return () => { alive = false }
-  }, [authed])
+  }, [authed, publicView])
 
   useEffect(() => {
-    if (!authed) return undefined
+    if (!authed || publicView) return undefined
     let alive = true
     const check = async () => {
       if (document.hidden) return
@@ -212,11 +231,11 @@ export default function App() {
     const timer = window.setInterval(check, 30000)
     document.addEventListener('visibilitychange', check)
     return () => { alive = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', check) }
-  }, [authed])
+  }, [authed, publicView])
 
   const loginVisible = showLogin || adminHash(hash)
   useEffect(() => {
-    if (!authed) {
+    if (!authed || publicView) {
       // OIDC returns with its own fragment. Remember the requested page in this tab.
       if (adminHash(hash)) rememberScreen(NAV.some(n => n.id === active) ? active : 'overview')
       return
@@ -224,13 +243,13 @@ export default function App() {
     if (!permissionsReady) return
     if (cur) rememberScreen(cur.id)
     routes.replace(cur ? screenHash(cur.id) : '')
-  }, [hash, active, authed, permissionsReady, cur?.id, routes])
+  }, [hash, active, authed, publicView, permissionsReady, cur?.id, routes])
 
   useEffect(() => {
     const adminTitle = t('brand.admin')
-    document.title = authed ? (permissionsReady && cur ? navLabel(cur) + ' · ' + adminTitle : adminTitle)
+    document.title = (authed && !publicView) ? (permissionsReady && cur ? navLabel(cur) + ' · ' + adminTitle : adminTitle)
       : loginVisible ? t('brand.login') : t('brand.title')
-  }, [authed, permissionsReady, cur?.id, loginVisible, uiLocale])
+  }, [authed, publicView, permissionsReady, cur?.id, loginVisible, uiLocale])
   useEffect(() => { if (authed) window.scrollTo(0, 0) }, [authed, hash])
 
   useEffect(() => {
@@ -245,12 +264,13 @@ export default function App() {
 
   // Explain administrator configuration and employee client roles before authentication.
   // Show the login form as the next step to avoid confusing administration with daily work.
-  if (!authed) {
+  // `?view=public` keeps the landing reachable from the console without logging out.
+  if (!authed || publicView) {
     return (
       <>
         {loginVisible
-          ? <Login initialError={SSO_ERROR} onLogin={() => { SSO_ERROR = ''; setAuthed(true); setMe(getUser()); setShowLogin(false) }} onBack={() => { SSO_ERROR = ''; routes.replace(''); setShowLogin(false) }} />
-          : <Landing onLogin={() => setShowLogin(true)} />}
+          ? <Login initialError={SSO_ERROR} onLogin={() => { SSO_ERROR = ''; exitPublicView(); setAuthed(true); setMe(getUser()); setShowLogin(false) }} onBack={() => { SSO_ERROR = ''; routes.replace(''); setShowLogin(false) }} />
+          : <Landing onLogin={() => { exitPublicView(); setShowLogin(true) }} />}
         <LocaleSettings floating />
         <ToastHost />
       </>
@@ -289,6 +309,7 @@ export default function App() {
           <img src="/soduwork.png" alt="" className="logo-box" style={{ width: 44, height: 44 }} />
           <h2>{tx("SoduWork 管理端是管理端")}</h2>
           <p>{tx("你好，")}{(me && (me.displayName || me.username)) || tx("同事")}{tx("。日常需求、收件箱认领和工作日报都在")}<b>{tx("桌面端「SoduWork」")}</b>{tx("里完成；")}<br />{tx("这里是负责人与管理员使用的管理控制台。如需管理权限，请联系管理员为你的角色开通。")}</p>
+          <a className="btn btn-ghost" href={publicHomeHref} target="_blank" rel="noreferrer">{tx("查看公开首页")}</a>
           <button className="btn btn-ghost" onClick={logout}>{tx("退出登录")}</button>
         </div>
         <ToastHost />
@@ -309,11 +330,12 @@ export default function App() {
           menuButton.current?.focus()
         }
       }}>
-        <div className="brand">
+        <a className="brand brand-home" href={publicHomeHref} target="_blank" rel="noreferrer"
+          title={tx("查看公开首页（新标签页）")} aria-label={tx("查看公开首页（新标签页）")}>
           <img src="/soduwork.png" alt="" className="logo-box" />
           <span className="brand-copy"><b>{t('brand.title')}</b><small>{tx("企业智能工作台")}</small></span>
           <span className="brand-edition">{tx("企业")}</span>
-        </div>
+        </a>
         <button className="btn admin-menu-toggle" type="button" ref={menuButton}
           aria-controls="admin-nav" aria-expanded={menuOpen}
           onClick={() => setMenuOpen(open => !open)}>{t('nav.menu')}</button>
@@ -393,6 +415,8 @@ export default function App() {
               <h1>{cur && navLabel(cur)}</h1>
             </div>
             <div className="top-actions">
+              <a className="icon-btn top-home" href={publicHomeHref} target="_blank" rel="noreferrer"
+                title={tx("查看公开首页（新标签页）")} aria-label={tx("查看公开首页（新标签页）")}><Icon name="home" /></a>
               <details ref={healthRef} className={`env is-${health.state}`}>
                 <summary aria-label={healthTitle + " · " + tx("服务版本信息")}><span className={healthOk ? "dot" : "dot off"} aria-hidden="true" /><span className="env-copy"><b>{healthTitle}</b><small>{healthSub}</small></span></summary>
                 <dl className="env-details">
