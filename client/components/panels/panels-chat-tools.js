@@ -273,6 +273,10 @@
         : (errors.length ? errors.length + ' 项异常' : cancelled.length && cancelled.length < items.length ? '部分操作未执行' : ''),
     };
   }
+  /* 折叠组渲染时不挂命令行，把每组的渲染材料登记在这里；点开展开时再挂上 DOM，命令文本仍不进入折叠快照。 */
+  const batchBodies = new Map();
+  const BATCH_BODY_LIMIT = 400;
+
   function batchHtml(input, key, open, itemHtml) {
     const items = Array.isArray(input) ? input.filter(Boolean) : [];
     if (!items.length) return '';
@@ -286,6 +290,10 @@
     const detailHtml = detail ? '<span class="ntool-batch-detail">' + esc(detail) + '</span>' : '';
     // 折叠的组只渲染摘要行，展开时才挂每条命令，避免命令文本进入折叠快照。
     const rows = typeof itemHtml === 'function' && open ? items.map(itemHtml).join('') : '';
+    if (!open && typeof itemHtml === 'function') {
+      batchBodies.set(id, { items, itemHtml });
+      while (batchBodies.size > BATCH_BODY_LIMIT) batchBodies.delete(batchBodies.keys().next().value);
+    }
     return '<div class="ntool-batch ' + summary.state + (open ? ' open' : '') +
       '" data-tool-node="batch:' + esc(id) + '">' +
       '<button class="ntool-batch-head" type="button" data-tool-group="' + esc(id) +
@@ -556,6 +564,14 @@
     const box = trigger.closest('.ntool-batch');
     const open = box && box.classList.toggle('open');
     trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && box && !box.querySelector('.ntool-batch-body')) {
+      /* 折叠时没挂命令行，展开时从登记里挂上，点开立即可见。 */
+      const saved = batchBodies.get(key);
+      if (saved && typeof saved.itemHtml === 'function') {
+        box.insertAdjacentHTML('beforeend',
+          '<div class="ntool-batch-body">' + saved.items.map(saved.itemHtml).join('') + '</div>');
+      }
+    }
     if (open) openGroups.add(key); else openGroups.delete(key);
     return true;
   }
