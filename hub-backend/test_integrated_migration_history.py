@@ -29,7 +29,7 @@ from app.schema_migrations import (
 
 OLD_MERGE = "0067_merge_release_account_ownership"
 CANONICAL_MERGE = "0067_merge_account_ownership"
-CURRENT_HEAD = "0106_cloud_history_hide"
+CURRENT_HEAD = "0100"
 
 
 class IntegratedMigrationHistoryTests(unittest.TestCase):
@@ -517,7 +517,8 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         script = ScriptDirectory.from_config(_config())
         self.assertEqual(script.get_heads(), [CURRENT_HEAD])
         expected = {
-            CURRENT_HEAD: "0105_plugin_publisher_owner",
+            CURRENT_HEAD: "0106_cloud_history_hide",
+            "0106_cloud_history_hide": "0105_plugin_publisher_owner",
             "0105_plugin_publisher_owner": "0104_plugin_cover_image",
             "0104_plugin_cover_image": "0103_client_inventory",
             "0103_client_inventory": "0102_merge_main_release_114",
@@ -528,6 +529,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
             "0098_main_workflow_poll_fairness": "0097_model_advertised_window",
             "0095_business_record_source": "0094_review_recipient",
             "0097_model_advertised_window": "0096_usage_chat_source",
+            "0100": "0097_model_advertised_window",
             "0096_usage_chat_source": "0095_business_record_source",
             "0094_review_recipient": "0093_user_test_account",
             "0093_user_test_account": "0092_task_text_storage",
