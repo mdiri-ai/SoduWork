@@ -3,7 +3,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "0099_client_release_download_url"
-down_revision = "0098_model_key_length"
+down_revision = "0097_model_advertised_window"
 branch_labels = None
 depends_on = None
 
