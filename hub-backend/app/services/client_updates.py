@@ -24,14 +24,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import ClientRelease, ClientUpdateAttempt
 from ..config import get_settings
+from ..models import ClientRelease, ClientUpdateAttempt
 from . import client_release_files
-
 
 # Stable releases stay canonical X.Y.Z; staging candidates append -beta.N
 # and always order before the same stable version (1.13.7-beta.2 < 1.13.7).
