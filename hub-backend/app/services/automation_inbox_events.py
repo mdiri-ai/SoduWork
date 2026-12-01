@@ -17,6 +17,9 @@ _pending = set()
 _worker = None
 _accepting = True
 _MAX_PENDING = 2048
+# Debounce window before a pending batch publishes. Tests pin it wider so
+# workstation scheduling cannot fire it between rapid consecutive commits.
+_DEBOUNCE = 0.25
 log = logging.getLogger("uvicorn.error")
 
 
@@ -65,7 +68,7 @@ async def _publish(targets):
 async def _drain():
     global _worker
     try:
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(_DEBOUNCE)
         while _pending:
             batch = set()
             while _pending and len(batch) < 16:
