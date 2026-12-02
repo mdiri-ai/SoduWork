@@ -80,20 +80,26 @@ async def init_db() -> None:
     """Run versioned schema migration or verification, including one-time adoption of pre-Alembic
     databases.
     """
-    from . import models  # noqa: F401  Register ORM models in Base.metadata.
-    from . import automation_models  # noqa: F401  Register environment, approval, and plugin runtime models.
-    from . import session_memory_models  # noqa: F401
-    from . import project_context_models  # noqa: F401  Register versioned project context and accepted memory.
-    from . import memory_record_models  # noqa: F401  Register multidimensional memory records.
-    from . import library_models  # noqa: F401  Register document-library models.
-    from . import conversation_handoff_models  # noqa: F401  durable transfer fences
-    from . import account_conversation_models  # noqa: F401  cross-device conversation projection
-    from . import remote_screen_models  # noqa: F401  read-only screen grants
-    from . import account_models, account_privacy_models, mail_models, legal_models  # noqa: F401
-    from . import repository_issue_models  # noqa: F401
-    from . import task_notification_models  # noqa: F401
-    from . import im_models  # noqa: F401  opt-in IM transport receipts
-    from . import model_runtime_models  # noqa: F401  indexed model admission leases and metrics
+    from . import (  # noqa: F401  Register ORM models in Base.metadata.
+        account_conversation_models,  # noqa: F401  cross-device conversation projection
+        account_models,
+        account_privacy_models,
+        automation_models,  # noqa: F401  Register environment, approval, and plugin runtime models.
+        conversation_handoff_models,  # noqa: F401  durable transfer fences
+        im_models,  # noqa: F401  opt-in IM transport receipts
+        legal_models,
+        library_models,  # noqa: F401  Register document-library models.
+        mail_models,
+        memory_record_models,  # noqa: F401  Register multidimensional memory records.
+        model_runtime_models,  # noqa: F401  indexed model admission leases and metrics
+        models,
+        project_context_models,  # noqa: F401  Register versioned project context and accepted memory.
+        release_note_models,  # noqa: F401  Register client release notes so adoption create_all builds the table before the post-head validation.
+        remote_screen_models,  # noqa: F401  read-only screen grants
+        repository_issue_models,  # noqa: F401
+        session_memory_models,  # noqa: F401
+        task_notification_models,  # noqa: F401
+    )
     from .schema_migrations import migrate_database
 
     await migrate_database(
