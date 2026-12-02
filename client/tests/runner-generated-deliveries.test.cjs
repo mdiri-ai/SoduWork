@@ -19,16 +19,25 @@ test('Runner settlement keeps mixed final file references together in the chat a
       const cwd = path.join(root, runtimeSpec.id);
       fs.mkdirSync(cwd);
       const files = { 'meeting.md': '# Meeting\n', '报名表.csv': 'name,status\nGuest,confirmed\n' };
+      const earlyTimestamp = new Date('2020-01-01T00:00:00Z');
+      const oldFile = path.join(cwd, 'previous.csv');
+      fs.writeFileSync(oldFile, 'previous turn\n');
+      fs.utimesSync(oldFile, earlyTimestamp, earlyTimestamp);
       const app = { getPath: () => root };
       const runnerRuntime = { async rpc(op, payload) {
         if (op === 'runtime.models') return { ok: true, data: { ok: true, catalogAvailable: false, nativeDefaultAvailable: true, models: [] } };
         if (op === 'job.dispatch') {
-          for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), text);
+          for (const [name, text] of Object.entries(files)) {
+            const target = path.join(cwd, name);
+            fs.writeFileSync(target, text);
+            // Reproduce a filesystem clock behind the session clock without a timing race.
+            fs.utimesSync(target, earlyTimestamp, earlyTimestamp);
+          }
           fs.writeFileSync(path.join(cwd, 'format.js'), '// Format the exports.\n');
           return { ok: true, data: { ok: true, ref: runnerRefForDispatch(payload.dispatchId) } };
         }
         if (op === 'job.session') return { ok: true, data: { ok: true, status: 'done', round: 1,
-          items: [{ seq: 1, kind: 'say', text: '已交付 [会议纪要](meeting.md) 和 `报名表.csv`。' }] } };
+          items: [{ seq: 1, kind: 'say', text: '已交付 [会议纪要](meeting.md) 和 `报名表.csv`。参见[旧表](previous.csv)。' }] } };
         if (op === 'job.stop') return { ok: true, data: { ok: true } };
         throw Error('Unexpected Runner RPC ' + op);
       } };
@@ -45,6 +54,18 @@ test('Runner settlement keeps mixed final file references together in the chat a
         for (const item of delivered) {
           const opened = await artifacts.resolveAsync(handle, item.artifactId);
           assert.equal(fs.readFileSync(opened.path, 'utf8'), files[item.relative]);
+        }
+        const synchronous = handle.outputSnapshot().files.filter(item => item.changedInTurn);
+        assert.deepEqual(synchronous.map(item => item.relative).filter(name => name !== 'format.js').sort(),
+          Object.keys(files).sort());
+
+        const replaced = '报名表.csv';
+        const target = path.join(cwd, replaced);
+        fs.writeFileSync(target, files[replaced].replace('Guest', 'Other'));
+        fs.utimesSync(target, earlyTimestamp, earlyTimestamp);
+        for (const scan of [handle.outputSnapshot(), await handle.outputSnapshotAsync()]) {
+          assert.ok(scan.files.some(item => item.relative === 'meeting.md'));
+          assert.ok(!scan.files.some(item => item.relative === replaced));
         }
       } finally { await session.dispose(); }
     });

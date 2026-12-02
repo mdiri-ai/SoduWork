@@ -736,7 +736,9 @@ async function createRunnerHandle(request, defaults, initialSession) {
   }
 
   let activeFileJournal = null;
+  let completedOutputJournal = null;
   async function beginFileJournal(turnId) {
+    completedOutputJournal = null;
     const journal = { turnId: String(turnId || ''), before: null };
     activeFileJournal = journal;
     state.artifactCaptureWarning = '';
@@ -1847,7 +1849,8 @@ async function createRunnerHandle(request, defaults, initialSession) {
       } else if (result?.ok && !result.paused && !result.recovering && !stopped()) {
         // The validation gate may have run a repair in the same user turn.
         // Publish its final journal once, before admitting the next queued turn.
-        await deliveryWorkspaces.freezeTurn(handle, outputChanges(), state.messages,
+        completedOutputJournal = outputChanges();
+        await deliveryWorkspaces.freezeTurn(handle, completedOutputJournal, state.messages,
           reason => {
             state.artifactCaptureWarning = reason;
             emit('artifact-capture-error', { reason });
@@ -2423,11 +2426,19 @@ async function createRunnerHandle(request, defaults, initialSession) {
       return goalControls.disableGoal();
     } } : {}),
     outputs() { return outputs.list(outputRoot(), outputSince); },
-    outputSnapshot() { return { ...outputs.scan(outputRoot(), outputSince, state.startedAt), fileChanges: outputChanges(), pluginValidation: pluginGeneration.records(handle) }; },
+    outputSnapshot() {
+      const fileChanges = outputChanges();
+      const journal = completedOutputJournal === fileChanges ? fileChanges : null;
+      const scanned = outputs.scan(outputRoot(), outputSince, state.startedAt, journal);
+      return { ...scanned, fileChanges, pluginValidation: pluginGeneration.records(handle) };
+    },
     async outputSnapshotAsync() {
       const since = outputSince, turnSince = state.startedAt, fileChanges = outputChanges();
-      const scanned = await outputs.scanAsync(outputRoot(), since, turnSince);
-      if (outputSince !== since || state.startedAt !== turnSince || outputChanges() !== fileChanges)
+      const completed = completedOutputJournal;
+      const journal = completed === fileChanges ? fileChanges : null;
+      const scanned = await outputs.scanAsync(outputRoot(), since, turnSince, journal);
+      if (outputSince !== since || state.startedAt !== turnSince || outputChanges() !== fileChanges ||
+          completedOutputJournal !== completed)
         throw Error('当前轮次的成果已变化，请刷新后重试');
       return { ...scanned, fileChanges, pluginValidation: pluginGeneration.records(handle) };
     },
