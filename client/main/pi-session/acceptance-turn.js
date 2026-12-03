@@ -123,16 +123,18 @@ function reportOf(file, criteria) {
     const info = fs.lstatSync(file);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 256 * 1024) throw Error();
     const report = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!['approve', 'reject'].includes(report.verdict) || !String(report.summary || '').trim() ||
+    if (!['approve', 'reject', 'defer'].includes(report.verdict) || !String(report.summary || '').trim() ||
         !Array.isArray(report.checks) || report.checks.length !== criteria.length) throw Error();
     const seen = new Set();
     for (const check of report.checks) {
       const criterion = criteria.find(c => c.id === check.criterion || c.label === check.criterion);
-      if (!criterion || seen.has(criterion.id) || !['pass', 'fail'].includes(check.result) ||
+      if (!criterion || seen.has(criterion.id) || !['pass', 'fail', 'blocked'].includes(check.result) ||
           !String(check.evidence || '').trim()) throw Error();
       seen.add(criterion.id);
     }
-    if (report.verdict === 'approve' && report.checks.some(c => c.result !== 'pass')) throw Error();
+    const expected = report.checks.some(c => c.result === 'fail') ? 'reject'
+      : report.checks.some(c => c.result === 'blocked') ? 'defer' : 'approve';
+    if (report.verdict !== expected) throw Error();
     return report;
   } catch (_) { throw Error('没有取得完整有效的验收报告，需求仍待验收。请重试分析或使用手动验收。'); }
 }
@@ -258,10 +260,14 @@ async function prepare({ identity, taskId, turnId = '', instruction = '', reques
     if (!runtime?.handle?.cwd) throw Error('验收工作目录尚未就绪，请重新打开验收会话');
     // Use a unique report filename per turn so stale reports cannot become the current conclusion.
     const reportPath = path.join(runtime.handle.cwd, '验收报告-' + crypto.randomUUID() + '.json');
-    const example = { verdict: 'approve 或 reject', summary: '核验结论与未解决问题',
-      checks: criteria.map(c => ({ criterion: c.id, result: 'pass 或 fail', evidence: '文件名、位置、实际检查结果或缺失证据' })) };
+    const canDefer = context.supportsDeferredAcceptance === true;
+    if (canDefer && context.previousAcceptanceReport) lines.push(
+      '上次暂缓验收记录（仅供参考；请重新核验全部标准，不得直接沿用旧结论）：\n' + render(context.previousAcceptanceReport));
+    const example = { verdict: canDefer ? 'approve、reject 或 defer' : 'approve 或 reject', summary: '核验结论与未解决问题',
+      checks: criteria.map(c => ({ criterion: c.id, result: canDefer ? 'pass、fail 或 blocked' : 'pass 或 fail', evidence: '文件名、位置、实际检查结果或缺失证据' })) };
     lines.push('本轮已授权自动验收。可使用已选插件协助分析；不得直接调用任务状态或审批接口。',
-      '全部标准满足才选择 approve；任一不满足或无法证实选择 reject，并在 evidence 写明可复核依据。',
+      canDefer ? '全部标准满足才选择 approve；发现任何实际不符合项选择 reject。仅因环境、权限或外部服务暂不可用而无法核验时，该项写 blocked，在 evidence 说明具体阻碍和恢复所需条件；没有 fail 但存在 blocked 时选择 defer。缺失要求的交付物属于 fail，不得暂缓掩盖。'
+        : '全部标准满足才选择 approve；任一不满足或无法证实选择 reject，并在 evidence 写明可复核依据。',
       '完成后将下列结构的 UTF-8 JSON 写入 ' + JSON.stringify(reportPath) + '，每条标准恰好一项：\n' + render(example),
       '会话完成后 SoduWork 将重新校验权限与版本，并依报告提交验收。当前回复只能说明核验建议，不得声称验收已提交或需求已完成；最终状态以随后返回的验收确认卡为准。');
     result.reportPath = reportPath;
@@ -269,6 +275,8 @@ async function prepare({ identity, taskId, turnId = '', instruction = '', reques
     result.afterTurn = async status => {
       if (status !== 'completed' || submitted) return;
       const report = reportOf(reportPath, criteria);
+      if (!canDefer && report.checks.some(c => c.result === 'blocked'))
+        throw Error('当前服务不支持暂缓验收，请更新服务后重试');
       const currentIdentity = runtime.identityOf ? await runtime.identityOf() : identity;
       const reply = await request(currentIdentity, route + '/auto-review', { ...snapshot, report,
         execution: { conversationId: runtime.handle.sessionId, agent: runtime.handle.adapterId || 'pi',
@@ -279,7 +287,7 @@ async function prepare({ identity, taskId, turnId = '', instruction = '', reques
         const criterion = criteria[index];
         const label = criterion?.label && criterion.label !== criterion.id
           ? criterion.label : '验收标准 ' + (index + 1);
-        return '- ' + label + '：' + (item.result === 'pass' ? '通过' : '未通过') + '；' + item.evidence;
+        return '- ' + label + '：' + (item.result === 'pass' ? '通过' : item.result === 'blocked' ? '暂无法核验' : '未通过') + '；' + item.evidence;
       });
       const rework = reply.rework || {};
       const destination = rework.started
@@ -289,7 +297,12 @@ async function prepare({ identity, taskId, turnId = '', instruction = '', reques
         : rework.fallback === 'rework_pending'
           ? '退回去向：已保留返修意见，待重新安排执行'
           : '退回去向：未找到可续跑会话，请重新安排执行';
-      const message = reply.verdict === 'rejected'
+      const message = reply.verdict === 'deferred'
+        ? ['【验收暂缓卡】', '需求：' + (task.title || ''),
+          '结果：检查记录已保存，需求仍待验收，未退回修改。',
+          '补齐下列条件后，从需求详情再次发起自动验收；将参考本次记录重新核验。',
+          '验收结论：' + report.summary, '逐项依据：', ...lines].join('\n')
+        : reply.verdict === 'rejected'
         ? ['【验收退回卡】', '需求：' + (task.title || ''), '结果：未通过，已记录验收证据。',
           destination, rework.error ? '说明：' + rework.error : '',
           '验收结论：' + report.summary, '逐项依据：', ...lines].filter(Boolean).join('\n')
@@ -297,7 +310,8 @@ async function prepare({ identity, taskId, turnId = '', instruction = '', reques
           (reply.closed ? '验收通过，任务状态已更新。' : '本人的验收已通过，等待其余验收人确认。'),
           '验收结论：' + report.summary, '逐项依据：', ...lines].join('\n');
       await runtime.handle.appendTaskMessage?.('assistant', message, [], taskId,
-        'acceptance-result:' + snapshot.artifactVersionId + ':' + report.verdict);
+        'acceptance-result:' + snapshot.artifactVersionId + ':' + report.verdict +
+          (report.verdict === 'defer' ? ':' + submissionId : ''));
       return reply;
     };
   } else {
