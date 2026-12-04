@@ -142,6 +142,9 @@ _WANT_COLUMNS = {
         ("setup_state", "VARCHAR(24) DEFAULT 'ready'"),
         ("verified_at", "{ts}"),
     ],
+    "automation_workflow_run": [
+        ("last_polled_at", "{ts}"),
+    ],
     "task": [
         ("priority", "VARCHAR(16) DEFAULT 'normal'"),
         ("start_at", "{ts}"),
@@ -317,7 +320,7 @@ def _ensure_columns(conn) -> None:
     import_module("migrations.versions.0092_task_text_storage").migrate_schema(conn)
     # The same reconciliation applies to the widened provider keys, which the
     # pre-Alembic schema capped at 400 characters.
-    import_module("migrations.versions.0098_model_key_length").migrate_schema(conn)
+    import_module("migrations.versions.0100_model_key_length").migrate_schema(conn)
     for table, cols in _WANT_COLUMNS.items():
         try:
             existing = {c["name"] for c in insp.get_columns(table)}

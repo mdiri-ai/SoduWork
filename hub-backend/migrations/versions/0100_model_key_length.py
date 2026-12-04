@@ -8,8 +8,8 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 import sqlalchemy as sa
 
-revision = "0098_model_key_length"
-down_revision = "0097_model_advertised_window"
+revision = "0100_model_key_length"
+down_revision = "0099_main_mcp_task_receipts"
 branch_labels = None
 depends_on = None
 
