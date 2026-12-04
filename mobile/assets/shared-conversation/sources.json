@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sourceHash": "226da4d6811ad2873a92aa4a33b8eeee0089f3042d890a027d3d249986580719",
-  "assetHash": "d476ba722db8b3b40f55a0215178bdfc3f73b5e56fcc221baf946a1098c7161f",
+  "sourceHash": "5de860123809996bbc3f28868fe3e430ddd45e4a907768cb97ab944365056074",
+  "assetHash": "2862930a4a201353d478a93d5631fd4b7b491f5574e363f36fce95ae2bdf5b8d",
   "runtimeCatalogSha256": "c5b22865efd96603d5eeb4e0cdad72d9261af1d60e873fab0c9168468d420013",
   "files": [
     {
@@ -211,8 +211,8 @@
     },
     {
       "path": "components/panels/chat-deliveries.js",
-      "sha256": "cbddbcc91a53689d0a4ae8a50f63c91fdb1f223841e86762344c4dd32cf25f63",
-      "bytes": 55006
+      "sha256": "17b2914047c8349a9f0eef0b5aa29961160f17d1ecf992adbbfebbfe3f5f917a",
+      "bytes": 55011
     },
     {
       "path": "components/panels/chat-thinking-collapse.js",
