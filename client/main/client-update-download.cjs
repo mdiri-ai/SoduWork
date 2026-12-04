@@ -19,7 +19,7 @@ async function requestDirect(url, offset = 0) {
       redirect: 'follow',
       signal: controller.signal,
     });
-    if (res.ok && res.body) return { res };
+    if ((res.ok && res.body) || (offset > 0 && res.status === 416)) return { res };
     let detail = '';
     try {
       const data = JSON.parse(await res.text());
@@ -40,7 +40,7 @@ async function requestArtifact(request, wait, target, offset = 0) {
     const response = direct ? await requestDirect(target, offset) : await request(
       target, offset ? { headers: { Range: `bytes=${offset}-` } } : {}, RESPONSE_TIMEOUT_MS,
       async res => {
-        if (res.ok && res.body) return { res };
+        if ((res.ok && res.body) || (offset > 0 && res.status === 416)) return { res };
         let detail = '';
         try {
           const data = JSON.parse(await res.text());

@@ -1,9 +1,9 @@
-"""Optional external installer address per signed client release."""
+﻿"""Optional external installer address per signed client release."""
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0099_client_release_download_url"
-down_revision = "0097_model_advertised_window"
+revision = "0100_client_release_download_url"
+down_revision = "0099_main_mcp_task_receipts"
 branch_labels = None
 depends_on = None
 
