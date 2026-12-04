@@ -3,8 +3,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0099_model_account_allowlist"
-down_revision = "0097_model_advertised_window"
+revision = "0100_model_account_allowlist"
+down_revision = "0099_main_mcp_task_receipts"
 branch_labels = None
 depends_on = None
 
