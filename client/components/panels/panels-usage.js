@@ -136,7 +136,12 @@
   async function loadUsage() {
     const current = ++seq;
     const box = byId('usageBody'), refresh = byId('usageRefresh');
-    if (!data) box.innerHTML = `<p role="status">${t('正在加载')}</p>`;
+    if (!data) {
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      status.textContent = tr('正在加载');
+      box.replaceChildren(status);
+    }
     refresh.setAttribute('aria-busy', 'true');
     try {
       const result = await global.SoduWorkAPI.myUsage(days);
@@ -155,8 +160,18 @@
         refresh.classList.add('has-error');
         byId('usageSync').textContent = refresh.title;
       } else {
-        box.innerHTML = `<div class="usage-card usage-empty" role="status"><h2>${t('暂时拿不到用量')}</h2><button id="usageRetry">${t('重新加载')}</button></div>`;
-        byId('usageRetry').onclick = loadUsage;
+        const card = document.createElement('div');
+        card.className = 'usage-card usage-empty';
+        card.setAttribute('role', 'status');
+        const title = document.createElement('h2');
+        title.textContent = tr('暂时拿不到用量');
+        const retry = document.createElement('button');
+        retry.id = 'usageRetry';
+        retry.type = 'button';
+        retry.textContent = tr('重新加载');
+        retry.onclick = loadUsage;
+        card.append(title, retry);
+        box.replaceChildren(card);
       }
     } finally {
       if (current === seq) refresh.removeAttribute('aria-busy');
