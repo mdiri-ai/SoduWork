@@ -405,7 +405,7 @@ def release_from_bundle(bundle: dict, installer: Path) -> SimpleNamespace:
         sha256=_text(artifact.get("sha256"), 64).lower(),
         signature=_text(bundle.get("signature"), 128),
         key_id=_text(bundle.get("keyId"), 64),
-        download_url=_text(artifact.get("url"), MAX_DOWNLOAD_URL),
+        download_url=_text((artifact or {}).get("url"), MAX_DOWNLOAD_URL),
         notes=_text(bundle.get("notes"), 20000),
         mandatory=bool(bundle.get("mandatory")),
         min_version=_text(bundle.get("minVersion"), 32),
