@@ -23,6 +23,11 @@ if (typeof electron === 'string') {
   const handles = new Map(), attached = new Set(), scenarios = new Map(), sessions = [], calls = [], sendCalls = [], queueCalls = [];
   const support = {supported:true, schema:'soduwork.access-policy/v1', modes:['standard', 'readonly', 'full'],
     canChangeDuringSession:true, changeTakesEffect:'current-turn'};
+  function detectKimi(input) {
+    assert.equal(input.key, 'kimi');
+    return {ok:true, data:input.accessControlOnly ? {accessControl:support}
+      : {installed:true, state:'ready', accessControl:support}};
+  }
   const report = {ok:false, cases:[], errors:[], screenshots:[],
     boundary:'Hidden isolated Electron with the production preload, NativeChat mouse controls, first-send IPC and journal, Runner adapter and turn queue. The session registry delegates to real handles. Account, model and Runner responses use fixtures, including the native receipt store. The first offline failure comes from the real unstarted Runner RPC.'};
   let win, activeScenario, available = false, holdList;
@@ -80,7 +85,7 @@ if (typeof electron === 'string') {
     const cwd = path.join(root, scenario.name); fs.mkdirSync(cwd);
     const runtime = {async rpc(op, input, timeoutMs) {
       calls.push({scenario:scenario.name, op, ref:input.ref || '', dispatchId:input.dispatchId || ''});
-      if (op === 'runtime.detect') return {ok:true, data:{installed:true, state:'ready', accessControl:support}};
+      if (op === 'runtime.detect') return detectKimi(input);
       if (op === 'job.dispatch') {
         scenario.dispatchAttempts++;
         if (!available) {
@@ -203,6 +208,20 @@ if (typeof electron === 'string') {
       queueCalls.push({ref, id, action}); return handles.get(ref).updateQueue(id, action, value);
     });
     const runtimeRows = [{id:'kimi', displayName:'Kimi Code', modelMode:'managed', accessControl:support}];
+    // Installation discovery succeeds even when the subsequent native dispatch goes offline.
+    const kimiProbe = createRunnerRuntimeAdapter({runtimeSpec:catalog.runtime('kimi'), runnerRuntime:{
+      rpc(op, input) {
+        assert.equal(op, 'runtime.detect');
+        return Promise.resolve(detectKimi(input));
+      },
+    }});
+    let completedProbes = 0;
+    ipcMain.handle('pi-session-probe', async (_event, adapterId) => {
+      assert.equal(adapterId, 'kimi', 'Only the selected runtime should be probed');
+      const result = await kimiProbe.detect();
+      completedProbes++;
+      return result;
+    });
     ipcMain.handle('pi-session-history', () => ({ok:true, chats:[...scenarios.values()].map(s => s.handle.historyRow())}));
     for (const [channel, value] of Object.entries({
       'pi-session-release':{ok:true},
@@ -237,11 +256,13 @@ if (typeof electron === 'string') {
     const offline = scenario('offline-first');
     await prepare(); await click('#nchatInput'); await win.webContents.insertText('你好');
     assert.equal(offline.opens, 0);
+    const probesBeforeSend = completedProbes;
     await click('#nchatSend');
     await until('Boolean(document.querySelector(".nmsg.user[data-chat-node=\\"message:0\\"]"))&&document.querySelector("#nchatInput").value===""', 'local echo before failure');
     offline.releaseFailure();
     await until('document.querySelector("#nchatInput").value==="你好"&&!NativeChat.isBusy()', 'offline first-send recovery');
     assert.equal(offline.offlineErrorCode, 'RUNNER_NOT_RUNNING');
+    assert.ok(completedProbes > probesBeforeSend, 'The send must probe the selected Runner before dispatch');
     assert.equal(offline.dispatchAttempts, 1); assert.equal(offline.successfulDispatches, 0);
     assert.match(await js('document.querySelector(".nbad-copy").textContent'), /Runner is not running/);
     assert.equal(await js('Boolean(document.querySelector(".nqueue-paused"))'), false);
