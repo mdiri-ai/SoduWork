@@ -591,6 +591,8 @@ async def bootstrap(session: AsyncSession) -> None:
     n = await session.scalar(select(func.count()).select_from(models.User))
     if not n:
         s = get_settings()
+        if not s.admin_pass.strip():
+            raise RuntimeError("Set ADMIN_PASS in a private environment to bootstrap an empty Hub database")
         root = None
         if not await session.scalar(select(func.count()).select_from(models.OrgUnit)):
             root = models.OrgUnit(name="总部")
