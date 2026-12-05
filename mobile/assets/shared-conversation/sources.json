@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sourceHash": "5de860123809996bbc3f28868fe3e430ddd45e4a907768cb97ab944365056074",
-  "assetHash": "2862930a4a201353d478a93d5631fd4b7b491f5574e363f36fce95ae2bdf5b8d",
+  "sourceHash": "c908f9ddb23d24790af924267d2c8fc0aa49f0f278d50c8015aa35e6422856fe",
+  "assetHash": "43feaf1edc67e5c8f94ae8b7d1d20908446713f1a5326401fb4dfad70d2b166a",
   "runtimeCatalogSha256": "c5b22865efd96603d5eeb4e0cdad72d9261af1d60e873fab0c9168468d420013",
   "files": [
     {
@@ -306,8 +306,8 @@
     },
     {
       "path": "components/panels/chat-task-start.js",
-      "sha256": "62e658ebf3c0645be75b4bfe3f9c51ad5b06f787bdfc40dce602a802b500ff1c",
-      "bytes": 24511
+      "sha256": "8ab4f22fde213e9329565d842558420cfe5700d27e64b40980d6d34a3eab1c3b",
+      "bytes": 24694
     },
     {
       "path": "components/panels/chat-collaboration-store.js",
