@@ -84,6 +84,24 @@ test('ordinary first-send IPC forwards the entire long composer message to the n
   assert.equal(f.turns.length, 1); assert.ok(f.turns[0].text === text);
 });
 
+test('ordinary first-send unwraps only the automatic title and preserves the complete native prompt', async t => {
+  const f = await fixture(t, catalog.runtime('pi'));
+  await f.identity();
+  const topic = '登录页面Web测试用例设计提示词';
+  const text = `<details>\n<summary>${topic}</summary>\n` + '合成提示词正文。\n'.repeat(100) + '</details>';
+  const request = { intentId: 'first-' + require('node:crypto').randomUUID(), text,
+    open: { adapterId: 'pi', modelName: 'fixture-model', cwd: f.root, capabilities: [] },
+    attachments: [], turn: { inputPreparation: { userText: text } } };
+  const saved = await f.handlers.get('pi-first-send-start')(f.event, request);
+  assert.equal(saved.ok, true, saved.reason);
+  const result = await f.handlers.get('pi-first-send-wait')(f.event, request.intentId);
+  assert.equal(result.row.status, 'accepted', result.row.reason);
+  assert.deepEqual(f.turns, [{ adapter: 'pi', text }]);
+  const title = require('../main/conversation/titles').read(f.app, result.row.sessionId);
+  assert.equal(title?.title, topic);
+  assert.equal(title?.generatedTitle, topic);
+});
+
 test('ordinary first-send accepts the original foreground full-access receipt and never persists it for a later retry', async t => {
   let confirmations = 0;
   const f = await fixture(t, catalog.runtime('pi'), false, async () => { confirmations++; return true; });
@@ -898,7 +916,7 @@ for (const spec of catalog.runtimes()) {
     assert.equal(f.turns.length, 1, 'the actual selected adapter received the turn');
     assert.equal(f.enrollments(), 1, 'valid cached identity adds no enrollment request');
     const savedTitle = require('../main/conversation/titles').read(f.app, handle.sessionId)?.title;
-    assert.match(savedTitle, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}｜First message$/);
+    assert.equal(savedTitle, 'First message');
     assert.equal(handle.historyRow().title, savedTitle);
     f.expire();
     assert.equal(f.sessionReady(), false);
