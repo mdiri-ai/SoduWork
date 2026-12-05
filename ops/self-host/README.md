@@ -76,13 +76,13 @@ This launcher uses the instance's own PostgreSQL volume and settings from its pr
 
 ## Team access and execution
 
-Hub binds to loopback; PostgreSQL has no published host port. For team access, configure your own HTTPS reverse proxy to `127.0.0.1:18989`, supporting WebSockets and long-lived streaming. Set the public origin when first initializing:
+The Hub maps the chosen host port (default 18989) on all interfaces; PostgreSQL has no published host port. Plain HTTP sends credentials unencrypted — restrict exposure with a firewall, or configure your own HTTPS reverse proxy to `127.0.0.1:18989`, supporting WebSockets and long-lived streaming. Set the public origin when first initializing:
 
 ```sh
 python3 ops/self-host/deploy.py up --public-url https://work.example.com
 ```
 
-Replace the example domain with your own. For an existing instance, stop it, change `publicUrl` in its private `deployment.json`, then run `up --no-build`. Use an HTTPS origin without `/api`, credentials, or query parameters. The helper does not provision certificates, DNS, or firewall rules. Verify HTTPS login, uploads, WebSockets, and streaming after configuring the proxy.
+Replace the example with your own address. For an existing instance, stop it, change `publicUrl` in its private `deployment.json`, then run `up --no-build`. Use an origin without `/api`, credentials, or query parameters. The helper does not provision certificates, DNS, or firewall rules. Verify login, uploads, WebSockets, and streaming after configuring access.
 
 Connect the desktop to this Hub URL. Users supply model and connector authorization. Agents do not automatically execute in the management container: register a separate Runner for cloud execution; the client's Runner handles local execution. The management container runs as a non-root user without a Docker socket mount or automatic access to host SSH credentials.
 

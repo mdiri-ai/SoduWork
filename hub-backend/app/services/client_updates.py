@@ -18,25 +18,27 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import ClientRelease, ClientUpdateAttempt
 from ..config import get_settings
+from ..models import ClientRelease, ClientUpdateAttempt
 from . import client_release_files
-
 
 # Stable releases stay canonical X.Y.Z; staging candidates append -beta.N
 # and always order before the same stable version (1.13.7-beta.2 < 1.13.7).
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(1|[1-9]\d*))?$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+HUB_ARTIFACT_URL_RE = re.compile(
+    r"^/api/v1/client-updates/artifacts/[0-9a-f-]{36}$", re.IGNORECASE)
+MAX_DOWNLOAD_URL = 2048
 TERMINAL_STATES = {"installed"}
 UPDATE_STATES = {
     "queued", "available", "downloading", "downloaded", "installing",
@@ -271,6 +273,33 @@ def safe_artifact_path(relative: str) -> Path:
     return target
 
 
+def is_http_url(value: str) -> bool:
+    """Absolute http(s) address of an external installer mirror.
+
+    Plain http is accepted on purpose: the signed manifest plus the fail-closed
+    SHA-256 check already protect the artifact, so the mirror itself needs no
+    TLS.
+    """
+    candidate = str(value or "").strip()
+    if not candidate or len(candidate) > MAX_DOWNLOAD_URL:
+        return False
+    if any(character in candidate for character in " \t\r\n"):
+        return False
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def manifest_url(release: Any) -> str:
+    """Prefer a fixed external mirror; fall back to the Hub artifact endpoint."""
+    custom = str(getattr(release, "download_url", "") or "").strip()
+    if is_http_url(custom):
+        return custom
+    return "/api/v1/client-updates/artifacts/" + str(release.id)
+
+
 def manifest_payload(release: Any) -> dict[str, Any]:
     version = str(release.version or "")
     if parse_version(version) is None:
@@ -297,7 +326,7 @@ def manifest_payload(release: Any) -> dict[str, Any]:
             "name": str(release.artifact_name or ""),
             "size": int(release.artifact_size or 0),
             "sha256": sha,
-            "url": "/api/v1/client-updates/artifacts/" + str(release.id),
+            "url": manifest_url(release),
         },
         "mandatory": bool(release.mandatory),
         "minVersion": str(release.min_version or ""),
@@ -376,6 +405,7 @@ def release_from_bundle(bundle: dict, installer: Path) -> SimpleNamespace:
         sha256=_text(artifact.get("sha256"), 64).lower(),
         signature=_text(bundle.get("signature"), 128),
         key_id=_text(bundle.get("keyId"), 64),
+        download_url=_text((artifact or {}).get("url"), MAX_DOWNLOAD_URL),
         notes=_text(bundle.get("notes"), 20000),
         mandatory=bool(bundle.get("mandatory")),
         min_version=_text(bundle.get("minVersion"), 32),
@@ -397,6 +427,10 @@ def release_from_bundle(bundle: dict, installer: Path) -> SimpleNamespace:
     arches = {"universal"} if candidate.platform == "android" else RELEASE_ARCHES
     if suffixes is None or candidate.arch not in arches:
         raise UpdateContractError("client release target is invalid")
+    if candidate.download_url and not (
+            is_http_url(candidate.download_url)
+            or HUB_ARTIFACT_URL_RE.fullmatch(candidate.download_url)):
+        raise UpdateContractError("client release artifact url is invalid")
     expected_names = _expected_installer_names(
         candidate.platform, candidate.arch, candidate.version)
 
@@ -519,6 +553,7 @@ async def import_signed_release(
         sha256=candidate.sha256,
         signature=candidate.signature,
         key_id=candidate.key_id,
+        download_url=getattr(candidate, "download_url", "") or "",
         notes=candidate.notes,
         mandatory=candidate.mandatory,
         min_version=candidate.min_version,

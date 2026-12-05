@@ -60,7 +60,7 @@ def _signing_key():
         raise SigningUnavailable("Hub 客户端发布签名配置不可用，请联系管理员") from exc
 
 
-def _prepare(installer: Path, channel: str):
+def _prepare(installer: Path, channel: str, download_url: str = ""):
     key_id, key = _signing_key()
     try:
         identity = inspect_installer(
@@ -83,6 +83,9 @@ def _prepare(installer: Path, channel: str):
         selected = "beta" if "-beta." in identity["version"] else "stable"
     if selected not in {"stable", "beta"}:
         raise contract.UpdateContractError("客户端发布通道必须是 stable 或 beta")
+    custom_url = str(download_url or "").strip()
+    if custom_url and not contract.is_http_url(custom_url):
+        raise contract.UpdateContractError("下载地址必须是 http(s) 链接")
     candidate = SimpleNamespace(
         **identity,
         channel=selected,
@@ -91,6 +94,7 @@ def _prepare(installer: Path, channel: str):
         sha256=contract.sha256_file(installer),
         id=str(uuid.uuid4()),
         key_id=key_id,
+        download_url=custom_url,
         notes="",
         mandatory=False,
         min_version="",
@@ -119,9 +123,11 @@ async def _existing(session: AsyncSession, candidate):
 
 
 async def register_installer(
-    session: AsyncSession, installer: Path, *, channel: str, created_by: str
+    session: AsyncSession, installer: Path, *, channel: str, created_by: str,
+    download_url: str = "",
 ):
-    candidate, bundle = await files.disk_call(_prepare, installer, channel)
+    candidate, bundle = await files.disk_call(
+        _prepare, installer, channel, download_url)
     existing = await _existing(session, candidate)
     if existing is not None:
         return existing, False
