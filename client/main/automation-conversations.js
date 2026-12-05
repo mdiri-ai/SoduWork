@@ -91,6 +91,7 @@ function createWorker({ identityOf, request, journal, conversation, catalog, loc
         instanceId: workerId,
         conversationId: record.conversationId || '', state: record.state,
         error: record.error || '',
+        ...(record.conversationRecreated ? { conversationRecreated: true } : {}),
       }, startingReceipt);
     } catch (error) {
       if (isAuthError(error)) throw error;
@@ -214,8 +215,13 @@ function createWorker({ identityOf, request, journal, conversation, catalog, loc
       if (stopped || !modelIdentity || identityKey(modelIdentity) !== identityKey(identity)) {
         throw Error('客户端停止或连接环境已切换，本次会话未创建');
       }
+      const recurringId = String(claimed.recurringConversationId || '').trim();
       const options = {
-        ...(record && record.conversationId ? { chatId: record.conversationId } : {}),
+        // A journal chat recorded earlier in this run still wins; the reuse
+        // pointer only seeds a fresh run that has not opened the shared
+        // conversation yet. Never claim the pointer as conversationId.
+        ...(record && record.conversationId ? { chatId: record.conversationId }
+          : recurringId ? { chatId: recurringId } : {}),
         ...(input.conversationTitle ? { sessionTitle: String(input.conversationTitle).trim().slice(0, 240) } : {}),
         ...(input.projectId ? { projectId: String(input.projectId).trim().slice(0, 160) } : {}),
         ...(input.repoId ? { repoId: String(input.repoId).trim().slice(0, 160) } : {}),
@@ -229,9 +235,21 @@ function createWorker({ identityOf, request, journal, conversation, catalog, loc
         ...(plugin ? { pluginLock: plugin } : {}),
       };
       if (record?.accessChoice && claimed.trigger !== 'manual') throw Error('本次自动化授权来源已变化，请重新运行');
-      const opened = record?.accessChoice
-        ? await conversation.openAutomation(options, identity, record.accessChoice, row.id)
-        : await conversation.open(options, identity);
+      const openOnce = opts => record?.accessChoice
+        ? conversation.openAutomation(opts, identity, record.accessChoice, row.id)
+        : conversation.open(opts, identity);
+      let opened = await openOnce(options);
+      // Reuse runs continue one conversation. When the shared chat has
+      // disappeared (archived or cleaned up), retry once without the chat id
+      // so the runtime recreates it instead of failing the occurrence.
+      let recreated = false;
+      if ((!opened || !opened.ok) && options.chatId &&
+          (opened?.notFound ||
+           String(opened?.reason || '').includes('这条对话找不到了（存档可能已被清理）'))) {
+        const { chatId, ...freshOptions } = options;
+        opened = await openOnce(freshOptions);
+        recreated = !!(opened && opened.ok);
+      }
       if (!opened || !opened.ok) throw Error(String(opened && opened.reason || '自动化任务未能启动，请检查当前底座、模型与工作目录后重试'));
       const available = new Set((opened.capabilities || []).map(item => item.id));
       if ((input.capabilities || []).some(id => !available.has(id))) {
@@ -245,7 +263,8 @@ function createWorker({ identityOf, request, journal, conversation, catalog, loc
           (record?.conversationId && opened.sessionId !== record.conversationId))) throw Error('未能确认原会话，本次消息未发送');
       record = save(key, { ...record, phase: 'created', state: 'running', workerId: instanceId,
         ...(keyed && { keyedManualSubmission: true }),
-        conversationId: opened.sessionId });
+        conversationId: opened.sessionId,
+        ...(recreated ? { conversationRecreated: true } : {}) });
       if (keyed) {
         if (!await confirmChat()) return;
       } else await acknowledge(identity, row.id, { ...record, state: 'starting' });
