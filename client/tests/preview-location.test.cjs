@@ -34,13 +34,14 @@ test('managed preview addresses map to real files only for their own conversatio
   } finally { runtime.closeRef('location-owner'); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('managed address mapping and location actions reject a workspace symlink to an outside file', async () => {
+test('managed address mapping and location actions reject a workspace symlink to an outside file', async t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-preview-symlink-'));
   try {
     const root = path.join(temp, 'workspace'); fs.mkdirSync(root);
     const entry = path.join(root, 'index.html'), outside = path.join(temp, 'private.html'), escaped = path.join(root, 'escaped.html');
     fs.writeFileSync(entry, '<title>Local</title>'); fs.writeFileSync(outside, '<title>Outside</title>');
-    fs.symlinkSync(outside, escaped, 'file');
+    try { fs.symlinkSync(outside, escaped, 'file'); }
+    catch (error) { if (['EPERM', 'EACCES', 'UNKNOWN'].includes(error.code)) return t.skip('symbolic links are unavailable in this environment'); throw error; }
     const session = { cwd: root, outputs: () => [{ name: 'escaped.html', path: escaped, size: 22 }] };
     const running = await runtime.previewInput(session, 'link-owner', entry);
     assert.equal(running.ok, true);

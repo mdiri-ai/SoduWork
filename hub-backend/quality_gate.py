@@ -35,11 +35,13 @@ for _stream in (sys.stdout, sys.stderr):
 LIVE_ACK = "SODUWORK_ALLOW_LIVE_GATE"
 LIVE_ENV_KEYS = ("SMOKE_ALLOW_LIVE_DB", "SODUWORK_SMOKE_LIVE_AI", "SMOKE_BASE")
 
-# The isolated admin dispatch suite takes over five minutes on Windows. Keep a
-# finite per-module deadline without changing the default for other checks.
+# The isolated admin dispatch suite takes over five minutes on Windows, and the
+# model concurrency smoke saturates the same default under a loaded workstation.
+# Keep a finite per-module deadline without changing the default for other checks.
 CHECK_TIMEOUTS = {
     "smoke/smoke_plugins.py": 1800,
     "smoke/smoke_schema_migrations.py": 1800,
+    "smoke/smoke_model_concurrency.py": 600,
     "test_admin_requirement_dispatch.py": 600,
 }
 

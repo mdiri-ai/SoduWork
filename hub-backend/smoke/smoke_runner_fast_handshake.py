@@ -101,6 +101,12 @@ async def _checks() -> None:
         runner_main._agents, runner_main._scan_skills = old_agents, old_scan
 
     old_dispatch = ai_local.dispatch_sync
+    # The preflight re-probe before dispatch is legitimate product behavior, but
+    # its cold filesystem report is workstation pressure, which this fixture
+    # excludes (see the comment above). Substitute only the report's data source
+    # and keep the gate itself real, so the 1s ACK budget still catches a
+    # heartbeat wait and a blocked verdict still fails the receipt assertions.
+    old_capabilities = runner_main._capabilities
     try:
         launched = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -110,6 +116,11 @@ async def _checks() -> None:
             return {"ok": True, "issueId": "fast-ack-ref", "identifier": "LOCAL-fast"}
 
         ai_local.dispatch_sync = fake_dispatch
+
+        def instant_capabilities(*_args, **_kwargs):
+            return {"schemaVersion": 3, "available": ["terminal"], "items": []}
+
+        runner_main._capabilities = instant_capabilities
 
         async def forbidden_beat():
             raise AssertionError("dispatch ACK must not wait for a full heartbeat")
@@ -126,6 +137,7 @@ async def _checks() -> None:
         await asyncio.wait_for(launched.wait(), timeout=2)
     finally:
         ai_local.dispatch_sync = old_dispatch
+        runner_main._capabilities = old_capabilities
 
     probe_code = (
         "import subprocess,sys,time;"

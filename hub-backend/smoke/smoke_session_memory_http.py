@@ -15,6 +15,7 @@ os.environ["POLL_INTERVAL_SECONDS"] = "0"
 
 import httpx
 from sqlalchemy import select, func
+from sqlalchemy.pool import QueuePool
 from app import models
 from app.db import SessionLocal, engine, init_db
 from app.main import app
@@ -123,7 +124,13 @@ async def main():
         batch = await asyncio.gather(*(req("POST", payload=body()) for _ in range(3)))
         check("concurrent retries produce one import", all(r.status_code == 200 for r in batch)
               and len({r.json()["item"]["id"] for r in batch}) == 1)
-    assert engine.pool.checkedout() == 0, "HTTP sessions must return every database connection"
+    pool = engine.pool
+    # File-backed aiosqlite engines use NullPool, which opens a fresh connection
+    # per checkout and exposes no checkout counter; queue pools must prove that
+    # every HTTP session returned its connection. A NullPool leak still fails
+    # below: an open SQLite handle makes the Windows temporary root cleanup fail.
+    if isinstance(pool, QueuePool):
+        assert pool.checkedout() == 0, "HTTP sessions must return every database connection"
     await engine.dispose()
     # Duplicate-import IntegrityError tracebacks retain closed SQLite cursors
     # in cycles. Collect these before deleting the Windows fixture, after

@@ -90,7 +90,10 @@ class TaskTextMigrationTests(unittest.TestCase):
             from app.config import get_settings
             from app.schema_migrations import _config, _head_revision
 
-            command.upgrade(_config(), "0090_requirement_creator")
+            # Build the legacy fixture at the current head: the pre-v1 migrator
+            # reconciled the complete ORM schema before stamping, so the
+            # unversioned database must already carry every adopted column.
+            command.upgrade(_config(), "head")
             engine = create_engine(get_settings().database_url.replace("+aiosqlite", ""))
             title, source = "T" * 201, "S" * 121
             workflow = text("SELECT task_id,state,updated_at FROM automation_workflow_run WHERE id='legacy-flow'")
