@@ -1,6 +1,7 @@
 """Exercise the requested development catalog through real discovery and packaging."""
 from pathlib import Path
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,32 @@ from app.services import runner_sources, skill_content, skill_packages, skill_re
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+
+
+def _usable_bash():
+    """Resolve a real POSIX bash for the bundled helper scripts.
+
+    Windows ships WSL2 stub bash.exe under System32 and WindowsApps that exits
+    1 without the virtual machine platform. Prefer a PATH bash outside those
+    stubs, fall back to Git for Windows' bundled bash, and return None when no
+    real bash exists so callers can skip instead of failing.
+    """
+    name = "bash.exe" if sys.platform == "win32" else "bash"
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory) / name
+        if candidate.is_file():
+            if sys.platform == "win32" and any(part in str(candidate).lower()
+                                               for part in ("system32", "windowsapps")):
+                continue  # WSL2 stub fails without the virtual machine platform.
+            return str(candidate)
+    git = shutil.which("git")
+    if git:
+        sibling = Path(git).resolve().parent.parent / "bin" / name
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
 REQUESTED = frozenset({
     "code-review", "codebase-design", "diagnosing-bugs", "domain-modeling",
     "grill-with-docs", "improve-codebase-architecture", "prototype",
@@ -128,8 +155,13 @@ class BundledDevelopmentSkillTests(unittest.TestCase):
             hooks.mkdir()
 
             def command(*args):
-                result = subprocess.run(args, cwd=project, capture_output=True, text=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # Helper scripts emit UTF-8, but the Bash/msys2 runtime on a
+                # localized host can also print ANSI-codepage diagnostics;
+                # decode leniently instead of killing the pipe reader and
+                # losing the whole result to a TypeError.
+                result = subprocess.run(args, cwd=project, capture_output=True,
+                                        encoding="utf-8", errors="replace", timeout=15)
+                self.assertEqual(result.returncode, 0, (result.stdout or "") + (result.stderr or ""))
                 return result.stdout.strip()
 
             def git(*args):
@@ -145,8 +177,11 @@ class BundledDevelopmentSkillTests(unittest.TestCase):
             git("add", "plan.md")
             git("commit", "-s", "-qm", "Add fixture plan")
             head = git("rev-parse", "HEAD")
-            command(shutil.which("bash"), (delivered / "scripts/task-brief").as_posix(), plan.as_posix(), "1")
-            command(shutil.which("bash"), (delivered / "scripts/review-package").as_posix(), plan.as_posix(), base, head)
+            bash = _usable_bash()
+            if bash is None:
+                self.skipTest("no POSIX bash available on this host")
+            command(bash, (delivered / "scripts/task-brief").as_posix(), plan.as_posix(), "1")
+            command(bash, (delivered / "scripts/review-package").as_posix(), plan.as_posix(), base, head)
             workspace = project / ".superpowers" / "sdd" / "plan"
             self.assertIn("Create a fixture.", (workspace / "task-1-brief.md").read_text(encoding="utf-8"))
             reviews = list(workspace.glob("review-*.diff"))

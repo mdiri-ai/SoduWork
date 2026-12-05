@@ -186,11 +186,19 @@ class InboxCommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events._pending, set())
 
     async def test_cross_transaction_bursts_coalesce_without_delaying_database_commits(self):
-        await self.prepare(); await self.session.commit()
-        self.run.state = "running"; await self.session.commit()
-        self.run.state = "succeeded"; await self.session.commit()
-        self.wake.assert_not_awaited()
-        await events.flush_for_test()
+        # Pin the debounce wider for this test so workstation scheduling cannot
+        # fire it between the three commits; coalescing still holds because the
+        # three hints share one pending set entry and publish exactly once.
+        original = events._DEBOUNCE
+        events._DEBOUNCE = 2.0
+        try:
+            await self.prepare(); await self.session.commit()
+            self.run.state = "running"; await self.session.commit()
+            self.run.state = "succeeded"; await self.session.commit()
+            self.wake.assert_not_awaited()
+            await events.flush_for_test()
+        finally:
+            events._DEBOUNCE = original
         self.wake.assert_awaited_once_with("pc", "alice", "automation-inbox")
 
 

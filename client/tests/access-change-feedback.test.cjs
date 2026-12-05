@@ -77,7 +77,7 @@ test('truncated tool previews remain unexecuted in cards and mixed batches', () 
     { ...truncated, isError: 0 }, { ...truncated, cancelReason: 'unknown' }]) {
     assert.equal(tools.batchSummary([truncated, item]).state, 'error');
     assert.equal(tools.batchSummary([item]).errors, 1);
-    assert.match(tools.render(item).title, /异常/);
+    assert.match(tools.render(item).title, /执行失败|输入失败/);
   }
 });
 

@@ -53,14 +53,16 @@ app.whenReady().then(async () => {
         initiallyExpanded: trigger.getAttribute('aria-expanded') };
       ChatTools.toggleGroup(trigger, ctx._openToolGroup);
       mixed.afterOpening = trigger.getAttribute('aria-expanded');
+      mixed.afterOpeningRows = batch.querySelectorAll('.ntool').length;
       ChatTools.toggleGroup(trigger, ctx._openToolGroup);
       mixed.afterClosing = trigger.getAttribute('aria-expanded');
       return { commands, failure, mixed };
     })()`);
-    assert.deepEqual(result.commands, { batches: 1, rows: 0, running: 1, count: '3 项',
-      title: '正在运行命令', actions: 0 });
-    assert.deepEqual(result.failure, { title: '命令执行有异常', detail: '1 项异常', count: '3 项' });
-    assert.deepEqual(result.mixed, { rows: 3, initiallyExpanded: 'false', afterOpening: 'true', afterClosing: 'false' });
+    assert.deepEqual(result.commands, { batches: 1, rows: 0, running: 1, count: '3 个项目',
+      title: '执行中', actions: 1 });
+    assert.deepEqual(result.failure, { title: '执行了', detail: '失败了 1 次', count: '3 个项目' });
+    assert.deepEqual(result.mixed, { rows: 0, initiallyExpanded: 'false', afterOpening: 'true',
+      afterOpeningRows: 3, afterClosing: 'false' });
     console.log(JSON.stringify({ ok: true, result }));
   } finally {
     win.destroy();
