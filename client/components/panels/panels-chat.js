@@ -185,7 +185,7 @@
   // underlying SDK is third-party code and may leave a Promise pending when a
   // model adapter or extension stalls; without this guard the opening skeleton
   // remained on screen forever.
-  const OPEN_TIMEOUT_MS = 30000;
+  const OPEN_TIMEOUT_MS = 50000;
   let _submitTail = Promise.resolve();
   let _model = null;
   let _composerControls = null;

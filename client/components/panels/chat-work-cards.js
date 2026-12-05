@@ -467,7 +467,7 @@
             const current = valid();
             expired = true;
             resolve(current ? {blocked: true, reason: '工作卡片暂时无法读取，请重新打开这条会话'} : {stale: true});
-          }, ctx.OPEN_TIMEOUT_MS || 30000);
+          }, ctx.OPEN_TIMEOUT_MS || 50000);
         })]);
       } catch (_) {
         // Normalize rejected reads to the same recoverable archive result as
