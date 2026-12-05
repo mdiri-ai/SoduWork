@@ -550,12 +550,13 @@ class LocalStartupTests(unittest.TestCase):
                     profiles.append(profile)
                     self.assertEqual(marker.read_bytes(), b'Existing Hub data must stay in place')
                     self.assertFalse((state / 'desktop-profile').exists())
-                    self.assertEqual(json.loads((profile / 'hub-endpoint.json').read_text()), {'hub': endpoint})
+                    self.assertEqual(json.loads((profile / 'hub-endpoint.json').read_text()),
+                                     {'hub': endpoint, 'launcherDefault': True})
                     self.assertEqual(json.loads((profile / 'chat-config.json').read_text()),
                                      {'workDir': str(state / 'workspaces')})
                 self.assertNotEqual(profiles[0], profiles[1])
                 self.assertEqual(json.loads((profiles[0] / 'hub-endpoint.json').read_text()),
-                                 {'hub': 'http://127.0.0.1:18990'})
+                                 {'hub': 'http://127.0.0.1:18990', 'launcherDefault': True})
 
     def test_macos_profile_path_aliases_preserve_default_compatibility_and_custom_identity(self):
         home = Path(self.temp.name)
@@ -1290,7 +1291,7 @@ class LocalStartupTests(unittest.TestCase):
                 self.assertEqual(child_env[name], os.environ[name])
         import json
         self.assertEqual(json.loads((self.state / 'desktop-profile/hub-endpoint.json').read_text()),
-                         {'hub': 'http://127.0.0.1:18990'})
+                         {'hub': 'http://127.0.0.1:18990', 'launcherDefault': True})
         self.assertEqual(json.loads((self.state / 'desktop-profile/chat-config.json').read_text()),
                          {'workDir': str(self.state / 'workspaces')})
 
@@ -1420,6 +1421,67 @@ class LocalStartupTests(unittest.TestCase):
             start.launch_desktop(self.state, self.state / 'application/client', {},
                                  'http://127.0.0.1:18990', io.BytesIO())
         self.assertEqual(config.read_text(), '{"workDir":"chosen-workspace","other":"preserved"}')
+
+    def test_desktop_launch_preserves_a_user_selected_server(self):
+        # The saved Hub selection is committed at login; a restart must keep it
+        # instead of resetting the endpoint to the started local service.
+        profile = self.state / 'desktop-profile'
+        profile.mkdir(parents=True)
+        endpoint = profile / 'hub-endpoint.json'
+        endpoint.write_text('{"hub":"http://198.51.100.7:18989"}', encoding='utf-8')
+        with patch.object(start.subprocess, 'Popen'):
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18990', io.BytesIO())
+        self.assertEqual(endpoint.read_text(encoding='utf-8'),
+                         '{"hub":"http://198.51.100.7:18989"}')
+
+    def test_desktop_launch_pins_a_fresh_profile_to_the_started_service(self):
+        with patch.object(start.subprocess, 'Popen'):
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18990', io.BytesIO())
+        import json
+        self.assertEqual(json.loads((self.state / 'desktop-profile/hub-endpoint.json').read_text()),
+                         {'hub': 'http://127.0.0.1:18990', 'launcherDefault': True})
+
+    def test_desktop_launch_follows_a_port_change_between_restarts(self):
+        # The launcher owns the endpoint it wrote: relaunching the same profile
+        # on a different local port keeps following the started service.
+        with patch.object(start.subprocess, 'Popen'):
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18990', io.BytesIO())
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18991', io.BytesIO())
+        import json
+        self.assertEqual(json.loads((self.state / 'desktop-profile/hub-endpoint.json').read_text()),
+                         {'hub': 'http://127.0.0.1:18991', 'launcherDefault': True})
+
+    def test_desktop_launch_adopts_a_legacy_loopback_default_and_follows_the_port(self):
+        # Endpoints written by older launchers carry no mark; the loopback
+        # default still follows the started service on a port change, while a
+        # selection for any other host stays (see the preserved-server test).
+        profile = self.state / 'desktop-profile'
+        profile.mkdir(parents=True)
+        endpoint = profile / 'hub-endpoint.json'
+        endpoint.write_text('{"hub":"http://127.0.0.1:18989"}', encoding='utf-8')
+        with patch.object(start.subprocess, 'Popen'):
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18990', io.BytesIO())
+        import json
+        self.assertEqual(json.loads(endpoint.read_text(encoding='utf-8')),
+                         {'hub': 'http://127.0.0.1:18990', 'launcherDefault': True})
+
+    def test_desktop_launch_never_rewrites_a_corrupt_endpoint_file(self):
+        # An unreadable endpoint may belong to an installed client behind a
+        # redirected profile; the launcher must not replace existing data.
+        profile = self.state / 'desktop-profile'
+        profile.mkdir(parents=True)
+        endpoint = profile / 'hub-endpoint.json'
+        endpoint.write_text('installed endpoint must not change', encoding='utf-8')
+        with patch.object(start.subprocess, 'Popen'):
+            start.launch_desktop(self.state, self.state / 'application/client', {},
+                                 'http://127.0.0.1:18990', io.BytesIO())
+        self.assertEqual(endpoint.read_text(encoding='utf-8'),
+                         'installed endpoint must not change')
 
     def test_failed_desktop_download_is_not_cached_as_ready(self):
         client = self.state / 'application/client'

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from urllib.error import URLError
+from urllib.parse import urlparse
 from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
@@ -430,11 +431,43 @@ def request_workspace_activation(state: Path) -> bool:
         return False
 
 
+def desktop_endpoint_follows_launch(endpoint: Path, base: str) -> bool:
+    """Whether this launch may (re)write the profile's saved Hub endpoint.
+
+    The launcher marks the endpoint it writes as its own default, so a later
+    launch on a different local port keeps following the started service. A
+    selection saved at login belongs to the user: the desktop rewrites the
+    file without the mark. Endpoints written by older launchers carry no
+    mark; their loopback default still follows the port change and any other
+    saved address stays. Unreadable or corrupt files are never rewritten.
+    """
+    try:
+        saved = json.loads(endpoint.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    if not isinstance(saved, dict) or not isinstance(saved.get('hub'), str) or not saved['hub'].strip():
+        return False
+    if saved.get('launcherDefault') is True:
+        return True
+    try:
+        parsed, started = urlparse(saved['hub']), urlparse(base)
+        return (parsed.scheme == started.scheme and parsed.hostname == started.hostname
+                and parsed.port != started.port)
+    except ValueError:
+        return False
+
+
 def launch_desktop(state: Path, client: Path, env: dict, base: str, output) -> subprocess.Popen:
     """The source session owns a separate profile and never rewrites an installed client."""
     profile = desktop_profile(state)
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
-    (profile / 'hub-endpoint.json').write_text(json.dumps({'hub': base}), encoding='utf-8')
+    # The launcher keeps following the started service for the endpoints it
+    # owns, and leaves a user selection saved at login in place.
+    endpoint = profile / 'hub-endpoint.json'
+    if desktop_endpoint_follows_launch(endpoint, base):
+        endpoint.write_text(json.dumps({'hub': base, 'launcherDefault': True}), encoding='utf-8')
     config = profile / 'chat-config.json'
     if not config.exists():
         work = state / 'workspaces'
