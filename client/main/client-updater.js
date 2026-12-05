@@ -689,6 +689,11 @@ async function _verifyInstaller(installer, manifest, onProgress = () => {}) {
  * installation and confirm its receipt after the new version starts.
  */
 async function _installManual(installer, manifest) {
+  /* Manual install leaves the app running (deferred until the user restarts).
+     The drain gate opened by _waitForSafeInstall() would otherwise block every
+     new or continued local conversation until that manual restart. The Windows
+     managed path quits the process and needs no release. */
+  _setLocalDrain(false);
   const pending = {
     schema: 1, attemptId: runtime.status.attemptId, targetVersion: manifest.version,
     createdAt: new Date().toISOString(), installer: path.basename(installer),
