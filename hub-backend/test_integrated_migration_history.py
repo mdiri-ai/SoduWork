@@ -643,5 +643,46 @@ class SQLiteMergeCompatibilityTests(unittest.TestCase):
                     get_settings.cache_clear()
 
 
+    def test_startup_fails_fast_when_versioned_schema_drifted_from_metadata(self):
+        # Build a database at head, then drop a column the ORM still declares.
+        # A version marker alone cannot prove the physical schema matches, so
+        # startup must refuse with the exact missing column instead of letting
+        # per-route 500s surface once the API serves traffic.
+        with tempfile.TemporaryDirectory(prefix="soduwork-stamp-drift-") as directory:
+            path = Path(directory) / ".smoke-stamp-drift.db"
+            url = "sqlite+aiosqlite:///" + path.as_posix()
+            environment = {
+                "DATABASE_URL": url,
+                "AUTH_SECRET": "isolated-stamp-drift-secret-20261130",
+                "ADMIN_PASS": "isolated-drift-test-password",
+                "SODUWORK_ENV": "development", "CLUSTER_REDIS_URL": "",
+                "SODUWORK_DATA_ROOT": str(Path(directory) / "data"),
+            }
+
+            # Build the database at head from a synchronous context; alembic's
+            # env drives its own asyncio loop and cannot run inside ours.
+            async def verify_drift():
+                engine = create_async_engine(url)
+                try:
+                    with closing(sqlite3.connect(path)) as database, database:
+                        database.execute("ALTER TABLE task DROP COLUMN progress")
+                    ensure, backfill = Mock(), Mock()
+                    with self.assertRaisesRegex(
+                            SchemaMigrationError, "task missing columns: progress"):
+                        await migrate_database(engine, Task.metadata, ensure, backfill)
+                    ensure.assert_not_called()
+                    backfill.assert_not_called()
+                finally:
+                    await engine.dispose()
+
+            with patch.dict(os.environ, environment):
+                get_settings.cache_clear()
+                try:
+                    command.upgrade(_config(), "head")
+                    asyncio.run(verify_drift())
+                finally:
+                    get_settings.cache_clear()
+
+
 if __name__ == "__main__":
     unittest.main()
