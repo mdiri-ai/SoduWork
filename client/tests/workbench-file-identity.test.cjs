@@ -93,6 +93,38 @@ test('late local preview cannot overwrite the published artifact read', async ()
   assert.doesNotMatch(f.body.innerHTML, /STALE LOCAL/);
 });
 
+test('a generated image opened from the live journal acquires its verified turn image in the same tab', async () => {
+  const root = 'C:/workspace/中文 temp', name = 'generated-image-0123456789abcdef.png', turn = 'generate';
+  const snapshot = journal(name, root);
+  Object.assign(snapshot.fileChanges, { turnId: turn, userMessageIndex: 0 });
+  snapshot.messages[0].submissionId = turn;
+  snapshot.messages.push({ role: 'assistant', done: true, blocks: [{ kind: 'text', text: '[' + name + '](' + name + ')' }] });
+  const f = fixture(root);
+  let finishRefresh;
+  f.wb.bind(f.root, () => ({ ref: 'chat-a', cwd: root, refreshOutputs: () => new Promise(resolve => { finishRefresh = resolve; }) }));
+  f.window.ChatOutputLinks.readPreview = require('../components/panels/chat-output-links').readPreview;
+  const calls = [], bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=';
+  f.window.soduWorkAPI.conversationSession.artifactAction = async (ref, id, mode) => {
+    calls.push([ref, id, mode]); return { ok: true, mimeType: 'image/png', data: bytes };
+  };
+  f.render(snapshot, []);
+  assert.equal(f.wb.state().open, false, 'automatic preview waits for a readable image');
+  assert.equal(f.wb.openLink(root + '/' + name), true);
+  await f.flush();
+  const selected = f.tabs();
+  assert.match(f.body.innerHTML, /正在读取图片/);
+  finishRefresh(); await f.flush();
+  assert.match(f.body.innerHTML, /当前成果暂时不能预览/);
+  f.click('data-wb-image-retry'); await f.flush();
+  assert.match(f.body.innerHTML, /正在读取图片/);
+  const frozen = artifact(name, { kind: 'image', artifactId: 'version:image', versionId: 'image', turnId: turn,
+    archivedReadOnly: true, changedInTurn: false, userMessageIndex: 0 });
+  f.render(snapshot, [frozen]); finishRefresh(); await f.flush();
+  assert.match(f.body.innerHTML, /<img [^>]*src="data:image\/png;base64,/);
+  assert.deepEqual(f.tabs(), selected);
+  assert.deepEqual(calls, [['chat-a', 'version:image', 'image-full']]);
+});
+
 test('textarea fallback retains edited text, selection, scroll and focus during promotion', async () => {
   const f = fixture('C:/project', false), snapshot = journal(); f.render(snapshot, []);
   f.reads[0].resolve({ ok: true, text: '# Original' }); await f.flush();

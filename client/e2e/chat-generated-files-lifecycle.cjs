@@ -13,7 +13,7 @@ if (typeof electron === 'string') {
   const { values, positionals } = require('node:util').parseArgs({
     options: { scenario: { type: 'string' } }, allowPositionals: true,
   });
-  const scenarios = ['image', 'documents', 'media-declarations'];
+  const scenarios = ['image', 'documents', 'media-declarations', 'codex-images'];
   if (values.scenario !== undefined) assert.ok(scenarios.includes(values.scenario), 'Unknown scenario: ' + values.scenario);
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-chat-delivery-')));
   const evidence = positionals[0] && path.resolve(positionals[0]);
@@ -183,6 +183,10 @@ if (typeof electron === 'string') {
       sessions.delete(ref); return { ok: true };
     });
     ipcMain.handle('pi-session-snapshot', (_event, ref) => ({ ok: true, snapshot: sessions.get(ref)?.snapshot() }));
+    if (scenario === 'codex-images') {
+      await startPage();
+      return require('./fixtures/codex-image-preview.cjs').run({ ipcMain, sessions, root, phase, win, js, until, screenshot, history, identity });
+    }
     if (scenario === 'media-declarations') {
       await startPage();
       return require('./fixtures/archived-media-declarations.cjs').run({ ipcMain, sessions, root, phase, win, js, until, screenshot });

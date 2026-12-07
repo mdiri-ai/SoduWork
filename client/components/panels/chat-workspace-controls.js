@@ -17,7 +17,12 @@ function loadText(tab) {
     ctx.WB.previewKey = key; ctx.WB.previewLoading = true; ctx.WB.previewText = ''; ctx.WB.previewError = ''; ctx.WB.previewTooBig = false;
     const api = ctx.sessionApi();
     const current = () => ownsPreview() && ctx.WB.previewKey === key && ctx.WB.previewRequest === token;
-    const request = ctx.links.readPreview(file, api, ctx.context().ref, tab.kind === 'image' ? 'image-full' : tab.kind === 'video' ? 'preview' : 'read', current);
+    const { ref, refreshOutputs } = ctx.context();
+    const read = () => ctx.links.readPreview(file, api, ref, tab.kind === 'image' ? 'image-full' : tab.kind === 'video' ? 'preview' : 'read', current);
+    // A click can precede the image's read grant. Repull the current index
+    // once; promotion invalidates this request and reads the selected version.
+    const request = tab.kind === 'image' && !file.artifactId && file.journalOrigin && !ctx.WB.historyPreview && refreshOutputs
+      ? refreshOutputs().then(() => current() && read()) : read();
     Promise.resolve(request).then((got) => {
       if (!current()) return;
       if (!got || got.ok === false) ctx.WB.previewError = (got && got.reason) || '这份文件暂时读不出来';
@@ -86,7 +91,7 @@ function promoteFileTab(tab, files) {
     if (!ctx.context().ref || tab.inputFile || !ordinary(previous) ||
         (previous.artifactId && files.some(file => file.artifactId === previous.artifactId)) ||
         tab.key !== 'file:' + scope + ':' + fileKey(previous)) return null;
-    const archived = tab.kind === 'web' && ctx.links.archivedJournalWebsite(previous, files);
+    const archived = (tab.kind === 'web' || tab.kind === 'image') && ctx.links.archivedJournalPreview(previous, files);
     const next = archived || root && ctx.links.workspaceFileTarget(previous.path || previous.relative,
       files.filter(file => ordinary(file) && file.artifactId && (file.path || file.relative)), root);
     if (!next || ctx.WB.tabs.some(other => other !== tab && other.key === 'file:' + scope + ':' + fileKey(next))) return null;

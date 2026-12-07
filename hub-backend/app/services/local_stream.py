@@ -626,10 +626,15 @@ def _items_from(m: dict, run=None) -> list[dict]:
             txt = "\n".join(str(b.get("text") or "") for b in r["content"] if b.get("type") == "text")
         else:
             txt = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False) if r else ""
-        items.append({"kind": "out", "tool": str(m.get("toolName") or ""),
-                      "text": txt.strip()[:300], "full": txt.strip()[:20000],
-                      "callId": str(m.get("toolCallId") or ""), "isError": bool(m.get("isError")),
-                      **runtime_messages.cancel_fields(m)})
+        result = {"kind": "out", "tool": str(m.get("toolName") or ""),
+                  "text": txt.strip()[:300], "full": txt.strip()[:20000],
+                  "callId": str(m.get("toolCallId") or ""), "isError": bool(m.get("isError")),
+                  **runtime_messages.cancel_fields(m)}
+        digest = m.get("generatedImageSha256")
+        if (result["tool"] == "Image generation" and not result["isError"]
+                and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)):
+            result["generatedImageSha256"] = digest
+        items.append(result)
         return items
     # Claude event parsing.
     for blk in (((m.get("message") or {}).get("content")) or []):

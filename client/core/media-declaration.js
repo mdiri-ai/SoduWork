@@ -17,6 +17,10 @@
       !part || part === '.' || part === '..') ? '' : path;
   }
   function normalize(value, resolve) {
+    if ((value?.type === 'image' || value?.type === 'video') && Object.hasOwn(value, 'url') &&
+        Object.keys(value).length === 2 && Object.hasOwn(value, 'type')) {
+      value = { type: value.type, items: [{ url: value.url }] };
+    }
     if (!value || !['image', 'gallery', 'video'].includes(value.type) || !Array.isArray(value.items) ||
         Object.keys(value).some(key => key !== 'type' && key !== 'items') ||
         !value.items.length || value.items.length > 100 || value.type === 'video' && value.items.length !== 1) return null;
@@ -41,12 +45,17 @@
     try { return JSON.parse(source.replace(/\\"/g, '"')); } catch (_) { return null; }
   }
   function declaration(text) { return spec(parse(text)); }
+  function emptyImageDeclaration(text) {
+    const value = parse(text);
+    return (value?.type === 'image' || value?.type === 'gallery') &&
+      Object.keys(value).length === 2 && Array.isArray(value.items) && value.items.length === 0;
+  }
   function localDeclaration(text, explicit) {
     if (!text || text.length > 16384) return null;
     const data = normalize(parse(text), value => localPath(value, explicit));
     return data && { type: data.type, paths: data.items.map(item => item.url) };
   }
-  const api = { url, spec, declaration, localDeclaration };
+  const api = { url, spec, declaration, localDeclaration, emptyImageDeclaration };
   global.SoduWorkMediaDeclaration = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

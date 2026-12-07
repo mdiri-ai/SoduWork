@@ -204,6 +204,7 @@
   function canAutoPreview(file) {
     // Automatic output handling stays inside the right pane. Other results
     // remain conversation cards until the user chooses an explicit file action.
+    if (file.journalOrigin && !file.artifactId && links.isImage(file)) return false;
     return allowAutoPreview && autoTurns.allows(file) && !WB.historyPreview && (!file.archivedReadOnly || currentTurnOriginal(file) || file.pluginPageEntry && file.turnId === WB.settledTurn && WB.settledTurn) && !requiresExternalOpen(file, previewKind(file));
   }
   function requiresExternalOpen(file, kind) {
@@ -342,7 +343,7 @@
       archivedIds.includes(fileKey(file))));
     const cwd = ctx.cwd;
     let file = pending.version ? versions.find(file => fileKey(file) === pending.version) :
-      links.workspaceFileTarget(pending.path, versions, cwd) || links.archivedJournalWebsite(pending.journal, versions);
+      links.workspaceFileTarget(pending.path, versions, cwd) || links.archivedJournalPreview(pending.journal, versions);
     if (!file && !pending.version && reply.dataset.deliveryCurrent === 'true' && !reply.dataset.deliveryRestored &&
         !versions.some(item => links.workspaceFileTarget(pending.path, [item], cwd))) {
       file = links.workspaceFileTarget(pending.path, scoped.filter(item => !item.versionId && item.changedInTurn), cwd);
@@ -401,7 +402,7 @@
       const journal = WB.linkJournal;
       const recorded = links.workspaceFileTarget(value, journal.files.map(change =>
         ({ relative: change.path, change, journalOrigin: journal })), journal.cwd);
-      if (recorded) file = links.archivedJournalWebsite(recorded, files);
+      if (recorded) file = links.archivedJournalPreview(recorded, files);
     }
     if (!file) {
       if (source) global.petSay?.('这条会话中没有可打开的对应文件');
@@ -922,7 +923,7 @@
     const turnTools = currentTurnTools(snapshot || {});
     const nextChanges = changes(turnTools);
     // A retained link can name an old workspace after a follow-up. Its journal
-    // can identify an archived website even when it no longer describes current work.
+    // can identify an archived preview even when it no longer describes current work.
     WB.linkJournal = snapshot?.fileChanges || snapshot?.execution?.fileChanges || null;
     const currentJournal = info.currentWorkJournal(snapshot);
     const nextFiles = links.mergeFileChanges(files, currentJournal);

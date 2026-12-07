@@ -428,6 +428,7 @@ function publicArtifact(ref, item, link) {
     ...(archiveReaders.has(item) && item.versionId && item.previewOf ? { previewOf: item.previewOf } : {}),
     ...(item?.versionId && item.turnId && archiveReaders.has(item) ?
       { versionId: item.versionId, turnId: item.turnId, userMessageIndex: item.userMessageIndex, originalArtifactId: item.originalArtifactId,
+        ...(item.generatedImage === true && item.kind === 'image' && !item.processEvidence ? { generatedImage: true } : {}),
         ...(/^(?:legacy|pi)-archive:/.test(item.turnId) ? { versionHash: item.versionHash } : {}) } : {}),
     processEvidence: Boolean(item && item.processEvidence),
     changedInTurn: Boolean(item && item.changedInTurn),

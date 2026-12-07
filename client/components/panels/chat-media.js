@@ -2,7 +2,7 @@
 (function (global) {
   'use strict';
   const tr = value => global.SoduWorkI18n?.translateText(value) || value;
-  const { url, spec, declaration, localDeclaration } = global.SoduWorkMediaDeclaration ||
+  const { url, spec, declaration, localDeclaration, emptyImageDeclaration } = global.SoduWorkMediaDeclaration ||
     (typeof require === 'function' ? require('../../core/media-declaration.js') : {});
   function card(doc, type, title) {
     const figure = doc.createElement('figure'); figure.className = 'nmedia-item nmedia-' + type;
@@ -68,6 +68,7 @@
         notice.dataset.mediaDiagnostic = local ? 'pending' : 'invalid';
         notice.textContent = tr(local ? '正在读取图片…' : '媒体声明格式无效');
         if (local) notice.dataset.localMediaDeclaration = source;
+        else if (emptyImageDeclaration(source)) notice.dataset.emptyImageDeclaration = '';
         (pre || code).replaceWith(notice);
         return;
       }

@@ -204,10 +204,16 @@
     // Separator-bounded so 'contest' does not match 'test' or 'logistic' 'log'.
     return PROCESS_WORDS.some(word => new RegExp(`(?:^|[-_.])${word}(?:[-_.]|$)`).test(stem));
   }
-  function archivedJournalWebsite(file, files) {
+  function journalPreviewKind(path) {
+    if (/\.html?$/i.test(path)) return 'website';
+    return isImage({ path }) ? 'image' : '';
+  }
+  function archivedJournalPreview(file, files) {
     const journal = file?.journalOrigin, change = file?.change;
-    if (!journal || !change || file.artifactId || !/\.html?$/i.test(change.path)) return null;
-    const versions = asFiles(files).filter(item => item.versionId && item.artifactId && item.kind === 'website' && !item.deleted);
+    if (!journal || !change || file.artifactId) return null;
+    const kind = journalPreviewKind(change.path);
+    if (!kind) return null;
+    const versions = asFiles(files).filter(item => item.versionId && item.artifactId && item.kind === kind && !item.deleted);
     const match = candidates => workspaceFileTarget(change.path, candidates, journal.cwd);
     const owned = versions.filter(item => journal.turnId && item.turnId === journal.turnId ||
       (!journal.turnId || /^(?:pi-history|turn):/.test(item.turnId)) && Number.isSafeInteger(journal.userMessageIndex) &&
@@ -225,7 +231,7 @@
     const current = asFiles(files).map(file => ({ ...file }));
     const changes = Array.isArray(changeSet?.files) ? changeSet.files : [];
     if (!changes.length) return current;
-    const archivedSites = current.filter(file => file.versionId && file.kind === 'website');
+    const archivedPreviews = current.filter(file => file.versionId && ['website', 'image'].includes(file.kind));
     const workspace = current.filter(file => !file.versionId);
     const journalOrigin = { cwd: changeSet.cwd, turnId: changeSet.turnId, userMessageIndex: changeSet.userMessageIndex };
     const frozen = changeSet.turnId ? current.filter(file => file.versionId && file.turnId === changeSet.turnId)
@@ -238,7 +244,7 @@
       // have the very same path. They must never receive a later edit or delete.
       let file = workspaceFileTarget(raw, workspace, changeSet.cwd);
       if (!file) {
-        if (workspaceFileTarget(raw, frozen, changeSet.cwd) || archivedSites.length && archivedJournalWebsite({ change, journalOrigin }, archivedSites)) return;
+        if (workspaceFileTarget(raw, frozen, changeSet.cwd) || archivedPreviews.length && archivedJournalPreview({ change, journalOrigin }, archivedPreviews)) return;
         const name = raw.split(/[\\/]/).pop() || raw;
         const after = change.after || {};
         const root = String(changeSet.cwd || '').replace(/\\/g, '/').replace(/\/$/, '');
@@ -247,7 +253,7 @@
           name, relative: raw, path: absolute, kind: 'file',
           size: Number(after.size) || 0, at: Number(after.mtimeMs || change.before?.mtimeMs || changeSet.capturedAt) || 0,
           changedInTurn: true, primary: false, change,
-          ...(/\.html?$/i.test(raw) ? { journalOrigin } : {}),
+          ...(journalPreviewKind(raw) ? { journalOrigin } : {}),
           processEvidence: looksLikeProcessEvidence(target),
         };
         current.push(file);
@@ -259,7 +265,7 @@
       }
       if (change.action === 'deleted') file.deleted = true;
     });
-    return archivedSites.length ? current.filter(file => !file.journalOrigin || !archivedJournalWebsite(file, archivedSites)) : current;
+    return archivedPreviews.length ? current.filter(file => !file.journalOrigin || !archivedJournalPreview(file, archivedPreviews)) : current;
   }
   /* Long transcripts re-scan every text node on every full render. The label
      set and its fileTarget resolution were rebuilt per node, which made the
@@ -1135,12 +1141,20 @@
         const file = available.find(item=>key(item)===node.dataset.openApp);
         if (file && isImage(file) && owns(message, file)) candidates.set(key(file),file);
       });
+      if (message.dataset.deliveryFinal === 'true') {
+        for (const file of available) {
+          if (file.generatedImage === true && file.versionId && file.turnId === message.dataset.deliveryTurn &&
+              file.primary === true && !file.deleted && !file.processEvidence && isImage(file) && owns(message, file)) {
+            candidates.set(key(file), file);
+            message.querySelectorAll('.nmd [data-empty-image-declaration]').forEach(placeholder => placeholder.remove());
+          }
+        }
+      }
       candidates.forEach(file => {
         if (!target || file.deleted) return;
         const shown = messageMedia(seen, target);
         if (shown.has(key(file))) return;
-        // This branch requires an explicit reference resolved in the trusted
-        // index. The implicit current-turn fallback below still rejects evidence.
+        // A verified native image can be shown even if the final reply omitted its filename.
         shown.add(key(file)); target.appendChild(imageCard(doc,file,ref));
       });
     });
@@ -1745,7 +1759,7 @@
     screenshotObserver?.disconnect();
     waitingScreenshots.clear();
   }
-  const api={presentDeliveryPaths,filesForTurn,deliveryTurns,scoped,taskOutputId,fileTarget,workspaceFileTarget,markdownPath,packageLink,mergeFileChanges,archivedJournalWebsite,mentions,linkify,decorate,sanitize,load,taskAttachment,openTaskFile,materialize,materializeTask,shouldRefresh,liveFilesChanged,
+  const api={presentDeliveryPaths,filesForTurn,deliveryTurns,scoped,taskOutputId,fileTarget,workspaceFileTarget,markdownPath,packageLink,mergeFileChanges,archivedJournalPreview,mentions,linkify,decorate,sanitize,load,taskAttachment,openTaskFile,materialize,materializeTask,shouldRefresh,liveFilesChanged,
     isImage,isVideo,readPreview,imageUrl,videoUrl,hydrateImages,hydrateVideos,recoverMediaLines,restorePreviousImages,
     isPluginDraft,pluginDrafts,mediaCarryCheck,_supersededDraftCard:supersededDraftCard,_claimInlineMedia:claimInlineMedia,
     _buildLinkIndex:buildLinkIndex,_decorateStateSignature:decorateStateSignature,resetDecorateCache};
