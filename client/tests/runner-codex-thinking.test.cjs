@@ -18,7 +18,7 @@ async function fixture(t, options = {}) {
     { id: 'single', reasoningLevels: ['low'], defaultReasoning: 'low' },
     { id: 'plain', reasoningLevels: [], defaultReasoning: '' },
   ];
-  t.mock.method(native, 'list', () => ({ ok: true, models: rows }));
+  t.mock.method(native, 'list', () => ({ ok: true, catalogAvailable: true, models: rows }));
   const calls = [], sessions = [];
   let turn = 0, hold = false, accepted = {}, failure = null;
   const adapter = createRunnerRuntimeAdapter({ app, runtimeSpec: catalog.runtime(options.adapterId || 'codex'),
@@ -45,7 +45,7 @@ async function fixture(t, options = {}) {
     sessions.push(session); return { session, handle: getRunnerSessionDetails(session).handle };
   };
   t.after(async () => { for (const session of sessions) await session.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
-  return { ...(await open()), app, ref, root, rows, calls, open,
+  return { ...(await open(false, options.openOptions)), app, ref, root, rows, calls, open,
     hold(value) { hold = value; }, reject(value) { failure = value; },
     requests: () => calls.filter(row => ['job.dispatch', 'job.comment'].includes(row.op)) };
 }
@@ -62,6 +62,33 @@ test('Codex exposes the selected native model levels, resets to the shared defau
   assert.equal((await f.handle.selectModel('single')).thinking.level, 'low');
   assert.equal((await f.handle.selectModel('plain')).thinking.supported, false);
   assert.equal((await f.handle.setThinkingLevel('high')).ok, false);
+});
+
+test('a requirement assigned to local Codex sends its first turn with the account model shown in the session', async t => {
+  const f = await fixture(t, { openOptions: { modelName: '' } });
+  const { session, handle } = f;
+  assert.equal(session.snapshot().modelSelection.name, 'balanced');
+
+  const task = { id: 'task', title: 'Write a short HTML story' };
+  t.mock.method(global, 'fetch', async url => {
+    if (url.endsWith('/tasks/task')) return Response.json(task);
+    if (url.endsWith('/attachments')) return Response.json([]);
+    assert.ok(url.endsWith('/conversation-turn'));
+    return Response.json({ turn: { state: 'queued' }, task });
+  });
+  async function submitRequirement(turnId) {
+    const input = await require('../main/pi-session/task-input').prepare({ hub: 'http://fixture' },
+      task.id, session.id, turnId, task.title, { agentId: 'local:codex', model: '' }, { handle });
+    const turn = session.send({ text: input.text, attachments: input.attachments,
+      options: { taskId: task.id, modelName: input.modelName, controlled: input.controlled } });
+    assert.equal(turn.accepted, true, turn.result?.reason);
+    assert.equal((await turn.completion).ok, true);
+  }
+  await submitRequirement('first-turn');
+  assert.equal((await handle.selectModel('limited')).ok, true);
+  await submitRequirement('second-turn');
+  assert.deepEqual(f.requests().map(row => [row.op, row.input.cfg.codex_model]),
+    [['job.dispatch', 'balanced'], ['job.comment', 'limited']]);
 });
 
 test('Codex reasoning preferences survive model selection and reopening without changing legacy model records', async t => {

@@ -2297,7 +2297,10 @@ async function createRunnerHandle(request, defaults, initialSession) {
         (state.started && !state.dispatchReady);
       {
         const taskModelOverride = options?.taskId && !options.controlled && typeof options.modelName === 'string';
-        const modelName = taskModelOverride ? options.modelName : state.modelSelection.capture();
+        // Agent-only Codex assignments use the account model shown in this conversation.
+        // Managed runtimes still resolve an explicit empty task model at execution time.
+        const modelName = taskModelOverride && (options.modelName || adapterId !== 'codex')
+          ? options.modelName : state.modelSelection.capture();
         if (adapterId === 'codex' && !modelName && !nativeDefaultAvailable && !options?.controlled) return { accepted: false, result: { ok: false,
           reason: initialCatalog?.reason || '请选择可用的 Codex 模型后再发送。' } };
         if (rejectedModels.has(modelName)) return { accepted: false, result: { ok: false, reason: ACCOUNT_MODEL_UNAVAILABLE } };
