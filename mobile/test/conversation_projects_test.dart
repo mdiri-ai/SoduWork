@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:soduwork_mobile/core/conversation_projects.dart';
@@ -44,9 +47,11 @@ void main() {
     final rows = await store.read();
     expect(rows.any((row) => row.id == erased), isFalse);
     expect(rows.any((row) => row.id == local), isTrue);
+    await pumpEventQueue();
     expect(api.rows.singleWhere((row) => row['id'] == local)['name'], 'Created before upgrade');
     final count = api.writes.length;
     await store.read();
+    await pumpEventQueue();
     expect(api.writes, hasLength(count));
     await store.save('Renamed on mobile', id: local);
     await store.moveChat(local, 'cloud-task:two', {});
@@ -97,6 +102,491 @@ void main() {
       );
     },
   );
+
+  test('project reads share one pending draft publication without waiting', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Pending');
+    api.upgrade();
+    final started = Completer<void>();
+    final release = Completer<void>();
+    api.beforeWrite = (id) async {
+      if (id != draft) return;
+      if (!started.isCompleted) started.complete();
+      await release.future;
+    };
+    final callsBefore = api.writes.length;
+    List<ConversationProject>? first;
+    List<ConversationProject>? second;
+    final firstRead = store.read().then((rows) => first = rows);
+    await started.future;
+    final otherStore = ConversationProjects('https://hub.test', 'alice', api: api);
+    final secondRead = otherStore.read().then((rows) => second = rows);
+    try {
+      await pumpEventQueue();
+      expect(first?.map((row) => row.id), ['project-one', draft]);
+      expect(second?.map((row) => row.id), ['project-one', draft]);
+      expect(api.writes, hasLength(callsBefore + 1));
+      expect(api.rows.map((row) => row['id']), ['project-one']);
+    } finally {
+      release.complete();
+      await Future.wait([firstRead, secondRead]);
+      await pumpEventQueue();
+    }
+    expect(api.rows.last['id'], draft);
+  });
+
+  test('an edit supersedes a later draft before its queued publication', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final first = await store.create('One');
+    final second = await store.create('Two');
+    api.upgrade();
+    final started = Completer<void>();
+    final release = Completer<void>();
+    api.beforeWrite = (id) async {
+      if (id != first) return;
+      started.complete();
+      await release.future;
+    };
+    final writesBefore = api.writes.length;
+
+    await store.read();
+    await started.future;
+    final remove = store.remove(second);
+    release.complete();
+    await remove;
+    await pumpEventQueue();
+
+    expect(api.writes, hasLength(writesBefore + 1));
+    expect(api.rows.map((row) => row['id']), ['project-one', first]);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  test('a rejected draft remains editable and deletable on an upgraded Hub', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Pending');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw const ApiFailure('Draft rejected', status: 422);
+    };
+    final callsBefore = api.writes.length;
+
+    expect((await store.read()).map((row) => row.id), ['project-one', draft]);
+    await pumpEventQueue();
+    expect((await _pendingDrafts(store))[draft]['name'], 'Pending');
+    expect(api.rows.map((row) => row['id']), ['project-one']);
+
+    await store.save('Renamed locally', id: draft);
+    expect((await _pendingDrafts(store))[draft]['name'], 'Renamed locally');
+    await store.remove(draft);
+    expect(await _pendingDrafts(store), isEmpty);
+    expect(api.writes, hasLength(callsBefore + 1));
+    final cached = await ConversationProjects('https://hub.test', 'alice').read();
+    expect(cached.map((row) => row.id), ['project-one']);
+  });
+
+  test('unchanged rejected drafts are not retried after publication completes', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Original name');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw const ApiFailure('Draft rejected', status: 422);
+    };
+    final writesBefore = api.writes.length;
+
+    for (var read = 0; read < 3; read++) {
+      await store.read();
+      await pumpEventQueue();
+    }
+    expect(api.writes, hasLength(writesBefore + 1));
+    expect((await _pendingDrafts(store))[draft]['name'], 'Original name');
+
+    await store.save('New name', id: draft);
+    api.beforeWrite = null;
+    await store.read();
+    await pumpEventQueue();
+    expect(api.rows.last['name'], 'New name');
+    expect(await _pendingDrafts(store), isEmpty);
+    expect(api.writes, hasLength(writesBefore + 2));
+  });
+
+  test('a failed conflict refresh preserves the readable directory and draft', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Pending conflict');
+    api.upgrade();
+    final readsBefore = api.reads;
+    final writesBefore = api.writes.length;
+    api.beforeWrite = (id) {
+      if (id == draft) throw const ApiFailure('Conflict', status: 409);
+    };
+    api.beforeRead = (read) {
+      if (read == readsBefore + 2) {
+        throw const ApiFailure('Unavailable', status: 503);
+      }
+    };
+
+    expect((await store.read()).map((row) => row.id), ['project-one', draft]);
+    await pumpEventQueue();
+    expect(api.reads, readsBefore + 2);
+    expect(api.writes, hasLength(writesBefore + 1));
+    expect((await _pendingDrafts(store))[draft]['name'], 'Pending conflict');
+    final cached = await ConversationProjects('https://hub.test', 'alice').read();
+    expect(cached.map((row) => row.id), ['project-one', draft]);
+  });
+
+  test('a timed-out draft does not block publishing another draft', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final first = await store.create('One');
+    final second = await store.create('Two');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == first) throw TimeoutException('Draft request timed out');
+    };
+
+    expect((await store.read()).map((row) => row.id), ['project-one', first, second]);
+    await pumpEventQueue();
+    expect(api.rows.map((row) => row['id']), ['project-one', second]);
+    expect((await _pendingDrafts(store)).keys, [first]);
+    final writesAfterFailure = api.writes.length;
+    for (var read = 0; read < 3; read++) {
+      await store.read();
+      await pumpEventQueue();
+    }
+    expect(api.writes, hasLength(writesAfterFailure));
+  });
+
+  test('one conflict refresh confirms only the matching persisted draft', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final confirmed = await store.create('Confirmed');
+    final unresolved = await store.create('Unresolved');
+    api.upgrade();
+    final readsBefore = api.reads;
+    final writesBefore = api.writes.length;
+    api.beforeWrite = (id) {
+      api.rows.add({
+        'id': id,
+        'name': id == confirmed ? 'Confirmed' : 'Unresolved',
+        'revision': 1,
+        'chatIds': id == confirmed ? <String>[] : ['task:other'],
+      });
+      throw const ApiFailure('Conflict', status: 409);
+    };
+
+    await store.read();
+    await pumpEventQueue();
+    expect((await _pendingDrafts(store)).keys, [unresolved]);
+    expect(api.reads, readsBefore + 2);
+    expect(api.writes, hasLength(writesBefore + 2));
+  });
+
+  test('an account change prevents late publication from clearing or continuing', () async {
+    final api = _Api()..cloudOnly = true;
+    var current = true;
+    final store = ConversationProjects(
+      'https://hub.test',
+      'alice',
+      api: api,
+      isCurrent: () => current,
+    );
+    final first = await store.create('One');
+    final second = await store.create('Two');
+    api.upgrade();
+    final started = Completer<void>();
+    final release = Completer<void>();
+    api.beforeWrite = (id) async {
+      if (id != first) return;
+      if (!started.isCompleted) started.complete();
+      await release.future;
+    };
+    final writesBefore = api.writes.length;
+
+    final read = store.read();
+    await started.future;
+    current = false;
+    release.complete();
+    await read;
+    await pumpEventQueue();
+    expect(api.writes, hasLength(writesBefore + 1));
+    expect(api.rows.map((row) => row['id']), ['project-one', first]);
+    expect((await _pendingDrafts(store)).keys, [first, second]);
+  });
+
+  test('a late acknowledgement preserves a newer local draft fingerprint', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Original');
+    api.upgrade();
+    final started = Completer<void>();
+    final release = Completer<void>();
+    api.beforeWrite = (id) async {
+      if (id != draft) return;
+      if (!started.isCompleted) started.complete();
+      await release.future;
+    };
+
+    final read = store.read();
+    await started.future;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '${store.storageKey}:emptyProjects',
+        jsonEncode({draft: {'name': 'Changed elsewhere', 'revision': 0}}),
+      );
+    } finally {
+      release.complete();
+      await read;
+      await pumpEventQueue();
+    }
+    expect(api.rows.last['name'], 'Original');
+    expect((await _pendingDrafts(store))[draft]['name'], 'Changed elsewhere');
+  });
+
+
+  test('late publication is rebased with a CAS for the visible newer name', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Original name');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw TimeoutException('No acknowledgement');
+    };
+    await store.read();
+    await pumpEventQueue();
+    await store.save('New name', id: draft);
+    await store.read();
+    await pumpEventQueue();
+
+    api.beforeWrite = null;
+    api.rows.add({
+      'id': draft,
+      'name': 'Original name',
+      'revision': 1,
+      'chatIds': <String>[],
+    });
+    final visible = (await store.read()).singleWhere((row) => row.id == draft);
+    expect(visible.name, 'New name');
+    await pumpEventQueue();
+
+    expect(api.writes.last['revision'], 1);
+    expect(api.rows.last['name'], 'New name');
+    expect(api.rows.last['revision'], 2);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+test('discard fences an already-winning old create without another foreground read', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Discard me');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw TimeoutException('No acknowledgement');
+    };
+    await store.read();
+    await pumpEventQueue();
+    final writesBefore = api.writes.length;
+    var delivered = false;
+    api.beforeWrite = (id) {
+      if (id == draft && !delivered) {
+        delivered = true;
+        api.rows.add({
+          'id': draft,
+          'name': 'Discard me',
+          'revision': 1,
+          'chatIds': <String>[],
+        });
+      }
+    };
+
+    await store.remove(draft);
+    await pumpEventQueue();
+
+    expect(api.writes.skip(writesBefore).map((write) => write['revision']), [0, 1]);
+    expect(api.writes.last['deleted'], isTrue);
+    expect(api.rows.last['revision'], 2);
+    expect(api.rows.last['deleted'], isTrue);
+    expect((await store.read()).map((row) => row.id), ['project-one']);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  test('discard fences an absent row before its old create can arrive', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Discard me');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw TimeoutException('No acknowledgement');
+    };
+    await store.read();
+    await pumpEventQueue();
+    api.beforeWrite = null;
+
+    await store.remove(draft);
+    await pumpEventQueue();
+
+    expect(api.writes.last['revision'], 0);
+    expect(api.rows.last['revision'], 1);
+    expect(api.rows.last['deleted'], isTrue);
+    await expectLater(
+      api.saveConversationProject(draft, {
+        'name': 'Discard me',
+        'revision': 0,
+        'deleted': false,
+        'keepEmpty': true,
+        'chatIds': <String>[],
+      }),
+      throwsA(isA<ApiFailure>().having((error) => error.status, 'status', 409)),
+    );
+    expect(api.rows.last['deleted'], isTrue);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  test('a lost discard acknowledgement is retired by a newer tombstone', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Discard me');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw const ApiFailure('No acknowledgement');
+    };
+    await store.read();
+    await pumpEventQueue();
+    final writesBefore = api.writes.length;
+    final readsBefore = api.reads;
+
+    await store.remove(draft);
+    await pumpEventQueue();
+    expect(api.reads, readsBefore + 2);
+    expect((await _pendingDrafts(store))[draft]['discarded'], isTrue);
+    expect(api.writes, hasLength(writesBefore + 1));
+
+    api.rows.add({
+      'id': draft,
+      'name': '',
+      'revision': 1,
+      'deleted': true,
+      'chatIds': <String>[],
+    });
+    expect((await store.read()).map((row) => row.id), ['project-one']);
+    await pumpEventQueue();
+
+    expect(api.writes, hasLength(writesBefore + 1));
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  test('a conflicting live project with members preserves a separate recoverable draft', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final draft = await store.create('Attempted name');
+    api.upgrade();
+    api.beforeWrite = (id) {
+      if (id == draft) throw TimeoutException('No acknowledgement');
+    };
+    await store.read();
+    await pumpEventQueue();
+    await store.save('Local intent', id: draft);
+    final writesBefore = api.writes.length;
+
+    api.beforeWrite = null;
+    api.rows.add({
+      'id': draft,
+      'name': 'Attempted name',
+      'revision': 1,
+      'chatIds': ['cloud-task:other'],
+    });
+    final rows = await store.read();
+    final separate = rows.singleWhere((row) => row.name == 'Local intent');
+    expect(separate.id, isNot(draft));
+    expect(rows.singleWhere((row) => row.id == draft).chatIds, ['cloud-task:other']);
+    await pumpEventQueue();
+    expect((await _pendingDrafts(store)).keys, [separate.id]);
+    expect((await store.read()).singleWhere((row) => row.id == separate.id).name, 'Local intent');
+    await store.save('Recovered local intent', id: separate.id);
+    expect((await _pendingDrafts(store))[separate.id]['name'], 'Recovered local intent');
+    await store.remove(separate.id);
+
+    expect(api.writes, hasLength(writesBefore));
+    expect(api.rows.last['name'], 'Attempted name');
+    expect(api.rows.last['chatIds'], ['cloud-task:other']);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  test('a recovered draft can receive a conversation without changing the original project', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final original = await store.create('Local intent');
+    api.upgrade();
+    api.rows.add({
+      'id': original,
+      'name': 'From PC',
+      'revision': 1,
+      'chatIds': ['cloud-task:existing'],
+    });
+    final recovered = (await store.read()).singleWhere(
+      (row) => row.name == 'Local intent',
+    );
+    await pumpEventQueue();
+    api.directoryRevision = 'before-recovered-move';
+
+    await store.moveChat(recovered.id, 'cloud-task:new', {});
+
+    expect(api.batches, hasLength(1));
+    final edits = api.batches.single['edits'] as List;
+    expect(edits, hasLength(1));
+    expect(edits.single['id'], recovered.id);
+    expect(edits.single['revision'], 0);
+    expect(api.rows.last['chatIds'], ['cloud-task:new']);
+    final originalRow = api.rows.singleWhere((row) => row['id'] == original);
+    expect(originalRow['chatIds'], ['cloud-task:existing']);
+    expect(originalRow['revision'], 1);
+    expect(await _pendingDrafts(store), isEmpty);
+  });
+
+  for (final missingRoute in [false, true]) {
+    test('an unsafe active draft is recovered without a fallback PUT (404: $missingRoute)', () async {
+      final api = _Api()..cloudOnly = true;
+      final store = ConversationProjects('https://hub.test', 'alice', api: api);
+      final draft = await store.create('Original name');
+      api.upgrade();
+      api.beforeWrite = (id) {
+        if (id == draft) throw TimeoutException('No acknowledgement');
+      };
+      await store.read();
+      await pumpEventQueue();
+      await store.save('New name', id: draft);
+
+      api
+        ..beforeWrite = null
+        ..guardedRouteAvailable = !missingRoute;
+      api.rows.add({
+        'id': draft,
+        'name': 'Original name',
+        'revision': 1,
+        'chatIds': <String>[],
+        if (!missingRoute) 'nativeMembers': ['private-member'],
+      });
+      await store.read();
+      await pumpEventQueue();
+      final rows = await store.read();
+      final recovered = rows.singleWhere((row) => row.name == 'New name');
+      expect(recovered.id, isNot(draft));
+      expect(rows.singleWhere((row) => row.id == draft).name, 'Original name');
+      await pumpEventQueue();
+      expect(api.guardedWrites, hasLength(1));
+      expect(api.legacyWrites.where((write) => write['revision'] == 1), isEmpty);
+      expect(api.rows.last['revision'], 1);
+      if (!missingRoute) {
+        expect(api.rows.last['nativeMembers'], ['private-member']);
+      }
+      expect((await _pendingDrafts(store)).keys, [recovered.id]);
+    });
+  }
+
   test('old Hub refuses a two-project move before any project PUT', () async {
     final api = _Api()..cloudOnly = true;
     final store = ConversationProjects('https://hub.test', 'alice', api: api);
@@ -290,7 +780,14 @@ void main() {
   );
 }
 
+Future<Map<String, dynamic>> _pendingDrafts(ConversationProjects store) async {
+  final prefs = await SharedPreferences.getInstance();
+  return jsonDecode(prefs.getString('${store.storageKey}:emptyProjects') ?? '{}')
+      as Map<String, dynamic>;
+}
+
 class _Api extends SoduWorkApi {
+  static final _projectId = RegExp(r'^project-[\w-]{1,110}$');
   final rows = <Map<String, dynamic>>[
     {
       'id': 'project-one',
@@ -300,12 +797,19 @@ class _Api extends SoduWorkApi {
     },
   ];
   final writes = <Map<String, dynamic>>[];
+  final legacyWrites = <Map<String, dynamic>>[];
+  final guardedWrites = <Map<String, dynamic>>[];
   final batches = <Map<String, dynamic>>[];
   String? directoryRevision;
   void Function()? beforeBatch;
+  FutureOr<void> Function(int)? beforeRead;
+  FutureOr<void> Function(String)? beforeWrite;
+  int reads = 0;
   bool conflict = false;
   bool cloudOnly = false;
   bool supportsEmpty = false;
+  bool supportsEmptyProjectWriteFence = false;
+  bool guardedRouteAvailable = true;
   _Api()
     : super(
         store: DeviceStore(),
@@ -314,12 +818,23 @@ class _Api extends SoduWorkApi {
           environment: SoduWorkEnvironment.development,
         ),
       );
+  void upgrade() {
+    supportsEmpty = true;
+    supportsEmptyProjectWriteFence = true;
+    cloudOnly = false;
+  }
+
   @override
-  Future<Map<String, dynamic>> conversationProjects() async => {
-    'items': rows.map((r) => Map<String, dynamic>.from(r)).toList(),
-    if (supportsEmpty) 'supportsEmptyProjects': true,
-    if (directoryRevision != null) 'directoryRevision': directoryRevision,
-  };
+  Future<Map<String, dynamic>> conversationProjects() async {
+    reads++;
+    await beforeRead?.call(reads);
+    return {
+      'items': rows.map((r) => Map<String, dynamic>.from(r)..remove('nativeMembers')).toList(),
+      if (supportsEmpty) 'supportsEmptyProjects': true,
+      if (supportsEmptyProjectWriteFence) 'supportsEmptyProjectWriteFence': true,
+      if (directoryRevision != null) 'directoryRevision': directoryRevision,
+    };
+  }
   @override
   Future<Map<String, dynamic>> saveConversationProjectBatch(
     String revision,
@@ -332,6 +847,7 @@ class _Api extends SoduWorkApi {
     }
     final saved = <Map<String, dynamic>>[];
     for (final edit in edits) {
+      _checkProjectId(edit['id'] as String);
       final before = rows.where((row) => row['id'] == edit['id']).firstOrNull;
       expect(edit['revision'], before?['revision'] ?? 0);
       saved.add({
@@ -351,13 +867,46 @@ class _Api extends SoduWorkApi {
     directoryRevision = 'after-${batches.length}';
     return {'items': saved};
   }
+  void _checkProjectId(String id) {
+    if (!_projectId.hasMatch(id)) {
+      throw const ApiFailure('Invalid project ID', status: 422);
+    }
+  }
+
   @override
   Future<Map<String, dynamic>> saveConversationProject(
     String id,
     Map<String, dynamic> data,
+  ) {
+    legacyWrites.add(Map.from(data));
+    return _saveProject(id, data);
+  }
+
+  @override
+  Future<Map<String, dynamic>> saveEmptyConversationProject(
+    String id,
+    Map<String, dynamic> data,
   ) async {
+    guardedWrites.add({'id': id, ...data});
+    if (!guardedRouteAvailable) {
+      throw const ApiFailure('Guarded route unavailable', status: 404);
+    }
+    return _saveProject(id, {
+      ...data,
+      'keepEmpty': true,
+      'chatIds': <String>[],
+    }, guarded: true);
+  }
+
+  Future<Map<String, dynamic>> _saveProject(
+    String id,
+    Map<String, dynamic> data, {
+    bool guarded = false,
+  }) async {
+    _checkProjectId(id);
     if (conflict) throw const ApiFailure('项目已在其他设备更新', status: 409);
     writes.add(Map.from(data));
+    await beforeWrite?.call(id);
     final index = rows.indexWhere((r) => r['id'] == id);
     if (cloudOnly && index < 0 && (data['chatIds'] as List).isEmpty) {
       throw const ApiFailure('只有包含云端会话的分组才会同步', status: 422);
@@ -365,7 +914,14 @@ class _Api extends SoduWorkApi {
     final before = index < 0
         ? <String, dynamic>{'chatIds': <String>[]}
         : rows[index];
-    expect(data['revision'], before['revision'] ?? 0);
+    if (data['revision'] != (before['revision'] ?? 0)) {
+      throw const ApiFailure('项目已在其他设备更新', status: 409);
+    }
+    if (guarded &&
+        ((before['chatIds'] as List?)?.isNotEmpty == true ||
+            (before['nativeMembers'] as List?)?.isNotEmpty == true)) {
+      throw const ApiFailure('Project changed', status: 409);
+    }
     final after = {
       ...before,
       ...data,

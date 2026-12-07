@@ -1295,6 +1295,17 @@ class SoduWorkApi {
     ),
   );
 
+  Future<Map<String, dynamic>> saveEmptyConversationProject(
+    String id,
+    Map<String, dynamic> data,
+  ) async => _asMap(
+    await _authorized(
+      'PUT',
+      '/api/v1/conversation-projects/${Uri.encodeComponent(id)}/empty',
+      body: data,
+    ),
+  );
+
   Future<Map<String, dynamic>> saveConversationProjectBatch(
     String directoryRevision,
     List<Map<String, dynamic>> edits,

@@ -2,6 +2,7 @@
 import json
 import re
 from hashlib import sha256
+from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import and_, false, or_, select, text, update
@@ -117,7 +118,7 @@ async def list_projects(includeEmpty: bool = False, orderClientId: str = "",
     order = orders[0] if len(orders) == 1 else None
     ranks = {identity: index for index, identity in enumerate(order.project_ids)} if order else {}
     items.sort(key=lambda item: ranks.get(item["id"], len(ranks)))
-    result = {"items": items, "supportsEmptyProjects": True,
+    result = {"items": items, "supportsEmptyProjects": True, "supportsEmptyProjectWriteFence": True,
               "directoryRevision": _directory_revision(owner, items)}
     if desktop:
         result["deviceProjectOrder"] = {"revision": order.revision if order else 0, "ids": list(ranks)}
@@ -160,10 +161,27 @@ async def save_order(data: dict = Body(...), client: Client = Depends(current_cl
 @router.put("/{project_id}")
 async def save_project(project_id: str, data: dict = Body(...), client: Client = Depends(current_client),
                        session: AsyncSession = Depends(get_session)):
+    return await _save_project(project_id, data, client, session)
+
+
+@router.put("/{project_id}/empty")
+async def save_empty_project(
+    project_id: str,
+    data: Annotated[dict, Body()],
+    client: Annotated[Client, Depends(current_client)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    return await _save_project(project_id, {**data, "keepEmpty": True, "chatIds": []}, client, session,
+                               require_empty_membership=True)
+
+
+async def _save_project(project_id, data, client, session, *, require_empty_membership=False):
     owner = _owner(client)
     try:
         await _lock_project_writes(session, owner)
-        result = await _stage_project(session, owner, project_id, data)
+        result = await _stage_project(
+            session, owner, project_id, data, require_empty_membership=require_empty_membership,
+        )
         await session.commit()
     except HTTPException:
         await session.rollback()
@@ -204,7 +222,7 @@ async def save_projects(data: dict = Body(...), client: Client = Depends(current
     return {"items": results}
 
 
-async def _stage_project(session, owner, project_id, data):
+async def _stage_project(session, owner, project_id, data, *, require_empty_membership=False):
     if not _PROJECT_ID.fullmatch(project_id):
         raise HTTPException(422, "项目标识无效")
     name = str(data.get("name") or "").strip()
@@ -218,6 +236,8 @@ async def _stage_project(session, owner, project_id, data):
         raise HTTPException(422, "项目会话数量无效")
     existing = await session.get(ConversationProject, (owner, project_id))
     existing_members = json.loads(existing.members) if existing else []
+    if require_empty_membership and existing_members:
+        raise HTTPException(409, "项目已在其他设备更新，请刷新后重试")
     allowed = await _cloud_ids(session, owner, values + [member["session"] for member in existing_members])
     members = []
     for value in values:

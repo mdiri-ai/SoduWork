@@ -301,10 +301,46 @@ class ConversationProjectsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(removed.json()["deleted"])
         self.assertEqual((await self.http.get(url)).json()["items"], [removed.json()])
 
-    async def seed_legacy(self, members):
+    async def test_hidden_native_member_blocks_empty_project_tombstone(self):
+        native_members = [{"client": "pc", "session": "native"}]
+        await self.seed_legacy(native_members, share_empty=True)
+        url = "/api/v1/conversation-projects"
+        before = await self.http.get(url, params={"includeEmpty": True}, headers={"device": "phone"})
+        self.assertEqual(before.status_code, 200, before.text)
+        self.assertTrue(before.json()["supportsEmptyProjectWriteFence"])
+        self.assertEqual(before.json()["items"], [
+            {"id": "project-one", "name": "Legacy", "revision": 1, "deleted": False, "chatIds": []},
+        ])
+
+        denied = await self.http.put(f"{url}/project-one/empty",
+                                     json={"name": "Delete", "revision": 1, "deleted": True},
+                                     headers={"device": "phone"})
+        self.assertEqual(denied.status_code, 409, denied.text)
+        self.assertEqual(denied.json(), {"detail": "项目已在其他设备更新，请刷新后重试"})
+        async with self.sessions() as session:
+            row = await session.get(ConversationProject, ("alice", "project-one"))
+            self.assertEqual((row.name, row.revision, row.deleted, row.share_empty), ("Legacy", 1, False, True))
+            self.assertEqual(json.loads(row.members), native_members)
+
+    async def test_empty_project_tombstone_fences_stale_draft_creation(self):
+        url = "/api/v1/conversation-projects"
+        removed = await self.http.put(f"{url}/project-one/empty", headers={"device": "phone"}, json={
+            "name": "Removed locally", "revision": 0, "deleted": True, "chatIds": ["cloud-task:one"],
+        })
+        tombstone = {"id": "project-one", "name": "", "revision": 1, "deleted": True, "chatIds": []}
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(removed.json(), tombstone)
+
+        stale = await self.save({"name": "Old draft", "revision": 0, "keepEmpty": True}, device="phone")
+        self.assertEqual(stale.status_code, 409, stale.text)
+        after = await self.http.get(url, params={"includeEmpty": True}, headers={"device": "phone"})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json()["items"], [tombstone])
+
+    async def seed_legacy(self, members, *, share_empty=False):
         async with self.sessions() as session:
             session.add(ConversationProject(owner_user_id="alice", id="project-one", name="Legacy",
-                                            revision=1, members=json.dumps(members)))
+                                            revision=1, members=json.dumps(members), share_empty=share_empty))
             await session.commit()
 
     async def test_native_only_legacy_group_is_not_discovered_on_other_devices(self):

@@ -14,6 +14,42 @@ import 'package:soduwork_mobile/models/work_models.dart';
 import 'package:image_picker/image_picker.dart';
 
 void main() {
+  test('empty project edits use only the authenticated guarded endpoint', () async {
+    const id = 'project-test';
+    final body = {'name': 'Draft', 'revision': 3, 'deleted': true};
+    var calls = 0;
+    final api = _api(
+      MockClient((request) async {
+        calls++;
+        expect(request.method, 'PUT');
+        expect(request.url.path, '/api/v1/conversation-projects/$id/empty');
+        expect(request.headers['Authorization'], 'Device mobile-session');
+        expect(jsonDecode(request.body), body);
+        if (calls == 1) {
+          return _jsonResponse({
+            'id': id,
+            'revision': 4,
+            'deleted': true,
+            'chatIds': [],
+          });
+        }
+        return http.Response(
+          '{"detail":"Not Found"}',
+          404,
+          headers: {'content-type': 'application/json'},
+        );
+      }),
+    );
+    addTearDown(api.client.close);
+
+    expect((await api.saveEmptyConversationProject(id, body))['revision'], 4);
+    await expectLater(
+      api.saveEmptyConversationProject(id, body),
+      throwsA(isA<ApiFailure>().having((error) => error.status, 'status', 404)),
+    );
+    expect(calls, 2);
+  });
+
   test(
     'cloud catalogs reject successful proxy pages and incompatible shapes',
     () async {
