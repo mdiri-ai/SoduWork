@@ -838,9 +838,10 @@
             .flatMap(value => JSON.parse(value.hash)?.chatIds || [])]);
         const getAccount = () => store.getAccount ? store.getAccount() : store.get();
         const local = new Map(getAccount().projects.filter(row => !row.appId).map(row => [row.id, row]));
-        for (const id of new Set([...local.keys(), ...remote.keys(), ...Object.keys(checkpoints)])) {
-          if (!current()) return;
-          // A previous project's save may have awaited while this project was edited.
+        const ids = [...new Set([...local.keys(), ...remote.keys(), ...Object.keys(checkpoints)])];
+        const directoryRevision = reply.directoryRevision;
+        const atomic = typeof directoryRevision === 'string' && !!api.saveConversationProjects;
+        const plan = id => {
           const here = getAccount().projects.find(row => row.id === id && !row.appId);
           const there = remote.get(id), saved = checkpoints[id];
           const knownShared = !!remoteShape(there) || !!(saved && saved.hash !== 'null');
@@ -856,15 +857,57 @@
           const removed = !here && getAccount().removedProjectIds?.includes(id);
           const dirty = here ? (saved ? hash !== savedHash : hash !== 'null' && !there)
             : removed && saved && savedHash !== 'null';
+          let edit = null;
           if (dirty) {
             const body = shape(here, includeEmpty) || {name: saved.name, chatIds: [], deleted: true};
             if (emptySupported) body.keepEmpty = true;
-            const updated = await api.saveConversationProject(id, {...body, revision: saved?.revision || 0});
+            const revision = saved?.revision || 0;
+            // A previous batch may have committed even if we lost the response.
+            const alreadySaved = atomic && there?.revision > revision &&
+              (body.deleted ? there.deleted : !there.deleted && body.name === there.name &&
+                JSON.stringify(body.chatIds) === JSON.stringify(there.chatIds));
+            if (!alreadySaved) edit = {id, ...body, revision};
+          }
+          return {here, there, saved, hash, removed, edit};
+        };
+        const edits = ids.map(plan).filter(entry => entry.edit);
+        const committed = new Set();
+        const confirm = ({edit: body, hash, removed}, updated) => {
+          checkpoints[body.id] = {version: 2, revision: updated.revision, hash,
+            name: updated.name || body.name, ...(removed ? {ownRemoval: true} : {})};
+          remote.set(body.id, updated);
+        };
+        if (atomic && edits.length) {
+          const reply = await api.saveConversationProjects(
+            directoryRevision, edits.map(entry => entry.edit));
+          if (!current()) return;
+          const rows = Array.isArray(reply?.items) ? reply.items : [];
+          const acknowledgements = new Map(rows.map(row => [row?.id, row]));
+          if (rows.length !== edits.length || edits.some(({edit}) =>
+            acknowledgements.get(edit.id)?.revision !== edit.revision + 1)) {
+            throw Error('项目同步结果不完整，请刷新后重试');
+          }
+          for (const entry of edits) {
+            confirm(entry, acknowledgements.get(entry.edit.id));
+            committed.add(entry.edit.id);
+          }
+          storage.setItem(checkpointKey, JSON.stringify(checkpoints));
+        }
+        for (const id of ids) {
+          if (!current()) return;
+          const entry = plan(id);
+          const {here, there, saved, edit} = entry;
+          if (committed.has(id) || (atomic && edit)) {
+            // A local edit during the batch belongs to a subsequent snapshot.
+            if (edit) pending = true;
+            continue;
+          }
+          if (edit) {
+            const body = {...edit};
+            delete body.id;
+            const updated = await api.saveConversationProject(id, body);
             if (!current()) return;
-            remote.set(id, updated);
-            // Re-read: edits made while the request was in flight remain dirty.
-            checkpoints[id] = {version: 2, revision: updated.revision, hash, name: updated.name || body.name,
-              ...(removed ? {ownRemoval: true} : {})};
+            confirm(entry, updated);
           } else if (there) {
             const projected = remoteShape(there);
             if (!saved && shape(here) && digest(here) !== digest(projected, emptySupported)) {

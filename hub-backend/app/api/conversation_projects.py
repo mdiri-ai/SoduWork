@@ -1,9 +1,10 @@
 """Revision-checked sidebar edits; omission never deletes a project."""
 import json
 import re
+from hashlib import sha256
 
 from fastapi import APIRouter, Body, Depends, HTTPException
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, false, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,27 @@ from .account_conversations import _owner
 from .desktop_capabilities import is_desktop
 
 router = APIRouter(prefix="/api/v1/conversation-projects", tags=["conversation-projects"])
+_PROJECT_ID = re.compile(r"project-[\w-]{1,110}")
+
+
+def _directory_revision(owner, items):
+    rows = [[item["id"], item["revision"], item["deleted"], item["chatIds"]]
+            for item in sorted(items, key=lambda item: item["id"])]
+    return sha256(json.dumps([owner, rows], separators=(",", ":")).encode()).hexdigest()
+
+
+async def _lock_project_writes(session, owner):
+    # Serialize the directory check with every project edit, including single
+    # edits from older clients and inserts into a previously empty directory.
+    if session.get_bind().dialect.name == "postgresql":
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 847139))"),
+            {"owner": owner},
+        )
+    else:
+        # A write statement acquires SQLite's writer lock even with no matches.
+        await session.execute(update(ConversationProject).where(false()).values(
+            revision=ConversationProject.revision))
 
 def _cloud_member(member, allowed):
     return str(member.get("session") or "") in allowed
@@ -95,7 +117,8 @@ async def list_projects(includeEmpty: bool = False, orderClientId: str = "",
     order = orders[0] if len(orders) == 1 else None
     ranks = {identity: index for index, identity in enumerate(order.project_ids)} if order else {}
     items.sort(key=lambda item: ranks.get(item["id"], len(ranks)))
-    result = {"items": items, "supportsEmptyProjects": True}
+    result = {"items": items, "supportsEmptyProjects": True,
+              "directoryRevision": _directory_revision(owner, items)}
     if desktop:
         result["deviceProjectOrder"] = {"revision": order.revision if order else 0, "ids": list(ranks)}
     return result
@@ -138,7 +161,51 @@ async def save_order(data: dict = Body(...), client: Client = Depends(current_cl
 async def save_project(project_id: str, data: dict = Body(...), client: Client = Depends(current_client),
                        session: AsyncSession = Depends(get_session)):
     owner = _owner(client)
-    if not re.fullmatch(r"project-[\w-]{1,110}", project_id):
+    try:
+        await _lock_project_writes(session, owner)
+        result = await _stage_project(session, owner, project_id, data)
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except IntegrityError as error:
+        await session.rollback()
+        raise HTTPException(409, "项目已在其他设备更新，请刷新后重试") from error
+    from ..services.client_domain_events import account_changed
+    await account_changed(session, owner, "conversation-projects")
+    return result
+
+
+@router.post("/batch")
+async def save_projects(data: dict = Body(...), client: Client = Depends(current_client),
+                        session: AsyncSession = Depends(get_session)):
+    owner = _owner(client)
+    revision, edits = data.get("directoryRevision"), data.get("edits")
+    if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or not isinstance(edits, list) or not 1 <= len(edits) <= 5000
+            or any(not isinstance(edit, dict) or not isinstance(edit.get("id"), str)
+                   or not _PROJECT_ID.fullmatch(edit["id"]) for edit in edits)
+            or len({edit["id"] for edit in edits}) != len(edits)):
+        raise HTTPException(422, "项目批量编辑信息无效")
+    try:
+        await _lock_project_writes(session, owner)
+        if revision != _directory_revision(owner, await _items(session, owner, True)):
+            raise HTTPException(409, "项目已在其他设备更新，请刷新后重试")
+        results = [await _stage_project(session, owner, edit["id"], edit) for edit in edits]
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except IntegrityError as error:
+        await session.rollback()
+        raise HTTPException(409, "项目已在其他设备更新，请刷新后重试") from error
+    from ..services.client_domain_events import account_changed
+    await account_changed(session, owner, "conversation-projects")
+    return {"items": results}
+
+
+async def _stage_project(session, owner, project_id, data):
+    if not _PROJECT_ID.fullmatch(project_id):
         raise HTTPException(422, "项目标识无效")
     name = str(data.get("name") or "").strip()
     if not name or len(name) > 120:
@@ -179,18 +246,10 @@ async def save_project(project_id: str, data: dict = Body(...), client: Client =
             ConversationProject.owner_user_id == owner, ConversationProject.id == project_id,
             ConversationProject.revision == revision).values(**attrs))
         if result.rowcount != 1:
-            await session.rollback()
             raise HTTPException(409, "项目已在其他设备更新，请刷新后重试")
     else:
         if revision != 0:
             raise HTTPException(409, "项目版本已变化，请刷新后重试")
         session.add(ConversationProject(owner_user_id=owner, id=project_id, **attrs))
-    try:
-        await session.commit()
-    except IntegrityError:
-        await session.rollback()
-        raise HTTPException(409, "项目已在其他设备更新，请刷新后重试")
-    row = await session.get(ConversationProject, (owner, project_id), populate_existing=True)
-    from ..services.client_domain_events import account_changed
-    await account_changed(session, owner, "conversation-projects")
-    return _json(row, allowed, data.get("keepEmpty") is True)
+    return _json(ConversationProject(owner_user_id=owner, id=project_id, **attrs),
+                 allowed, data.get("keepEmpty") is True)

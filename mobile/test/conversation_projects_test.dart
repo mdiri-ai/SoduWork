@@ -56,9 +56,11 @@ void main() {
     expect(api.rows.singleWhere((row) => row['id'] == local)['deleted'], isTrue);
   });
   test(
-    'single-chat moves preserve unseen members and remove all aliases',
+    'single-chat moves send one batch that preserves unseen members and removes all aliases',
     () async {
-      final api = _Api();
+      final api = _Api()
+        ..supportsEmpty = true
+        ..directoryRevision = 'directory-1';
       api.rows.first['chatIds'] = ['member:opaque', 'task:one', 'account:copy'];
       api.rows.add({
         'id': 'project-two',
@@ -72,9 +74,22 @@ void main() {
         'account:copy',
         'cloud-task:one',
       });
+      expect(api.writes, isEmpty);
+      expect(api.batches.single['directoryRevision'], 'directory-1');
+      expect(
+        (api.batches.single['edits'] as List)
+            .map((edit) => [edit['id'], edit['revision']]),
+        [
+          ['project-one', 2],
+          ['project-two', 1],
+        ],
+      );
       expect(api.rows.first['chatIds'], ['member:opaque']);
       expect(api.rows.last['chatIds'], ['task:other', 'cloud-task:one']);
       await store.moveChat(null, 'cloud-task:one', {'cloud-task:one'});
+      expect(api.writes, isEmpty);
+      expect(api.batches, hasLength(2));
+      expect(api.batches.last['edits'], hasLength(1));
       expect(api.rows.last['chatIds'], ['task:other']);
       await expectLater(
         store.moveChat('project-two', 'account:pc-transport', {}),
@@ -82,6 +97,85 @@ void main() {
       );
     },
   );
+  test('old Hub refuses a two-project move before any project PUT', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    await store.create('Legacy draft');
+    final previousWrites = api.writes.length;
+    api
+      ..supportsEmpty = true
+      ..cloudOnly = false;
+    api.rows.add({
+      'id': 'project-two',
+      'name': 'Two',
+      'revision': 1,
+      'chatIds': <String>[],
+    });
+    await expectLater(
+      store.moveChat('project-two', 'cloud-task:one', {'account:visible'}),
+      throwsA(isA<FormatException>().having(
+        (error) => error.message,
+        'message',
+        contains('更新 Hub'),
+      )),
+    );
+    expect(api.writes, hasLength(previousWrites));
+    expect(api.batches, isEmpty);
+    expect(api.rows.first['chatIds'], ['member:opaque', 'account:visible']);
+    expect(api.rows.last['chatIds'], isEmpty);
+  });
+
+  test('moves to an older draft using the revision from its directory read', () async {
+    final api = _Api()..cloudOnly = true;
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    final target = await store.create('Legacy draft');
+    final previousWrites = api.writes.length;
+    api
+      ..supportsEmpty = true
+      ..cloudOnly = false
+      ..directoryRevision = 'before-moving';
+
+    await store.moveChat(target, 'cloud-task:one', {'account:visible'});
+
+    final batch = api.batches.single;
+    expect(batch['directoryRevision'], 'before-moving');
+    expect((batch['edits'] as List).last['id'], target);
+    expect((batch['edits'] as List).last['revision'], 0);
+    expect(api.writes, hasLength(previousWrites));
+    expect(api.rows.first['chatIds'], ['member:opaque']);
+    expect(api.rows.last['chatIds'], ['cloud-task:one']);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('${store.storageKey}:emptyProjects'), '{}');
+  });
+
+  test('a directory conflict during a single-row add makes no fallback writes', () async {
+    final api = _Api()
+      ..supportsEmpty = true
+      ..directoryRevision = 'directory-1';
+    api.rows.add({
+      'id': 'project-two',
+      'name': 'Two',
+      'revision': 1,
+      'chatIds': <String>[],
+    });
+    api.beforeBatch = () {
+      api.rows.last['chatIds'] = ['cloud-task:one'];
+      api.directoryRevision = 'directory-2';
+    };
+    final store = ConversationProjects('https://hub.test', 'alice', api: api);
+    await expectLater(
+      store.moveChat('project-one', 'cloud-task:one', {}),
+      throwsA(isA<ApiFailure>().having((error) => error.status, 'status', 409)),
+    );
+    expect(api.batches.single['directoryRevision'], 'directory-1');
+    expect(api.batches.single['edits'], hasLength(1));
+    expect(api.writes, isEmpty);
+    expect(api.rows.first['chatIds'], ['member:opaque', 'account:visible']);
+    expect(api.rows.last['chatIds'], ['cloud-task:one']);
+    final cached = await ConversationProjects('https://hub.test', 'alice').read();
+    expect(cached.first.chatIds, ['member:opaque', 'account:visible']);
+  });
+
   test(
     'stale organize selection does not overwrite newer PC membership',
     () async {
@@ -206,6 +300,9 @@ class _Api extends SoduWorkApi {
     },
   ];
   final writes = <Map<String, dynamic>>[];
+  final batches = <Map<String, dynamic>>[];
+  String? directoryRevision;
+  void Function()? beforeBatch;
   bool conflict = false;
   bool cloudOnly = false;
   bool supportsEmpty = false;
@@ -221,7 +318,39 @@ class _Api extends SoduWorkApi {
   Future<Map<String, dynamic>> conversationProjects() async => {
     'items': rows.map((r) => Map<String, dynamic>.from(r)).toList(),
     if (supportsEmpty) 'supportsEmptyProjects': true,
+    if (directoryRevision != null) 'directoryRevision': directoryRevision,
   };
+  @override
+  Future<Map<String, dynamic>> saveConversationProjectBatch(
+    String revision,
+    List<Map<String, dynamic>> edits,
+  ) async {
+    batches.add({'directoryRevision': revision, 'edits': edits});
+    beforeBatch?.call();
+    if (directoryRevision != revision) {
+      throw const ApiFailure('项目目录已变化，请刷新', status: 409);
+    }
+    final saved = <Map<String, dynamic>>[];
+    for (final edit in edits) {
+      final before = rows.where((row) => row['id'] == edit['id']).firstOrNull;
+      expect(edit['revision'], before?['revision'] ?? 0);
+      saved.add({
+        ...?before,
+        ...edit,
+        'revision': (edit['revision'] as int) + 1,
+      });
+    }
+    for (final row in saved) {
+      final index = rows.indexWhere((old) => old['id'] == row['id']);
+      if (index < 0) {
+        rows.add(row);
+      } else {
+        rows[index] = row;
+      }
+    }
+    directoryRevision = 'after-${batches.length}';
+    return {'items': saved};
+  }
   @override
   Future<Map<String, dynamic>> saveConversationProject(
     String id,

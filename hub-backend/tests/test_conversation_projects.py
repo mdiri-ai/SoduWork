@@ -1,10 +1,14 @@
 """Project membership follows account identities without copying chat content."""
+import asyncio
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI, Request
+from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 from app.account_conversation_models import AccountConversation, ConversationProject, ConversationProjectOrder
@@ -20,7 +24,11 @@ from app.services.auth_principals import DevicePrincipal
 class ConversationProjectsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await client_domain_events.stop()
-        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        database = URL.create("sqlite+aiosqlite", database=str(Path(directory.name) / "projects.sqlite"))
+        self.engine = create_async_engine(database)
+        self.addAsyncCleanup(self.engine.dispose)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.engine.begin() as connection:
             await connection.run_sync(lambda c: Base.metadata.create_all(c, tables=[
@@ -58,7 +66,6 @@ class ConversationProjectsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await client_domain_events.stop()
         await self.http.aclose()
-        await self.engine.dispose()
 
     async def test_each_desktop_can_only_order_current_account_projects(self):
         url = "/api/v1/conversation-projects"
@@ -124,6 +131,152 @@ class ConversationProjectsTests(unittest.IsolatedAsyncioTestCase):
 
     async def directory(self, **headers):
         return (await self.http.get("/api/v1/conversation-projects", headers=headers)).json()["items"]
+
+    async def test_batch_persists_all_101_project_creations(self):
+        url = "/api/v1/conversation-projects"
+        before = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(before.status_code, 200, before.text)
+        self.assertEqual(before.json()["items"], [])
+        edits = [{"id": f"project-{index:03d}", "name": f"Project {index}", "revision": 0, "keepEmpty": True}
+                 for index in range(101)]
+        expected = [{"id": edit["id"], "name": edit["name"], "revision": 1, "deleted": False, "chatIds": []}
+                    for edit in edits]
+
+        saved = await self.http.post(f"{url}/batch", json={
+            "directoryRevision": before.json()["directoryRevision"], "edits": edits,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertCountEqual(saved.json()["items"], expected)
+        readback = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(readback.status_code, 200, readback.text)
+        self.assertCountEqual(readback.json()["items"], expected)
+
+    async def batch_fixture(self):
+        url = "/api/v1/conversation-projects"
+        for project, name, chat in (("project-one", "Source", "one"), ("project-two", "Destination", "task-two")):
+            response = await self.http.put(
+                f"{url}/{project}",
+                json={"name": name, "revision": 0, "chatIds": [f"cloud-task:{chat}"]},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+        snapshot = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(snapshot.status_code, 200, snapshot.text)
+        directory_revision = snapshot.json()["directoryRevision"]
+        self.assertIsInstance(directory_revision, str)
+        self.assertTrue(directory_revision)
+        return url, snapshot.json(), {
+            "directoryRevision": directory_revision,
+            "edits": [
+                {"id": "project-one", "name": "Source", "revision": 1, "chatIds": []},
+                {"id": "project-two", "name": "Destination", "revision": 1,
+                 "chatIds": ["task:one", "cloud-task:task-two"]},
+            ],
+        }
+
+    async def test_batch_moves_cloud_member_and_publishes_once_to_owner_devices(self):
+        url, _, batch = await self.batch_fixture()
+        await client_domain_events.flush_for_test(self.sessions)
+        with patch("app.services.native_discovery.wake", new_callable=AsyncMock) as wake:
+            response = await self.http.post(f"{url}/batch", json=batch, headers={"device": "phone"})
+            self.assertEqual(response.status_code, 200, response.text)
+            await client_domain_events.flush_for_test(self.sessions)
+            self.assertCountEqual(
+                [call.args for call in wake.await_args_list],
+                [("pc", "alice", "conversation-projects"), ("phone", "alice", "conversation-projects")],
+            )
+        items = {item["id"]: item for item in response.json()["items"]}
+        self.assertEqual(items["project-one"]["chatIds"], [])
+        self.assertTrue(items["project-one"]["deleted"])
+        self.assertEqual(items["project-two"]["chatIds"], ["cloud-task:one", "cloud-task:task-two"])
+        self.assertEqual({item["revision"] for item in items.values()}, {2})
+        readback = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(readback.status_code, 200, readback.text)
+        self.assertCountEqual(readback.json()["items"], items.values())
+
+    async def test_batch_edit_conflict_rolls_back_all_rows_and_emits_no_hint(self):
+        url, before, batch = await self.batch_fixture()
+        batch["edits"][1]["revision"] = 0
+        await client_domain_events.flush_for_test(self.sessions)
+        with patch("app.services.native_discovery.wake", new_callable=AsyncMock) as wake:
+            response = await self.http.post(f"{url}/batch", json=batch)
+            self.assertEqual(response.status_code, 409, response.text)
+            await client_domain_events.flush_for_test(self.sessions)
+            wake.assert_not_awaited()
+        after = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json(), before)
+
+    async def test_batch_directory_fence_detects_unrelated_project_legacy_insert(self):
+        url, _, batch = await self.batch_fixture()
+        created = await self.http.put(
+            f"{url}/project-three", json={"name": "Third", "revision": 0, "keepEmpty": True},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        before = await self.http.get(url, params={"includeEmpty": True})
+        self.assertNotEqual(before.json()["directoryRevision"], batch["directoryRevision"])
+        response = await self.http.post(f"{url}/batch", json=batch)
+        self.assertEqual(response.status_code, 409, response.text)
+        after = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json(), before.json())
+
+    async def test_batch_unowned_cloud_member_leaves_all_edits_unapplied(self):
+        url, before, batch = await self.batch_fixture()
+        batch["edits"][1]["chatIds"].append("cloud-task:foreign-cloud")
+        response = await self.http.post(f"{url}/batch", json=batch)
+        self.assertEqual(response.status_code, 404, response.text)
+        after = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json(), before)
+
+    async def test_batch_retry_with_old_directory_revision_leaves_committed_state_unchanged(self):
+        url, _, batch = await self.batch_fixture()
+        first = await self.http.post(f"{url}/batch", json=batch)
+        self.assertEqual(first.status_code, 200, first.text)
+        before = await self.http.get(url, params={"includeEmpty": True})
+        replay = await self.http.post(f"{url}/batch", json=batch)
+        self.assertEqual(replay.status_code, 409, replay.text)
+        after = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json(), before.json())
+
+    async def test_concurrent_batches_cannot_move_the_same_cloud_member_into_disjoint_projects(self):
+        url = "/api/v1/conversation-projects"
+        for project in ("one", "two", "three", "four"):
+            response = await self.http.put(
+                f"{url}/project-{project}", json={"name": project, "revision": 0, "keepEmpty": True},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+        snapshot = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(snapshot.status_code, 200, snapshot.text)
+        revision = snapshot.json()["directoryRevision"]
+
+        def move(destination, companion):
+            return {
+                "directoryRevision": revision,
+                "edits": [
+                    {"id": f"project-{destination}", "name": destination, "revision": 1,
+                     "chatIds": ["cloud-task:one"], "keepEmpty": True},
+                    {"id": f"project-{companion}", "name": "Paired update", "revision": 1, "keepEmpty": True},
+                ],
+            }
+
+        first, second = await asyncio.gather(
+            self.http.post(f"{url}/batch", json=move("one", "two"), headers={"device": "pc"}),
+            self.http.post(f"{url}/batch", json=move("three", "four"), headers={"device": "phone"}),
+        )
+        self.assertCountEqual([first.status_code, second.status_code], [200, 409],
+                              f"{first.text}\n{second.text}")
+        readback = await self.http.get(url, params={"includeEmpty": True})
+        self.assertEqual(readback.status_code, 200, readback.text)
+        items = {item["id"]: item for item in readback.json()["items"]}
+        won, won_companion, lost, lost_companion = (
+            ("one", "two", "three", "four") if first.status_code == 200 else ("three", "four", "one", "two")
+        )
+        self.assertEqual(items[f"project-{won}"]["chatIds"], ["cloud-task:one"])
+        self.assertEqual(items[f"project-{won_companion}"]["name"], "Paired update")
+        self.assertEqual(items[f"project-{lost}"]["chatIds"], [])
+        self.assertEqual(items[f"project-{lost_companion}"]["name"], lost_companion)
 
     async def test_empty_project_survives_cross_device_member_changes_until_explicit_removal(self):
         url = "/api/v1/conversation-projects?includeEmpty=true"
