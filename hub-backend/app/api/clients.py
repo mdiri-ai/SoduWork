@@ -359,7 +359,7 @@ async def message_teammate(
 
 
 @router.get("/team/notifications")
-async def account_notifications(limit: int = Query(100, ge=1, le=200), before: str = Query("", max_length=256),
+async def account_notifications(limit: int = Query(100, ge=1, le=200), before: str = Query("", max_length=1536),
                                 client: Client = Depends(current_client), session: AsyncSession = Depends(get_session)):
     from ..services import account_notices
     return await account_notices.page(session, client, limit, before)

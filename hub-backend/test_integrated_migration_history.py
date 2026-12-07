@@ -31,7 +31,25 @@ OLD_MERGE = "0067_merge_release_account_ownership"
 CANONICAL_MERGE = "0067_merge_account_ownership"
 NOTICE_PARENT = "0101_mcp_task_create_receipts"
 NOTICE_REVISION = "0102_account_work_notices"
-CURRENT_HEAD = "0103_project_sidebar_sync"
+SIDEBAR_REVISION = "0103_project_sidebar_sync"
+CURRENT_HEAD = "0104_account_notice_generation"
+
+
+def _create_notice_trigger_sources(connection):
+    # These tables already exist at the revisions used by the reduced fixtures.
+    connection.executescript("""
+        CREATE TABLE task (
+            id VARCHAR(36) PRIMARY KEY, origin VARCHAR(32) NOT NULL,
+            created_by VARCHAR(36), requester_user_id VARCHAR(36)
+        );
+        CREATE TABLE mate_message (
+            id VARCHAR(36) PRIMARY KEY, sender_id VARCHAR(36) NOT NULL,
+            client_message_id VARCHAR(64) NOT NULL DEFAULT '',
+            conversation_id VARCHAR(180) NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            delivered_at DATETIME, read_at DATETIME
+        );
+    """)
 
 
 class IntegratedMigrationHistoryTests(unittest.TestCase):
@@ -39,7 +57,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
     def test_shared_sidebar_upgrade_preserves_existing_membership_and_rolls_back(self):
         config = _config()
         script = ScriptDirectory.from_config(config)
-        migration = script.get_revision("0103_project_sidebar_sync")
+        migration = script.get_revision(SIDEBAR_REVISION)
         self.assertEqual(migration.down_revision, NOTICE_REVISION)
         with tempfile.TemporaryDirectory(prefix="sidebar-upgrade-") as folder:
             database = Path(folder) / "hub.db"
@@ -75,6 +93,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="smoke-runner-queue-merge-") as temporary:
             database = Path(temporary) / "test.db"
             with closing(sqlite3.connect(database)) as connection:
+                _create_notice_trigger_sources(connection)
                 connection.executescript("""
                     CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY);
                     INSERT INTO alembic_version VALUES ('0095_schedule_device_scope');
@@ -124,6 +143,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="soduwork-mcp-schema-") as temporary:
             database = Path(temporary) / "test.db"
             with closing(sqlite3.connect(database)) as connection:
+                _create_notice_trigger_sources(connection)
                 connection.executescript("""
                     CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY);
                     INSERT INTO alembic_version VALUES ('0099_schedule_installation_reset');
@@ -363,7 +383,8 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         script = ScriptDirectory.from_config(_config())
         self.assertEqual(script.get_heads(), [CURRENT_HEAD])
         expected = {
-            CURRENT_HEAD: NOTICE_REVISION,
+            SIDEBAR_REVISION: NOTICE_REVISION,
+            CURRENT_HEAD: SIDEBAR_REVISION,
             NOTICE_REVISION: NOTICE_PARENT,
             NOTICE_PARENT: "0100_workflow_poll_fairness",
             "0100_workflow_poll_fairness": "0099_schedule_installation_reset",

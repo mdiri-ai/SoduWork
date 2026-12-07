@@ -28,6 +28,7 @@ RELEASE_SMOKES = tuple(sorted((
     "test_cloud_sync_notifications.py",
     "test_client_domain_events.py",
     "test_account_work_notices.py",
+    "test_account_notice_generation.py",
     "test_client_push_compat.py",
     "test_stability_review.py",
     "test_stability_followup.py",

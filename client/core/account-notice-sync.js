@@ -61,13 +61,22 @@
           }
         }
       }
-      const next = new Map(), cursors = new Set();
-      try {
-        await reconcile(batch);
+      async function loadPages(canRestart) {
+        const next = new Map(), cursors = new Set();
         let before = '';
         do {
           if (!current(token)) return;
-          const response = await api().accountNotices(before);
+          let response;
+          try {
+            response = await api().accountNotices(before);
+          } catch (error) {
+            if (!current(token)) return;
+            const expired = error?.status === 409 && error?.code === 'account_notice_cursor_expired';
+            // An older Hub worker recognizes only IDs and may also enforce a shorter cursor cap.
+            const legacyHub = before.startsWith('v1.') && (error?.status === 400 || error?.status === 422);
+            if (canRestart && (expired || legacyHub)) return loadPages(false);
+            throw error;
+          }
           if (!current(token)) return;
           if (!response?.ok || !Array.isArray(response.items)) throw Error('账号通知暂时无法加载，请重试');
           for (const item of response.items) next.set(item.id, normalize(item));
@@ -75,6 +84,13 @@
           if (before && cursors.has(before)) throw Error('通知分页已变化，请刷新');
           cursors.add(before);
         } while (before);
+        return next;
+      }
+      let next;
+      try {
+        await reconcile(batch);
+        next = await loadPages(true);
+        if (!next || !current(token)) return;
         // A previously shared task can be deleted. Keep its existing local history without a broken link.
         const removed = refs().filter(ref => ref.id.startsWith('handoff:') && previous?.rows.has(ref.id) && !next.has(ref.id));
         await reconcile(removed);

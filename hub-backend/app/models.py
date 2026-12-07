@@ -23,7 +23,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .account_notice_models import AccountNotice  # noqa: F401
+from .account_notice_models import (  # noqa: F401
+    AccountNotice,
+    AccountNoticeGeneration,
+    AccountNoticeGenerationEpoch,
+)
 from .db import Base
 from .task_notification_models import TaskNotificationOutbox  # noqa: F401
 

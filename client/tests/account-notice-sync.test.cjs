@@ -97,3 +97,73 @@ test('unsupported Hub and old-account requests cannot replace local notification
   await pending;
   assert.equal(ctx.store.rows(ctx.local).length, 0);
 });
+
+
+function expiredCursor() {
+  return Object.assign(Error('cursor expired'), {status: 409, code: 'account_notice_cursor_expired'});
+}
+
+for (const status of [400, 422]) {
+  test('an older Hub rejects a versioned desktop cursor with status ' + status, async () => {
+    const ctx = setup(), calls = [];
+    const cursor = status === 422 ? 'v1.' + 'a'.repeat(256) : 'v1.bookmark';
+    ctx.api.accountNotices = async before => {
+      calls.push(before);
+      if (before) throw Object.assign(Error('legacy cursor rejected'), {status});
+      return {ok: true, items: [handoff], nextCursor: calls.length === 1 ? cursor : ''};
+    };
+    await ctx.refresh();
+    assert.deepEqual(calls, ['', cursor, '']);
+    assert.equal(ctx.store.find(handoff.id).text, handoff.text);
+  });
+}
+
+test('expired account notice cursor discards partial pages and retries the full traversal once', async () => {
+  const ctx = setup(), calls = [];
+  ctx.items.set(handoff.id, handoff);
+  await ctx.refresh();
+  ctx.api.accountNotices = async before => {
+    calls.push(before);
+    if (before === 'stale') throw expiredCursor();
+    const initial = calls.length === 1;
+    return {ok: true, items: [{...handoff, id: initial ? 'partial' : 'fresh'}], nextCursor: initial ? 'stale' : ''};
+  };
+  await ctx.refresh();
+  assert.deepEqual(calls, ['', 'stale', '']);
+  assert.equal(ctx.store.find('fresh').text, handoff.text);
+  assert.equal(ctx.store.find('partial'), undefined);
+  assert.equal(ctx.store.find(handoff.id), undefined);
+});
+
+test('a second expired notice cursor leaves the previously verified desktop snapshot visible', async () => {
+  const ctx = setup(), calls = [];
+  ctx.items.set(handoff.id, handoff);
+  await ctx.refresh();
+  ctx.api.accountNotices = async before => {
+    calls.push(before);
+    if (calls.length > 1) throw expiredCursor();
+    return {ok: true, items: [{...handoff, id: 'partial'}], nextCursor: 'stale'};
+  };
+  await assert.rejects(ctx.refresh(), {code: 'account_notice_cursor_expired'});
+  assert.deepEqual(calls, ['', 'stale', '']);
+  assert.equal(ctx.store.find(handoff.id).text, handoff.text);
+  assert.equal(ctx.store.find('partial'), undefined);
+});
+
+test('an expired cursor from a previous desktop account cannot restart against a new account', async () => {
+  const ctx = setup(), calls = [];
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  ctx.api.accountNotices = async before => {
+    calls.push(before);
+    if (before) { await wait; throw expiredCursor(); }
+    return {ok: true, items: [handoff], nextCursor: 'stale'};
+  };
+  const pending = ctx.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  ctx.changeScope();
+  release();
+  await pending;
+  assert.deepEqual(calls, ['', 'stale']);
+  assert.equal(ctx.store.find(handoff.id), undefined);
+});

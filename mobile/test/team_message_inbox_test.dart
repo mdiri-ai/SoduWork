@@ -5,6 +5,144 @@ import 'package:soduwork_mobile/core/soduwork_api.dart';
 import 'package:soduwork_mobile/state/team_message_inbox.dart';
 
 void main() {
+  const expired = ApiFailure(
+    'cursor expired',
+    status: 409,
+    code: 'account_notice_cursor_expired',
+  );
+
+  Map<String, dynamic> notice(String id, int order) => {
+    ..._row(id, order),
+    'kind': 'handoff.started',
+    'read': false,
+  };
+
+  test('expired account notice pagination starts a fresh traversal', () async {
+    final requests = <String>[];
+    final inbox = TeamMessageInbox.notices(
+      load: ({required folder, required before}) async {
+        requests.add(before);
+        if (requests.length == 1) {
+          return _page([notice('old', 1)], cursor: 'stale', unread: 1);
+        }
+        if (before == 'stale') throw expired;
+        if (before.isEmpty) {
+          return _page([notice('fresh', 3)], cursor: 'page-2', unread: 2);
+        }
+        return _page([notice('old-activity-updated', 2)], unread: 2);
+      },
+      read: (_) async => {'ok': true, 'read': true},
+    );
+    addTearDown(inbox.dispose);
+    await inbox.refresh();
+    await inbox.loadMore();
+    expect(inbox.received.nextCursor, 'page-2');
+    expect(inbox.received.error, isEmpty);
+    await inbox.loadMore();
+    expect(requests, ['', 'stale', '', 'page-2']);
+    expect(inbox.received.messages.map((row) => row.id), [
+      'fresh',
+      'old-activity-updated',
+    ]);
+    expect(inbox.unreadCount, 2);
+  });
+
+  for (final status in [400, 422]) {
+    test('old Hub rejection $status restarts an opaque notice cursor once', () async {
+      final opaque = status == 422
+          ? 'v1.${List.filled(256, 'x').join()}'
+          : 'v1.stale';
+      final requests = <String>[];
+      final inbox = TeamMessageInbox.notices(
+        load: ({required folder, required before}) async {
+          requests.add(before);
+          if (requests.length == 1) {
+            return _page([notice('previous', 1)], cursor: opaque);
+          }
+          if (before == opaque) throw ApiFailure('Invalid cursor', status: status);
+          if (before.isEmpty) {
+            return _page([notice('current', 3)], cursor: 'legacy-page-2');
+          }
+          return _page([notice('older', 2)]);
+        },
+        read: (_) async => {'ok': true, 'read': true},
+      );
+      addTearDown(inbox.dispose);
+
+      await inbox.refresh();
+      await inbox.loadMore();
+      expect(inbox.received.nextCursor, 'legacy-page-2');
+      expect(inbox.received.error, isEmpty);
+      await inbox.loadMore();
+
+      expect(requests, ['', opaque, '', 'legacy-page-2']);
+      expect(inbox.received.messages.map((row) => row.id), ['current', 'older']);
+    });
+
+    test('rejection $status of a legacy notice cursor does not retry', () async {
+      final requests = <String>[];
+      final inbox = TeamMessageInbox.notices(
+        load: ({required folder, required before}) async {
+          requests.add(before);
+          if (requests.length == 1) {
+            return _page([notice('previous', 1)], cursor: 'legacy');
+          }
+          throw ApiFailure('Invalid cursor', status: status);
+        },
+        read: (_) async => {'ok': true, 'read': true},
+      );
+      addTearDown(inbox.dispose);
+
+      await inbox.refresh();
+      await inbox.loadMore();
+
+      expect(requests, ['', 'legacy']);
+      expect(inbox.received.messages.single.id, 'previous');
+      expect(inbox.received.errorStatus, status);
+    });
+  }
+
+  test('a repeated expired account cursor retains the last valid mobile page', () async {
+    final requests = <String>[];
+    final inbox = TeamMessageInbox.notices(
+      load: ({required folder, required before}) async {
+        requests.add(before);
+        if (requests.length > 1) throw expired;
+        return _page([notice('previous', 1)], cursor: 'stale', unread: 1);
+      },
+      read: (_) async => {'ok': true, 'read': true},
+    );
+    addTearDown(inbox.dispose);
+    await inbox.refresh();
+    await inbox.loadMore();
+    expect(requests, ['', 'stale', '']);
+    expect(inbox.received.messages.single.id, 'previous');
+    expect(inbox.received.errorStatus, 409);
+    expect(inbox.received.loading, isFalse);
+  });
+
+  test('an expired cursor for an old mobile account never reloads the new account', () async {
+    final requests = <String>[];
+    final held = Completer<Map<String, dynamic>>();
+    final inbox = TeamMessageInbox.notices(
+      load: ({required folder, required before}) async {
+        requests.add(before);
+        if (before == 'stale') return held.future;
+        return _page([notice('previous', 1)], cursor: 'stale');
+      },
+      read: (_) async => {'ok': true, 'read': true},
+    );
+    addTearDown(inbox.dispose);
+    await inbox.refresh();
+    final older = inbox.loadMore();
+    await Future<void>.value();
+    inbox.clear();
+    held.completeError(expired);
+    await older;
+    expect(requests, ['', 'stale']);
+    expect(inbox.received.messages, isEmpty);
+  });
+
   test(
     'account notices combine unread totals and paginate independently of direct messages',
     () async {

@@ -2,13 +2,18 @@
 import json
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, func, literal, or_, select, union_all
+from sqlalchemy import and_, case, func, literal, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .. import models
 from ..schemas import _ms
-from . import client_domain_events, mate_messages, plugin_lifecycle_notifications
+from . import (
+    account_notice_cursor,
+    client_domain_events,
+    mate_messages,
+    plugin_lifecycle_notifications,
+)
 
 Notice, Message, Task = models.AccountNotice, models.MateMessage, models.Task
 RECEIPT = "mate_receipt_"
@@ -83,15 +88,35 @@ async def _user(session, client):
 
 async def page(session, client, limit, before):
     me = await _user(session, client)
+    epoch_row = models.AccountNoticeGenerationEpoch
+    epoch = select(epoch_row.value).where(epoch_row.id == 1).scalar_subquery()
+    cursor_epoch = await session.scalar(select(epoch)) if before else None
+    if before and cursor_epoch is None:
+        raise RuntimeError("Account notice schema epoch was not initialized")
+    cursor = account_notice_cursor.decode(me.id, cursor_epoch, before) if before else None
     feed = _feed(me.id)
-    unread = await session.scalar(select(func.count()).select_from(feed).where(feed.c.read.is_(False)))
+    counter = models.AccountNoticeGeneration
+    generation = func.coalesce(
+        select(counter.revision).where(counter.user_id == me.id).scalar_subquery(), 0)
+    unread = select(func.count()).select_from(feed).where(feed.c.read.is_(False)).scalar_subquery()
     query = select(feed)
-    if before:
-        anchor = await session.scalar(select(feed.c.at).where(feed.c.id == before))
-        if anchor is None:
-            raise HTTPException(400, "Notification page changed; refresh the inbox")
-        query = query.where(or_(feed.c.at < anchor, and_(feed.c.at == anchor, feed.c.id < before)))
-    rows = (await session.execute(query.order_by(feed.c.at.desc(), feed.c.id.desc()).limit(limit + 1))).all()
+    if cursor:
+        _, anchor, identity = cursor
+        query = query.where(or_(feed.c.at < anchor, and_(feed.c.at == anchor, feed.c.id < identity)))
+
+    # A single statement observes the counter, unread count, and ordered slice
+    # in the same snapshot. Retain the metadata even for an empty slice.
+    details = select(generation.label("generation"), epoch.label("epoch"), unread.label("unread")).subquery()
+    window = query.order_by(feed.c.at.desc(), feed.c.id.desc()).limit(limit + 1).subquery()
+    snapshot = (await session.execute(select(details, window)
+        .select_from(details.outerjoin(window, true()))
+        .order_by(window.c.at.desc(), window.c.id.desc()))).all()
+    approved_generation, approved_epoch, unread_count = snapshot[0].generation, snapshot[0].epoch, snapshot[0].unread
+    if approved_epoch is None:
+        raise RuntimeError("Account notice schema epoch was not initialized")
+    if cursor and (cursor[0] != approved_generation or cursor_epoch != approved_epoch):
+        raise account_notice_cursor.expired()
+    rows = [row for row in snapshot if row.id is not None]
     items = []
     page_rows = rows[:limit]
     messages = {row.id: row for row in await session.scalars(select(Message).where(Message.sender_id == me.id,
@@ -126,8 +151,17 @@ async def page(session, client, limit, before):
                 text = f"「{title}」已开始执行"
             item.update(text=text, taskId=task.id if task is not None else None, attachments=[])
         items.append(item)
-    return {"ok": True, "items": items, "unreadCount": int(unread or 0),
-            "nextCursor": page_rows[-1].id if len(rows) > limit else ""}
+    # PostgreSQL READ COMMITTED may see a later commit when hydrating the
+    # page. Reject that mixed view before publishing items or a continuation.
+    latest = (await session.execute(select(generation, epoch))).one()
+    if tuple(latest) != (approved_generation, approved_epoch):
+        raise account_notice_cursor.expired()
+    next_cursor = ""
+    if len(rows) > limit:
+        last = page_rows[-1]
+        next_cursor = account_notice_cursor.encode(me.id, approved_epoch, approved_generation, last.at, last.id)
+    return {"ok": True, "items": items, "unreadCount": int(unread_count or 0),
+            "nextCursor": next_cursor}
 
 
 async def apply_row(session, uid, row, *, import_legacy):

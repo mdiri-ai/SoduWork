@@ -17,7 +17,8 @@ class AccountNoticeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         tables = {m.__table__ for m in (models.User, models.Client, models.Task, models.AccountNotice,
-                  models.MateMessage, models.TaskEvent, models.Milestone, ProjectMemoryCapsule)}
+                  models.AccountNoticeGeneration, models.AccountNoticeGenerationEpoch, models.MateMessage, models.TaskEvent,
+                  models.Milestone, ProjectMemoryCapsule)}
         pending = list(tables)
         while pending:
             for fk in pending.pop().foreign_keys:
@@ -113,6 +114,90 @@ class AccountNoticeTests(unittest.IsolatedAsyncioTestCase):
                 await notices.mark_read(self.session, self.other, payload)
         with self.assertRaises(HTTPException):
             await notices.mark_read(self.session, self.pc, dict(receipt, status=[]))
+
+    async def receipt_rows(self, count):
+        self.session.add_all([
+            models.MateMessage(id=f"receipt-{index:03}", sender_id="author", recipient_id="worker",
+                               client_message_id=f"receipt-{index:03}",
+                               created_at=self.at + timedelta(microseconds=index))
+            for index in range(count)
+        ])
+        await self.session.commit()
+
+    async def assert_cursor_expired(self, cursor, limit=200):
+        with self.assertRaises(HTTPException) as caught:
+            await self.inbox(limit=limit, before=cursor)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(caught.exception.detail["code"], "account_notice_cursor_expired")
+
+    async def assert_receipt_move_restarts(self, count, limit, target):
+        await self.receipt_rows(count)
+        first = await self.inbox(limit=limit)
+        self.assertEqual(first["items"][-1]["sourceMessageId"], f"receipt-{count - limit:03}")
+        worker = SimpleNamespace(user_ref="worker")
+        with patch.object(notices.mate_messages, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.at + timedelta(days=1)
+            await notices.mate_messages.mark_read(self.session, worker, target)
+        await self.assert_cursor_expired(first["nextCursor"], limit)
+
+        cursor = ""
+        seen = []
+        for offset in range(0, count, limit):
+            page = await self.inbox(limit=limit, before=cursor)
+            seen.extend(row["sourceMessageId"] for row in page["items"])
+            cursor = page["nextCursor"]
+            self.assertEqual(len(seen), min(offset + limit, count))
+        self.assertEqual(cursor, "")
+        self.assertEqual(seen[0], target)
+        self.assertEqual(set(seen), {f"receipt-{index:03}" for index in range(count)})
+
+    async def test_acknowledging_desktop_page_anchor_requires_refresh(self):
+        await self.assert_receipt_move_restarts(401, 200, "receipt-201")
+
+    async def test_acknowledging_unseen_desktop_receipt_requires_refresh(self):
+        await self.assert_receipt_move_restarts(401, 200, "receipt-003")
+
+    async def test_acknowledging_mobile_page_anchor_requires_refresh(self):
+        await self.assert_receipt_move_restarts(201, 100, "receipt-101")
+
+    async def test_acknowledging_unseen_mobile_receipt_requires_refresh(self):
+        await self.assert_receipt_move_restarts(201, 100, "receipt-003")
+
+    async def test_replayed_ack_and_sender_read_marker_preserve_cursor(self):
+        await self.receipt_rows(3)
+        worker = SimpleNamespace(user_ref="worker")
+        with patch.object(notices.mate_messages, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.at + timedelta(days=1)
+            await notices.mate_messages.mark_delivered(self.session, worker, "receipt-002")
+        first = await self.inbox(limit=1)
+        self.assertEqual(first["items"][0]["sourceMessageId"], "receipt-002")
+
+        await notices.mate_messages.mark_delivered(self.session, worker, "receipt-002")
+        await notices.mark_read(self.session, self.pc,
+                                {"id": "mate_receipt_receipt-002", "status": "delivered"})
+        second = await self.inbox(limit=1, before=first["nextCursor"])
+        self.assertEqual(second["items"][0]["sourceMessageId"], "receipt-001")
+        self.assertEqual(second["unreadCount"], 2)
+
+    async def test_lifecycle_messages_do_not_change_notification_cursor(self):
+        await self.receipt_rows(2)
+        first = await self.inbox(limit=1)
+        self.session.add(models.MateMessage(id="lifecycle", sender_id="author", recipient_id="worker",
+                                           client_message_id="plugin-lifecycle:test",
+                                           conversation_id="plugin-lifecycle:test", created_at=self.at))
+        await self.session.commit()
+        self.assertEqual((await self.inbox(limit=1, before=first["nextCursor"]))["items"][0]["sourceMessageId"],
+                         "receipt-000")
+
+    async def test_handoff_eligibility_and_legacy_bookmarks_expire(self):
+        await self.import_refs({"id": self.key})
+        await self.receipt_rows(2)
+        first = await self.inbox(limit=1)
+        self.task.created_by = "other"
+        await self.session.commit()
+        await self.assert_cursor_expired(first["nextCursor"])
+        await self.assert_cursor_expired(first["items"][0]["id"])
+        self.assertEqual(len((await self.inbox())["items"]), 2)
 
     async def test_real_transition_pagination_and_disabled_account(self):
         await self.import_refs({"id": self.key})

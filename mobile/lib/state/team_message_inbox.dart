@@ -186,7 +186,26 @@ class TeamMessageInbox extends ChangeNotifier {
     try {
       await Future<void>.value();
       if (!current()) return;
-      final body = await load(folder: side.name, before: before);
+      var pageBefore = before;
+      var startsTraversal = refresh;
+      Map<String, dynamic> body;
+      try {
+        body = await load(folder: side.name, before: pageBefore);
+      } on ApiFailure catch (failure) {
+        final expired = failure.status == 409 &&
+            failure.code == 'account_notice_cursor_expired';
+        final oldHubRejectedCursor = pageBefore.startsWith('v1.') &&
+            (failure.status == 400 || failure.status == 422);
+        if (_readNotice == null ||
+            pageBefore.isEmpty ||
+            (!expired && !oldHubRejectedCursor)) {
+          rethrow;
+        }
+        if (!current()) return;
+        pageBefore = '';
+        startsTraversal = true;
+        body = await load(folder: side.name, before: pageBefore);
+      }
       if (!current()) return;
       final values = body['items'];
       final cursor = body['nextCursor'];
@@ -223,8 +242,8 @@ class TeamMessageInbox extends ChangeNotifier {
       if (cursor.isNotEmpty &&
           (rows.isEmpty ||
               _readNotice == null && rows.last.id != cursor ||
-              cursor == before ||
-              !refresh && state._requestedCursors.contains(cursor))) {
+              cursor == pageBefore ||
+              !startsTraversal && state._requestedCursors.contains(cursor))) {
         throw const ApiFailure('消息分页位置没有前进，请刷新后重试。');
       }
       if (state._rows.length +
@@ -241,11 +260,11 @@ class TeamMessageInbox extends ChangeNotifier {
         unread = value;
       }
       // Validation is complete before touching visible content or cursor state.
-      if (refresh) {
+      if (startsTraversal) {
         state._traversal.clear();
         state._requestedCursors.clear();
       }
-      if (before.isNotEmpty) state._requestedCursors.add(before);
+      if (pageBefore.isNotEmpty) state._requestedCursors.add(pageBefore);
       for (final row in rows) {
         state._rows[row.id] = row;
         if (!row.isUnread) _readErrors.remove(row.id);
@@ -268,7 +287,7 @@ class TeamMessageInbox extends ChangeNotifier {
           _serverUnreadCount = null;
         } else if (unread != null) {
           _serverUnreadCount = unread;
-        } else if (refresh) {
+        } else if (startsTraversal) {
           _serverUnreadCount = null;
         }
       }
