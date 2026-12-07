@@ -1711,7 +1711,8 @@ async function createRunnerHandle(request, defaults, initialSession) {
         if (typeof data.acceptedSelection?.modelName === 'string') state.lastExecutionModelId = data.acceptedSelection.modelName;
         if (adapterId === 'codex') state.lastExecutionReasoningEffort = typeof data.acceptedSelection?.reasoningEffort === 'string'
           ? data.acceptedSelection.reasoningEffort : dispatchedEffort;
-        if (turnPolicy && !data.queued) {
+        // A live permission change can be confirmed while this submission is in flight.
+        if (turnPolicy && !data.queued && turnPolicy.revision >= (state.accessPolicy?.revision || 0)) {
           state.accessPolicy = turnPolicy;
           if (state.nextAccessPolicy === turnPolicy) state.nextAccessPolicy = null;
         }

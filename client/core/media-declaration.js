@@ -17,6 +17,11 @@
       !part || part === '.' || part === '..') ? '' : path;
   }
   function normalize(value, resolve) {
+    if (value && Object.hasOwn(value, 'url')) {
+      if (!['image', 'video'].includes(value.type) || !Object.hasOwn(value, 'type') ||
+          Object.keys(value).length !== 2 || typeof value.url !== 'string') return null;
+      value = { type: value.type, items: [{ url: value.url }] };
+    }
     if (!value || !['image', 'gallery', 'video'].includes(value.type) || !Array.isArray(value.items) ||
         Object.keys(value).some(key => key !== 'type' && key !== 'items') ||
         !value.items.length || value.items.length > 100 || value.type === 'video' && value.items.length !== 1) return null;

@@ -308,8 +308,11 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
             fresh["skillPaths"] = [row["path"] for row in scoped.get("skillSelection") or []]
             cfg = fresh
         old_policy = run.get("accessPolicy")
+        pending_policy = run.get("nextAccessPolicy")
+        inherited_policy = (pending_policy if not recovery else None) or old_policy
+        requested_policy = fresh.get("accessPolicy", inherited_policy)
         from . import codex_account_acp
-        if issue := codex_account_acp.legacy_policy_issue(run, fresh.get("accessPolicy", old_policy)):
+        if issue := codex_account_acp.legacy_policy_issue(run, requested_policy):
             return {"ok": False, "code": "ACCESS_TRANSPORT_MIGRATION_REQUIRED", "error": issue}
         fresh.pop(codex_account_acp.TRANSPORT_KEY, None)
         fresh.update(codex_account_acp.retained_config(run))
@@ -317,11 +320,10 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
             return {"ok": False, "code": "ACCESS_REAUTHORIZATION_REQUIRED",
                     "error": "Please confirm the access policy before resuming this session"}
         try:
-            policy = access_policy.prepare(run["cli"], fresh.get("accessPolicy", old_policy), run["ws"])
+            policy = access_policy.prepare(run["cli"], requested_policy, run["ws"])
         except access_policy.PolicyError as exc:
             return {"ok": False, "code": exc.code, "error": str(exc)}
         if policy:
-            pending_policy = run.get("nextAccessPolicy")
             if (pending_policy and policy["revision"] == pending_policy["revision"]
                     and policy["policyHash"] != pending_policy["policyHash"]):
                 return {"ok": False, "error": "Access policy does not match the confirmed change"}
@@ -333,7 +335,6 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
                 run.pop("_accessSessionGrants", None)
                 run.pop("_accessSessionDenials", None)
             run["accessPolicy"] = policy
-            pending_policy = run.get("nextAccessPolicy")
             if pending_policy and policy["revision"] >= pending_policy["revision"]:
                 run.pop("nextAccessPolicy", None)
             run["mode"] = "plan" if policy["mode"] == "readonly" else "work"

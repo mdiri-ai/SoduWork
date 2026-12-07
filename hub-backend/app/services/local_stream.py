@@ -1068,7 +1068,8 @@ def _finish_task_goal(ref: str, term: dict) -> bool:
                 run["goalState"]["reason"] = message
                 run.update(state="stopped", failureKind="model_reauthorization", error=message)
                 _save_meta(ref)
-        _scrub_runtime_config(ref)
+            if run and run.get("state") in {"done", "stopped", "failed"}:
+                _scrub_runtime_config(ref)
         return True
     # recovery=True preserves admission identity, denials and context counters.
     # prepare_resume rechecks a concurrent stop or queued human message.
@@ -1089,7 +1090,8 @@ def _finish_task_goal(ref: str, term: dict) -> bool:
                 local_task_goal.control(run, "pause")
                 run["goalState"]["reason"] = run.get("error") or "任务恢复未能启动，已有进度已保留"
                 _save_meta(ref)
-        _scrub_runtime_config(ref)
+            if run and run.get("state") in {"done", "stopped", "failed"}:
+                _scrub_runtime_config(ref)
     return True
 
 
@@ -1146,8 +1148,8 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
             if violation:
                 run["failureKind"] = "execution_policy"
             run["stopping"] = False
-        _save_meta(ref)
-        _scrub_runtime_config(ref)
+            _save_meta(ref)
+            _scrub_runtime_config(ref)
         return
     # On context exhaustion, try compaction before handoff; neither transition is an execution failure.
     # Recovery can launch a replacement, so require a settled execution host.
@@ -1172,7 +1174,7 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
             run.update(state="stopped", error=reason, failureKind="task_goal")
             _record_terminal(ref, run)
             _save_meta(ref)
-        _scrub_runtime_config(ref)
+            _scrub_runtime_config(ref)
         return
     if (goal_owned and not timed and not stopping and not hard_err and not overflow
             and (not bad or typed_limit) and _finish_task_goal(ref, term)):
@@ -1264,7 +1266,13 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
             nxt = run["queue"].pop(0)
             # Pollers must not observe "done" between two segments of one node.
             run["state"] = "recovering"
-        cfg = run.get("cfg") or {}
+        cfg = dict(run.get("cfg") or {})
+        if nxt and not auto_answered and not completion_retried:
+            # The queued human message inherits the latest confirmed policy at launch.
+            cfg.pop("accessPolicy", None)
+        elif retry_stall or auto_answered or completion_retried:
+            # An automatic retry still belongs to the preceding turn.
+            cfg["accessPolicy"] = run.get("accessPolicy")
         if goal_owned and run["state"] == "failed" and local_task_goal.active(run):
             local_task_goal.control(run, "pause")
             run["goalState"]["reason"] = run.get("error") or "执行未完成，已有进度已保留"
@@ -1272,6 +1280,9 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
         # Commit terminal state before pollers can observe it and restart the Runner.
         # Slow delivery inspection below must not leave a completed turn running on disk.
         _save_meta(ref)
+        if not nxt and not retry_stall:
+            # A follow-up can replace cfg as soon as this terminal state is visible.
+            _scrub_runtime_config(ref)
     if retry_stall:
         # A Runner restart deliberately restores no secret from disk.  The active
         # desktop normally re-authorizes within the next poll; if it is offline,
@@ -1290,8 +1301,8 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
                     if goal_owned:
                         local_task_goal.control(pending, "pause")
                         pending["goalState"]["reason"] = pending["error"]
-            _save_meta(ref)
-            _scrub_runtime_config(ref)
+                    _save_meta(ref)
+                    _scrub_runtime_config(ref)
             return
         from .local_ctx import _note
         _note(ref, "（SoduWork 自动恢复）本轮长时间没有新输出，已安全收掉并从同一会话继续；"
@@ -1315,8 +1326,8 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
                 if goal_owned:
                     local_task_goal.control(failed, "pause")
                     failed["goalState"]["reason"] = failed["error"]
-        _save_meta(ref)
-        _scrub_runtime_config(ref)
+                _save_meta(ref)
+                _scrub_runtime_config(ref)
         return
     if auto_answered:
         # Record automatic answers as system activity.
@@ -1339,7 +1350,6 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
         # task or a later resumed turn can move the shared working copy.
         from .ai_local import _git_delivery
         _git_delivery(run)
-        _scrub_runtime_config(ref)
     _save_meta(ref)
     if nxt:
         if not auto_answered and not completion_retried:
@@ -1348,13 +1358,12 @@ def _finish(ref: str, code: int, term: dict, hard_err: str) -> None:
         log.info("本地会话 %s：接着说排队的那句", ref[:8])
         resumed = _resume(ref, nxt, cfg)
         if not resumed.get("ok"):
-            _scrub_runtime_config(ref)
-            if nxt:
-                with _LOCK:
-                    failed = _RUNS.get(ref)
-                    if failed is not None:
-                        failed["state"] = "failed"
-                        failed["failureKind"] = "execution_incomplete"
-                        failed["error"] = "保留进度后续跑没有启动：" + str(
-                            resumed.get("error") or "未知原因")
-                _save_meta(ref)
+            with _LOCK:
+                failed = _RUNS.get(ref)
+                if failed is not None:
+                    failed["state"] = "failed"
+                    failed["failureKind"] = "execution_incomplete"
+                    failed["error"] = "保留进度后续跑没有启动：" + str(
+                        resumed.get("error") or "未知原因")
+                    _save_meta(ref)
+                    _scrub_runtime_config(ref)

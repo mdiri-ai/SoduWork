@@ -319,6 +319,39 @@ test('task videos refresh their signed stream URL for inline and side preview',a
   }finally{global.SoduWorkAPI=previous;}
 });
 
+test('an image selected from the live file journal resolves its exact indexed artifact before preview', async () => {
+  const file = links.mergeFileChanges([], { cwd: 'C:/work/chat', files: [
+    { path: 'drawing.png', action: 'created', after: { size: 4, mtimeMs: 10 } }
+  ] })[0];
+  const item = { artifactId: 'native-drawing', relative: 'drawing.png', name: 'drawing.png', kind: 'image' };
+  const indexed = { path: 'C:\\work\\chat\\drawing.png', relative: 'drawing.png' };
+  const calls = [];
+  const api = {
+    outputs: async () => ({ ok: true, files: [indexed], artifacts: [item] }),
+    artifactAction: async (...args) => { calls.push(args); return { ok: true }; },
+  };
+  assert.equal((await links.readPreview(file, api, 'active', 'image-full')).ok, true);
+  assert.deepEqual(calls, [['active','native-drawing','image-full']]);
+  for (const snapshot of [
+    { files: [{ ...indexed, path: 'D:/elsewhere/drawing.png' }], artifacts: [item] },
+    { files: [indexed], artifacts: [item,{ ...item, artifactId: 'another-version' }] },
+    { files: [indexed], artifacts: [{ ...item, versionId: 'prior-turn' }] },
+    { files: [indexed], artifacts: [] },
+  ]) {
+    api.outputs = async () => ({ ok: true, ...snapshot });
+    assert.equal((await links.readPreview(file, api, 'active', 'image-full')).ok, false);
+  }
+  api.outputs = async () => ({ ok: true, files: [indexed], artifacts: [item] });
+  assert.equal((await links.readPreview(file, api, 'active', 'image-full', () => false)).ok, false);
+  let active = true;
+  api.outputs = async () => {
+    active = false;
+    return { ok: true, files: [indexed], artifacts: [item] };
+  };
+  assert.equal((await links.readPreview(file, api, 'active', 'image-full', () => active)).ok, false);
+  assert.equal(calls.length, 1);
+});
+
 test('a preview interrupted by a runtime switch reauthorizes once with the same artifact identity', async () => {
   const calls = [], file = { artifactId: 'retained-image', name: 'result.png' };
   const success = { ok: true, mimeType: 'image/png', data: 'AA==' };

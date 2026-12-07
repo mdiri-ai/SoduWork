@@ -21,6 +21,15 @@ test('gallery preserves order and all images beyond nine; invalid members reject
   assert.deepEqual(media.spec({ type: 'gallery', items }).items.map(item => item.title), items.map(item => item.title));
   assert.equal(media.spec({ type: 'gallery', items: [...items, { url: 'file:///private.png' }] }), null);
 });
+test('explicit single images accept a top-level URL through the normal URL checks', () => {
+  const url = 'https://media.example/cat.png';
+  assert.deepEqual(media.declaration(JSON.stringify({ type: 'image', url })),
+    media.spec({ type: 'image', items: [{ url }] }));
+  for (const value of [
+    { type: 'gallery', url }, { type: 'image', url, caption: 'cat' },
+    { type: 'image', url, items: [{ url }] }, { type: 'image', url: 'file:///cat.png' },
+  ]) assert.equal(media.spec(value), null);
+});
 test('media identity includes the owning conversation', () => {
   assert.ok(media.same({ dataset: { chatMedia: 'conversation-a:media' } }, { dataset: { chatMedia: 'conversation-a:media' } }));
   assert.equal(media.same({ dataset: { chatMedia: 'conversation-a:media' } }, { dataset: { chatMedia: 'conversation-b:media' } }), false);

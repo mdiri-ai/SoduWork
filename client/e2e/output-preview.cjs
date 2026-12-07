@@ -25,9 +25,9 @@ async function run(){
   fs.writeFileSync(path.join(work,'source.js'),'const answer = 1;\nconsole.log(answer);\n');
   const artifacts=[['image','preview.png','image'],['markdown','report.md','document'],['second','second.md','document'],['source','source.js','file']]
     .map(([artifactId,name,kind])=>({artifactId,name,relative:name,kind,path:path.join(work,name),at:1,primary:true,changedInTurn:artifactId==='image',size:fs.statSync(path.join(work,name)).size}));
-  const fixture={cwd:work,outputSnapshot:()=>({delivery:{items:artifacts}})};
-  require('../main/agent-runtime/pi-session-bridge').get=ref=>ref==='preview-fixture'?fixture:null;
-  require('../main/pi-session/ipc').install({app,ipcMain,BrowserWindow,identityOf:()=>null,capabilityGrantsOf:()=>[]});
+  const fixture={cwd:work,outputSnapshot:()=>({files:artifacts,delivery:{items:artifacts}})};
+  const session={get:ref=>ref==='preview-fixture'?fixture:null};
+  require('../main/pi-session/artifact-ipc').install({app,ipcMain,BrowserWindow,session,workDir:()=>work});
   server=require('node:http').createServer((req,res)=>{
     const url=new URL(req.url,'http://fixture');
     const image=url.pathname.endsWith('image1234'),name=image?'preview.png':'report.md';
@@ -142,6 +142,33 @@ async function run(){
   const revoked=await win.webContents.executeJavaScript('(async()=>{SoduWorkAPI.listAttachments=async()=>[];try{await ChatOutputLinks.readPreview(files.find(f=>f.artifactId==="cloud-image"),soduWorkAPI.conversationSession,ref,"image-full");return false;}catch(_){return true;}})()');
   assert.equal(revoked,true);report.cases.push('revoked task attachment cannot be reopened from a stale output index');
   assert.equal((await runtime.action(fixture,'preview-fixture','missing','image',{})).ok,false);
+  const copyName = 'generated-image-0000000000000001.png';
+  fs.copyFileSync(path.join(work,'preview.png'),path.join(work,copyName));
+  const otherName = 'another.png';
+  const otherImage = nativeImage.createFromBitmap(Buffer.from([10,20,30,255]),{width:1,height:1});
+  fs.writeFileSync(path.join(work,otherName),otherImage.toPNG());
+  const namedCopy = 'poster.png';
+  fs.copyFileSync(path.join(work,'preview.png'),path.join(work,namedCopy));
+  for (const name of [copyName, otherName, namedCopy]) {
+    artifacts.push({artifactId:name,name,relative:name,kind:'image',path:path.join(work,name),
+      at:1,size:fs.statSync(path.join(work,name)).size,primary:true,changedInTurn:true});
+  }
+  const updated = runtime.decorate('preview-fixture',{items:artifacts});
+  const journal = { cwd: work, capturedAt:4, files:[{path:copyName, action:'created',
+    after:{path:copyName, size:fs.statSync(path.join(work,copyName)).size, mtimeMs:1}}] };
+  await win.webContents.executeJavaScript('ChatWorkbench.render(document.querySelector("#chat"),{messages:[],fileChanges:'+
+    JSON.stringify(journal)+'},[]);ChatWorkbench.openLink('+JSON.stringify(copyName)+')');
+  await until('document.querySelector(".ncw-dochead b")?.textContent.endsWith('+JSON.stringify(copyName)+') && document.querySelector(".ncw-image img")?.naturalWidth === 1440');
+  report.cases.push('selecting the Codex filename from the live journal opens the authorized pixels without reopening the conversation');
+  await win.webContents.executeJavaScript('window.previewMarkdown = "[Drawing](preview.png)"; configure('+JSON.stringify(updated)+')');
+  await until('Array.from(document.querySelectorAll("#list .noutput-image img")).filter(img=>img.naturalWidth>0 && img.getClientRects().length).length === 3 && document.querySelector(".noutput-image[data-image-alias]")');
+  const visible = await win.webContents.executeJavaScript('Array.from(document.querySelectorAll("#list .noutput-image img")).filter(img=>img.getClientRects().length).map(img=>img.naturalWidth).sort((a,b)=>a-b)');
+  assert.deepEqual(visible,[1,1440,1440]);
+  const alias=await win.webContents.executeJavaScript('document.querySelector("#list .noutput-image[data-image-alias]").dataset.imageAlias');
+  assert.equal(alias,copyName);
+  await win.webContents.executeJavaScript('const own=document.querySelector("#list [data-image-alias]"); const next=document.createElement("div"); next.className="nmsg ai";document.querySelector("#list").append(next);next.append(own);ChatOutputLinks.hydrateImages(next,files,{api:soduWorkAPI.conversationSession,ref})');
+  await until('document.querySelector("#list .nmsg.ai:last-child .noutput-image img")?.getClientRects().length > 0');
+  report.cases.push('only the identical generated copy in the same reply collapses; named outputs, distinct images, and another reply keep their previews');
   fs.unlinkSync(path.join(work,'preview.png'));
   assert.equal((await runtime.action(fixture,'preview-fixture','image','image',{})).ok,false);
   report.cases.push('deleted and unknown output images fail safely instead of reading arbitrary paths');

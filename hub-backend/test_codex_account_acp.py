@@ -146,6 +146,35 @@ class AccountAcpTests(unittest.TestCase):
             self.assertEqual(run["cfg"][account.TRANSPORT_KEY], account.TRANSPORT)
             self.assertNotIn("llm", run["cfg"])
 
+    def test_immediate_full_access_followup_survives_previous_turn_delivery_inspection(self):
+        from app.services import ai_local, local_stream
+
+        ref = "immediate-followup"
+        readonly = access_policy.normalize({**self.policy, "mode": "readonly"})
+        full = access_policy.normalize({**readonly, "mode": "full", "revision": 2})
+        run = {"cli": "codex", "cliSid": "same-native-session", "ws": str(self.work),
+               "state": "running", "round": 1, "conversationMode": "adaptive",
+               "accessPolicy": readonly, "cfg": {account.TRANSPORT_KEY: account.TRANSPORT,
+               "accessPolicy": readonly, "runtimeSecrets": {"first": "old-secret"}}}
+
+        def resume_during_inspection(_):
+            self.assertEqual(run["state"], "done")
+            change = access_transition.apply(ref, full, 1)
+            self.assertTrue(change["ok"], change)
+            result = local_stream.comment_sync({"accessPolicy": full}, ref, "follow up")
+            self.assertTrue(result["ok"], result)
+
+        with patch.dict(local_base._RUNS, {ref: run}), \
+             patch.object(local_base, "_STORE", str(self.root / "runs")), \
+             patch.dict(local_base._PROFILES["codex"], {"bin": lambda: "codex"}), \
+             patch.object(ai_local, "_git_delivery", side_effect=resume_during_inspection), \
+             patch.object(local_stream, "_spawn") as spawn:
+            local_stream._finish(ref, 0, {"completed": True}, "")
+        self.assertEqual(spawn.call_args.args[1][:2], ["--soduwork-session", "same-native-session"])
+        self.assertEqual(run["round"], 2)
+        self.assertEqual(run["cfg"]["accessPolicy"], full)
+        self.assertNotIn("runtimeSecrets", spawn.call_args.args[5])
+
     def test_fresh_marker_cannot_upgrade_a_legacy_execution(self):
         run = {"cli": "codex", "cliSid": "old-exec", "ws": str(self.work), "state": "done", "cfg": {}}
         with patch.dict(local_base._RUNS, {"legacy-marker": run}):

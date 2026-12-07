@@ -484,6 +484,23 @@ console.log('guard verified');"""
         self.assertEqual(run["nextAccessPolicy"]["revision"], 1)
         self.assertTrue(access_policy.snapshot(run)["accessControl"]["canChangeDuringSession"])
 
+    def test_queued_codex_followup_uses_confirmed_permission(self):
+        from app.services import codex_account_acp, local_stream
+        run = local_base._RUNS[self.ref]
+        run.update(cli="codex", cliSid="isolated-session", conversationMode="adaptive",
+                   cfg={"accessPolicy": self.policy, codex_account_acp.TRANSPORT_KEY: codex_account_acp.TRANSPORT})
+        pending = access_policy.normalize({**self.policy, "mode": "readonly", "revision": 2})
+        with patch.object(local_base, "_STORE", str(self.root.parent / "archive")), \
+                patch.dict(local_base._PROFILES["codex"], {"bin": lambda: sys.executable}), \
+                patch.object(local_stream, "_spawn") as spawn:
+            self.assertTrue(local_stream.comment_sync({"accessPolicy": self.policy}, self.ref, "next turn")["queued"])
+            self.assertTrue(access_policy.schedule(self.ref, pending, 1)["ok"])
+            local_stream._finish(self.ref, 0, {"completed": True}, "")
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[2], "next turn")
+            self.assertEqual(spawn.call_args.args[5]["accessPolicy"], pending)
+            self.assertFalse(run.get("nextAccessPolicy"))
+
     def test_real_subprocess_approve_once(self):
         self.roundtrip("standard", "once")
 

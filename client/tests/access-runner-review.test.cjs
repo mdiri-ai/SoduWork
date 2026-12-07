@@ -11,15 +11,17 @@ async function until(check) {
   for (let n = 0; n < 300; n++) { if (check()) return; await delay(10); }
   throw Error('Condition timeout');
 }
-async function fixture(t, mode, initialStatus, pendingMode) {
+async function fixture(t, mode, initialStatus, pendingMode, runtimeSpec) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-access-resume-'));
   const state = { status: initialStatus, accessPolicy: policy.create(mode, root), calls: [] };
   if (pendingMode) state.nextAccessPolicy = policy.next(pendingMode, root, state.accessPolicy, 1);
   state.pendingPermissions = initialStatus === 'waiting-permission'
     ? [{ requestId: 'pending-restored', policyRevision: 1, action: 'command.execute' }] : [];
-  const adapter = createRunnerRuntimeAdapter({
+  const adapter = createRunnerRuntimeAdapter({ runtimeSpec,
     runnerRuntime: { async rpc(op, payload) {
       state.calls.push({ op, payload });
+      if (op === 'runtime.models' && payload.key === 'codex') return { ok: true, data: {
+        ok: true, catalogAvailable: true, models: [{ id: 'fixture' }] } };
       if (op === 'job.session') return { ok: true, data: { ...state, nextAccessPolicy: state.nextAccessPolicy || {}, items: [] } };
       if (op === 'job.permission' || op === 'job.stop') {
         if (state.stopWait && op === 'job.stop') await state.stopWait;
@@ -30,15 +32,21 @@ async function fixture(t, mode, initialStatus, pendingMode) {
         state.accessPolicy = payload.cfg.accessPolicy;
         state.nextAccessPolicy = null;
         state.status = 'done';
+        if (state.commentReceipt) await state.commentReceipt;
         return { ok: true, data: { ok: true } };
       }
       if (op === 'job.access') {
         assert.equal(payload.expectedRevision, (state.nextAccessPolicy || state.accessPolicy).revision);
+        if (payload.applyDuringTurn) {
+          state.accessPolicy = payload.accessPolicy;
+          return { ok: true, data: { ok: true, effective: 'current-turn', accessPolicy: state.accessPolicy } };
+        }
         state.nextAccessPolicy = payload.accessPolicy;
         return { ok: true, data: { ok: true } };
       }
       if (op === 'runtime.detect') return { ok: true, data: { installed: true, state: 'ready', accessControl: {
-        schema: policy.SCHEMA, supported: true, canChangeDuringSession: true, modes: ['standard', 'readonly', 'full'] } } };
+        schema: policy.SCHEMA, supported: true, canChangeDuringSession: true, modes: ['standard', 'readonly', 'full'],
+        changeTakesEffect: runtimeSpec?.id === 'codex' ? 'current-turn' : 'next-turn' } } };
       throw Error(op);
     } },
     modelConfig: { fetchModel: async () => ({ ok: true, model: { id: 'fixture', key: 'fixture' } }) },
@@ -59,6 +67,32 @@ test('restoring an ended full session keeps its selected access mode', async t =
   const sent = f.state.calls.find(row => row.op === 'job.comment').payload.cfg.accessPolicy;
   assert.equal(sent.mode, 'full'); assert.equal(sent.revision, 1);
   assert.equal(f.handle.snapshot().accessPolicy.mode, 'full');
+});
+
+test('a delayed personal Codex follow-up receipt preserves a newer confirmed permission in either direction', async t => {
+  const codex = require('../main/agent-runtime/runtime-catalog').runtime('codex');
+  for (const [before, after] of [['standard', 'full'], ['full', 'readonly']]) {
+    await t.test(before + ' to ' + after, async t => {
+      const f = await fixture(t, before, 'done', null, codex);
+      await until(() => f.handle.snapshot().accessControl.canChangeDuringSession);
+      let release;
+      f.state.commentReceipt = new Promise(resolve => { release = resolve; });
+      const submitted = f.session.send({ text: 'follow up in the same conversation' });
+      assert.equal(submitted.accepted, true, submitted.result?.reason);
+      await until(() => f.state.calls.some(row => row.op === 'job.comment'));
+      const selected = policy.next(after, f.handle.cwd, f.handle.snapshot().accessPolicy, 1);
+      try {
+        assert.equal((await f.handle.setAccessPolicy(selected, 1)).effective, 'current-turn');
+        assert.equal(f.handle.snapshot().accessPolicy.mode, after);
+      } finally { release(); }
+      // Inspect the admitted turn before the next poll can repair the display.
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(f.handle.snapshot().accessPolicy, selected);
+      assert.equal((await submitted.completion).ok, true);
+      await f.session.send({ text: 'use the confirmed mode for the next turn' }).completion;
+      assert.deepEqual(f.state.calls.filter(row => row.op === 'job.comment').at(-1).payload.cfg.accessPolicy, selected);
+    });
+  }
 });
 
 test('restored waiting session holds queued input until the real approval completes', async t => {

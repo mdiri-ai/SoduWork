@@ -1275,8 +1275,22 @@
       }
       return global.soduWorkAPI.previewAttachment({...row,inlineText:mode==='read',inlineImage:mode!=='read'});
     }
+    const scope = global.SoduWorkAPI?.taskStorageKey?.('ops');
+    if (!file.artifactId && file.change && !file.deleted && !file.taskId && !file.cloudPending &&
+        isImage(file) && ['image', 'image-full'].includes(mode) && api?.outputs && api?.artifactAction && current() &&
+        /^(?:[a-z]:[\\/]|[\\/]{2}|\/)/i.test(file.path || '')) {
+      // The file journal may paint before the artifact index is available.
+      // Resolve the exact scanned path and read only the current session's registered ID.
+      const index = await api.outputs(ref);
+      if (index?.ok && current() && scope === global.SoduWorkAPI?.taskStorageKey?.('ops')) {
+        const scanned = workspaceFileTarget(file.path, asFiles(index.files));
+        const images = scanned?.relative ? asFiles(index.artifacts).filter(item =>
+          item.relative === scanned.relative && item.artifactId && isImage(item) && !item.deleted &&
+          !item.versionId && !item.taskId && !item.attachmentId && !item.cloudPending) : [];
+        if (images.length === 1) file = images[0];
+      }
+    }
     if (file.artifactId && api?.artifactAction) {
-      const scope = global.SoduWorkAPI?.taskStorageKey?.('ops');
       const reply = await api.artifactAction(ref,file.artifactId,mode);
       // A runtime switch can invalidate an in-flight scan. Reauthorize the
       // same read once; never replay file actions or bypass an access failure.
@@ -1328,7 +1342,38 @@
     waitingScreenshots.set(node, load);
     screenshotObserver.observe(node);
   }
+  const imageReceipts = new WeakMap();
+  function rememberImage(card, file, hash) {
+    const message = card.closest('.nmsg.ai,[data-task-stream]');
+    if (!message || !/^[a-f0-9]{64}$/.test(hash || '')) return;
+    imageReceipts.set(card, {
+      key: JSON.stringify([card.dataset.outputScope, file.taskId || '', file.turnId || '', hash]),
+      path: file.relative || file.name, name: file.name,
+      generated: /^generated-image-[a-f0-9]{16}(?:-[1-9]\d?)?\.(?:gif|png)$/.test(file.name),
+    });
+    updateImageAliases(message);
+  }
+  function updateImageAliases(message) {
+    // Resolve in transcript order even when the two image reads finish in reverse.
+    const cards = [...message.querySelectorAll('[data-output-image]')].filter(node =>
+      node.closest('.nmsg.ai,[data-task-stream]') === message);
+    const namedCopies = new Set(cards.map(node => imageReceipts.get(node)).filter(row =>
+      row && !row.generated).map(row => row.key));
+    for (const node of cards) {
+      const receipt = imageReceipts.get(node);
+      if (receipt?.generated && namedCopies.has(receipt.key)) {
+        node.dataset.imageAlias = receipt.path;
+        node.setAttribute('aria-label', receipt.path);
+      } else if (node.dataset.imageAlias !== undefined) {
+        delete node.dataset.imageAlias;
+        node.setAttribute('aria-label', '在右侧查看图片：' + (receipt?.name || node.querySelector('img')?.alt || ''));
+      }
+    }
+  }
   function hydrateImages(root, files, options = {}) {
+    const previousAliases = new Set([...root.querySelectorAll('[data-image-alias]')].map(node =>
+      node.closest('.nmsg.ai,[data-task-stream]')).filter(Boolean));
+    for (const message of previousAliases) updateImageAliases(message);
     for (const node of waitingScreenshots.keys()) {
       if (!node.isConnected) { waitingScreenshots.delete(node); screenshotObserver?.unobserve(node); }
     }
@@ -1342,7 +1387,10 @@
           owner.onkeydown = event => { if (event.target === owner && ['Enter', ' '].includes(event.key)) { event.preventDefault(); owner.click(); } };
           loadScreenshot(node, () => global.ChatMedia.load(node, async () => {
             const reply = await readPreview(file, options.api, options.ref, 'image-full', current);
-            return current() ? imageUrl(reply) : '';
+            if (!current()) return '';
+            const src = imageUrl(reply);
+            if (src) rememberImage(owner, file, reply.contentSha256);
+            return src;
           }));
         }
       });
@@ -1366,6 +1414,7 @@
         const src = imageUrl(reply);
         if (!src) throw Error(reply?.reason || '图片暂时无法预览');
         if (!valid()) return;
+        rememberImage(node, file, reply.contentSha256);
         const image = node.ownerDocument.createElement('img');
         image.alt = file.name || '验证截图'; image.src = src; image.decoding = 'async';
         node.insertBefore(image, node.firstChild);

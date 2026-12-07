@@ -147,6 +147,22 @@ if (typeof electron === 'string') {
       await draw(files, '请解释 soduwork-media 的代码围栏');
       assert(await run('list.textContent.includes("代码围栏内写")'));
     });
+    await check('a Codex single-image declaration resolves only to an indexed image in the current reply', async () => {
+      const relative = 'output/cat.png';
+      const answer = '画好了。\n\n```soduwork-media\n' + JSON.stringify({ type: 'image', url: relative }) + '\n```';
+      const file = { artifactId: 'cat', relative, name: 'cat.png', changedInTurn: true, primary: false };
+      const draw = inventory => run(`(() => {
+        const html = '<div class="nmsg user">画一只猫</div><div class="nmsg ai" data-chat-node="message:1" data-delivery-final="true"><div class="ntext">' +
+          md.rich(${JSON.stringify(answer)}) + '</div></div>';
+        list.innerHTML = ChatOutputLinks.decorate(html, ${JSON.stringify(inventory)}, 'local-cat',
+          { messages: [{ role: 'user', text: '画一只猫' }, { role: 'assistant' }] });
+      })()`);
+      await draw([file]);
+      assert.deepEqual(await run('Array.from(list.querySelectorAll("[data-output-image]"), n => n.dataset.outputImage)'), ['cat']);
+      assert.equal(await run('list.querySelector("pre,[data-local-media-declaration]")'), null);
+      await draw([]);
+      assert.equal(await run('list.querySelectorAll("[data-output-image]").length'), 0);
+    });
     await check('an old reply cannot borrow later file bytes through a declaration, Markdown link or filename', async () => {
       const name = 'later-only.png';
       const payload = JSON.stringify({type:'image',items:[{url:name}]});
