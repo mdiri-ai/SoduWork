@@ -138,7 +138,8 @@ class SkillSelectionTests(AccessTests):
         self.target.config = {}
         self.session.commit = AsyncMock()
         rows = [{"name": "office"}, {"name": "browser-use"}, {"name": "computer-use"}]
-        with patch("app.services.skills.catalog_with_policy", AsyncMock(return_value=({"allowed": []}, rows))):
+        policy = {"allowed": [row["name"] for row in rows]}
+        with patch("app.services.skills.catalog_with_policy", AsyncMock(return_value=(policy, rows))):
             result = await api.skill_selection(await self.ticket({"name": "office", "enabled": False}), self.target, self.session)
             self.assertFalse(result["enabled"])
             self.assertEqual(self.target.skills, ["browser-use"])
