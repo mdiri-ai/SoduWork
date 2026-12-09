@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 
 from alembic import context
-from sqlalchemy import Column, MetaData, String, Table, inspect, pool, text
+from sqlalchemy import BigInteger, Column, MetaData, String, Table, inspect, pool, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app import (automation_models, models, session_memory_models, project_context_models,  # noqa: F401
@@ -20,7 +21,16 @@ from app.schema_migrations import normalize_sqlite_merge_revision
 
 
 config = context.config
-target_metadata = Base.metadata
+# Revision 0104 creates this transaction queue only on PostgreSQL. Include it
+# in drift detection there, including column types and nullability.
+postgres_trigger_tables = MetaData()
+Table("account_notice_generation_pending", postgres_trigger_tables,
+      Column("transaction_id", BigInteger, primary_key=True),
+      Column("user_id", String(36), primary_key=True))
+
+
+def _target_metadata(dialect: str):
+    return [Base.metadata, postgres_trigger_tables] if dialect == "postgresql" else Base.metadata
 
 
 def _database_url() -> str:
@@ -48,7 +58,7 @@ def run_migrations_offline() -> None:
     url = _database_url()
     context.configure(
         url=url,
-        target_metadata=target_metadata,
+        target_metadata=_target_metadata(make_url(url).get_backend_name()),
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
@@ -74,7 +84,7 @@ def _run_migrations(connection) -> None:
         connection.commit()
     context.configure(
         connection=connection,
-        target_metadata=target_metadata,
+        target_metadata=_target_metadata(connection.dialect.name),
         compare_type=True,
         render_as_batch=connection.dialect.name == "sqlite",
         include_object=_include_object,
