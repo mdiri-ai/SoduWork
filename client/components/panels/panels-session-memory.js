@@ -20,6 +20,7 @@
     return '<pre>' + esc(content) + '</pre>';
   }
   const api = () => (global.soduWorkAPI?.conversationSession || global.soduWorkAPI?.piSession)?.memory;
+  const tx = text => global.SoduWorkI18n?.t('memory.copy', text) || text;
   let panel, sequence = 0, listSequence = 0, optionsSequence = 0, current = null, previewId = '', choices = null;
   let wizardStep = 'idle';
   let busy = false, personalDraft = null, importMode = false, loadingPersonal = false, accountKey = '';
@@ -83,13 +84,15 @@
     const count = form.querySelector('[data-content-count]');
     if (count) count.textContent = content.length.toLocaleString() + ' / 16 MiB';
   }
-  async function loadList() {
+  async function loadList(allowApply) {
     const turn = ++listSequence, epoch = sequence;
+    const permitted = () => !allowApply || allowApply();
+    const currentLoad = () => turn === listSequence && epoch === sequence && panel.classList.contains('show') && !importMode && permitted();
     if (importMode) return;
     try {
       const modernApi = api()?.dimensions;
       const modern = requireOk(await (modernApi?.list ? modernApi.list({ ...memoryContext(), scope: 'personal' }) : { items: [] }));
-      if (turn !== listSequence || epoch !== sequence || !panel.classList.contains('show') || importMode) return;
+      if (!currentLoad()) return;
       const nextAccount = String(modern.accountKey || '');
       if (accountKey && nextAccount !== accountKey) { personalDraft = null; current = null; }
       const previousKey = memoryKey();
@@ -97,7 +100,7 @@
       if (personalDraft?.key === previousKey && !personalDraft.accountKey) { personalDraft.key = memoryKey(); personalDraft.accountKey = accountKey; }
       const items = Array.isArray(modern.items) ? modern.items : [];
       const detail = items[0] ? requireOk(await modernApi.get({ id: items[0].id, ...memoryContext() })) : null;
-      if (turn !== listSequence || epoch !== sequence || !panel.classList.contains('show') || importMode) return;
+      if (!currentLoad()) return;
       loadingPersonal = false;
       const item = detail?.item ? { ...detail.item, __dimension: true } : null;
       if (items.length > 1) message('检测到旧版多条个人记忆，已按一份 personal.md 处理。', false);
@@ -110,7 +113,7 @@
         current = dirty && personalDraft?.base ? personalDraft.base : null;
         if (!dirty) renderDimensionDetail();
       }
-    } catch (error) { if (epoch === sequence) message(error.message, true); }
+    } catch (error) { if (epoch === sequence && permitted()) message(error.message, true); }
   }
 
   function empty() {
@@ -224,10 +227,41 @@
       } catch (error) { message(error.message, true); } finally { busy = false; }
     });
     form.querySelector('[data-dim-delete]')?.addEventListener('click', async () => {
-      if (busy || !global.confirm((global.SoduWorkI18n?.translateText || String)('\u5220\u9664 personal.md \u5417\uff1f\u5220\u9664\u540e\u4e0d\u4f1a\u4ece\u65e7\u6587\u4ef6\u590d\u6d3b'))) return;
+      if (busy || !form.isConnected || current?.id !== item.id || current.revision !== item.revision) return;
+      const confirmation = global.SoduWorkConfirmDialog, dimensions = api()?.dimensions;
+      if (!confirmation?.open || !dimensions) { message(tx('操作没有完成，请重试'), true); return; }
+      const connection = () => global.SoduWorkAPI?.taskStorageKey?.('ops');
+      const epoch = sequence, view = memoryKey(), owner = connection();
+      const target = { id: item.id, ...memoryContext() };
+      let scopeChanged = false;
+      const invalidate = () => { scopeChanged = true; };
+      const scopeEvents = ['soduwork-data-scope-changed', 'soduwork-client-auth-required'];
+      const currentView = () => !scopeChanged && epoch === sequence && view === memoryKey() &&
+        owner === connection() && panel.classList.contains('show') && !importMode;
+      const currentRecord = () => currentView() && form.isConnected &&
+        current?.id === item.id && current.revision === item.revision;
       busy = true;
-      try { requireOk(await api().dimensions.delete({ id: current.id, ...memoryContext() })); current = null; personalDraft = null; renderDimensionDetail(); await loadList(); message('\u4e2a\u4eba\u8bb0\u5fc6\u5df2\u5220\u9664'); }
-      catch (error) { message(error.message, true); } finally { busy = false; }
+      for (const event of scopeEvents) global.addEventListener(event, invalidate);
+      try {
+        const approved = await confirmation.open({
+          title: tx('删除个人记忆？'),
+          message: tx('将删除当前账号在本机的 personal.md。'),
+          detail: tx('旧记忆不会自动恢复，历史会话会保留。'),
+          cancel: tx('取消'), confirm: tx('删除文件'), danger: true,
+        });
+        if (!approved || !currentRecord()) return;
+        const deleted = await dimensions.delete(target);
+        if (!currentRecord()) return;
+        requireOk(deleted);
+        current = null; personalDraft = null; renderDimensionDetail();
+        await loadList(currentView);
+        if (currentView()) message(tx('个人记忆已删除'));
+      } catch (error) {
+        if (currentRecord()) message(error.message, true);
+      } finally {
+        for (const event of scopeEvents) global.removeEventListener(event, invalidate);
+        busy = false;
+      }
     });
   }
 
