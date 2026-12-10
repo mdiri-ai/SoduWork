@@ -42,6 +42,7 @@
 .ac-dialog-head h2{font:650 18px/1.45 var(--font-ui);margin:0;flex:1}.ac-icon{width:28px;height:28px;border:0;border-radius:var(--r-sm);background:transparent;color:var(--ink-3);font:24px/1 var(--font-ui)}.ac-icon:hover{background:var(--bg-2)}
 .ac-dialog-body{padding:20px 24px 24px;overflow:auto;min-height:0}.ac-dialog-body>p:first-child{margin-top:0}
 .ac-dialog h3{font:600 16px/1.5 var(--font-ui);margin:0 0 6px}.ac-muted{color:var(--ink-3);font-size:13px;line-height:1.65;margin:5px 0 16px}
+.ac-verify-email-change .ac-segments{margin-bottom:0}.ac-verify-email-change .ac-proof-recipient{display:grid;gap:4px;margin:0 0 12px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--accent-soft)}.ac-verify-email-change .ac-proof-recipient b{color:var(--ink);font:600 14px/1.5 var(--font-ui);overflow-wrap:anywhere}
 .ac-form{display:grid;gap:16px}.ac-form label{display:grid;gap:7px;font-size:13px;color:var(--ink-2)}
 .ac-status{font-size:13px;line-height:1.6;color:var(--ink-3);margin:0;white-space:pre-wrap;overflow-wrap:anywhere}.ac-status:empty{display:none}
 .ac-legal .ac-dialog{width:min(680px,100%)}.ac-legal-copy{font-size:14px;line-height:1.85;white-space:pre-wrap;user-select:text;overflow-wrap:anywhere}

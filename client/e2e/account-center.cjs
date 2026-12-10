@@ -240,6 +240,16 @@ if (typeof electron === 'string') {
     win.setContentSize(1180, 880); await frames();
     await click('[data-tab="security"]'); await click('[data-email-change]'); await fill('.ac-email-change [name="email"]', 'changed@example.test');
     await click('.ac-email-change [data-send]'); await fill('.ac-email-change [name="code"]', '123456'); await click('.ac-email-change [type="submit"]');
+    await click('.ac-verify [data-proof-mode="code"]');
+    assert.equal(await js("document.querySelector('.ac-proof-recipient span').textContent"), '当前绑定邮箱');
+    assert.equal(await js("document.querySelector('.ac-proof-recipient b').textContent"), 'fi•••@example.test');
+    await click('.ac-verify [data-proof-send]');
+    assert.equal(await js("document.querySelector('.ac-verify .ac-status').textContent"), '请查收验证码。');
+    assert.deepEqual(await js("calls.filter(x=>x.operation==='challenge').at(-1).payload"), { purpose: 'reauthentication' });
+    assert.equal(await js("document.querySelector('.ac-verify [data-proof-send]').disabled"), true);
+    await shot('email-change-current-bound-mailbox');
+    record('current-account code uses the masked bound mailbox and keeps the resend cooldown');
+    await click('.ac-verify [data-proof-mode="password"]');
     await fill('.ac-verify [name="password"]', 'fixture-password'); await click('.ac-verify [type="submit"]'); await frames();
     assert.equal(await js("calls.find(x=>x.operation==='email').payload.verificationToken"), 'fixture-one-use-change_email'); record('email change needs new-mail code plus current-account verification');
     await js("document.querySelectorAll('.ac-mask').forEach(x=>x.remove());AccountCenter.open('privacy');"); await frames();
