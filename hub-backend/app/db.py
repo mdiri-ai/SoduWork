@@ -260,6 +260,10 @@ _WANT_COLUMNS = {
 
         ("work_root", "VARCHAR(400) DEFAULT ''"),
     ],
+    # Optional external installer address per signed client release (revision 0102).
+    "client_release": [
+        ("download_url", "VARCHAR(2048) NOT NULL DEFAULT ''"),
+    ],
     "position": [
         ("org_id", "VARCHAR(36)"),
         ("category", "VARCHAR(40) DEFAULT ''"),
