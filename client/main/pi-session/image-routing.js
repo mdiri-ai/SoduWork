@@ -43,4 +43,18 @@ function historyNotice(model, currentImages, messages) {
   return hasImages ? '【历史图片不可见】当前模型仅接收文字；历史原图仍保留，但本轮没有读取这些图片。按用户本轮文字继续，不要求用户为普通沟通反复切换模型；不得声称看过图片，需要视觉事实时说明限制。' : '';
 }
 
-module.exports = { isNative, requireAdapter, observationInputs, historyNotice };
+// The SDK has not seen the prompt when local visual preparation fails. Keep the
+// accepted user turn in the same native transcript used by replay and receipts.
+function retainRejectedInput(ctx, turn, text, files, images) {
+  if (!turn.submissionId || !images.length || turn.internal || turn.controlled ||
+      ctx.piSession.messages.some(message => message.role === 'user' && message.submissionId === turn.submissionId)) return;
+  const now = Date.now();
+  const message = { role: 'user', timestamp: now, sentAt: turn.sentAt || now, submissionId: turn.submissionId,
+    content: [{ type: 'text', text: require('./attachment-contract').augment(text, files) }, ...images] };
+  ctx.piSession.sessionManager.appendMessage(message);
+  ctx.piSession.agent.state.messages.push(message);
+  ctx.acc.push({ type: 'message_end', message });
+  ctx._emit({ kind: 'message' });
+}
+
+module.exports = { isNative, requireAdapter, observationInputs, historyNotice, retainRejectedInput };

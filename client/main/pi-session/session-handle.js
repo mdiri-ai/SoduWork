@@ -221,7 +221,13 @@ historyRow(existingSnapshot) {
         if (ctx.opts?.ephemeral === true) return null;
         const snap = existingSnapshot || ctx._snapshot();
         // A task title is navigation context, not evidence of a submitted turn.
-        if (!(snap.messages || []).length && !ctx.inFlight && !ctx.turnQueue.size()) return null;
+        if (!(snap.messages || []).length && !ctx.inFlight && !ctx.turnQueue.size()) {
+          // The history writer must bind the per-chat directory before the first
+          // send. Match the unopened Runner row without inventing a user turn.
+          if (!ctx.opts.deliveryWorkspace) return null;
+          return { id: ctx.handle.sessionId, ref: ctx.ref, cwd: ctx.effectiveCwd, adapterId: 'pi',
+            nativeSessionStarted: false, title: '', at: ctx.updatedAt, count: 0, state: 'idle' };
+        }
         const title = ctx.displayTitle || ctx.taskTitle || _messageTitle(snap) ||
           (ctx.handle.taskRef ? "协作需求" : '');
         if (!title) return null; // Do not add empty, never-used conversations to history.

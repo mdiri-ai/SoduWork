@@ -1164,9 +1164,13 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       const legacyChat = !local && resume && historyAccess.usesDeviceChatContext(app, opts, resume);
       const receivedChat = local?.deviceTransferId && !historyAccess.requestsAccountContext(opts) &&
         historyAccess.classifyLocal(app, local.id, local).kind === 'ordinary';
-      const localChat = desktopContinuation && !work.first && !spec.taskRef &&
+      // A newly claimed ordinary automation also needs a durable delivery directory.
+      // Its account-bound open does not grant desktop history continuation.
+      const newLocalRun = expectedIdentity && !opts.chatId && !resume && !appPluginId && !opts.pluginLock &&
+        historyAccess.usesDeviceChatContext(app, opts);
+      const localChat = !work.first && !spec.taskRef &&
         !memoryContext?.ids?.length && !String(memoryContext?.prompt || '').trim() &&
-        Boolean(deviceChatContext || legacyChat || receivedChat);
+        (newLocalRun || desktopContinuation && (deviceChatContext || legacyChat || receivedChat));
       const explicitProject = resume ? resume.cwd &&
         (Boolean(local?.deliveryWorkspaceKey) || !scratchCwd) : Boolean(opts.cwd);
       const deliveryWorkspace = localChat && explicitProject

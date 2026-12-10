@@ -294,14 +294,19 @@ async send(text, turnAttachments, sendOptions) {
               runAsGoal && profile.kind !== 'conversation'));
           const nativeImages = Boolean(ctx.prep.model?.imageRouting === 'native' &&
             ctx.prep.model?.input?.includes('image'));
-          const observationInputs = imageRouting.observationInputs(ctx.prep.model, visualInputs, ctx.piSession.messages,
-            { allowHistoryOmission: true });
-          const historyNotice = imageRouting.historyNotice(ctx.prep.model, visualInputs, ctx.piSession.messages);
-          modelPrompt = connectors.augment(modelPrompt, historyNotice);
-          if (observationInputs.length) {
-            const observed = await vision.analyze(ctx.identity, observationInputs, promptText);
-            if (!observed.ok) throw new Error(observed.reason || '视觉模型没有完成图片识别');
-            modelPrompt = visionContract.augment(modelPrompt, observed);
+          try {
+            const observationInputs = imageRouting.observationInputs(ctx.prep.model, visualInputs, ctx.piSession.messages,
+              { allowHistoryOmission: true });
+            const historyNotice = imageRouting.historyNotice(ctx.prep.model, visualInputs, ctx.piSession.messages);
+            modelPrompt = connectors.augment(modelPrompt, historyNotice);
+            if (observationInputs.length) {
+              const observed = await vision.analyze(ctx.identity, observationInputs, promptText);
+              if (!observed.ok) throw new Error(observed.reason || '视觉模型没有完成图片识别');
+              modelPrompt = visionContract.augment(modelPrompt, observed);
+            }
+          } catch (error) {
+            if (ordinaryChat && !stopped()) imageRouting.retainRejectedInput(ctx, turn, rawText, files, visualInputs);
+            throw error;
           }
           if (interrupted()) return { ok: true, cancelled: true, manualStop: true };
           const contract = require('../conversation/agent-contract');
@@ -357,6 +362,18 @@ async send(text, turnAttachments, sendOptions) {
           try {
             completion = await ctx._promptComplete(modelPrompt, { images: nativeImages ? visualInputs : [], drawingRequest,
                 workflowOutputFiles: ctx.opts.workflowOutputFiles });
+            if (turn.source === 'automation' && !completion?.incomplete && !stopped() && repairAllowed() &&
+                ctx.acc.status() === 'idle' && ctx.accessPolicy?.mode !== 'readonly' && !ctx.opts.readOnly &&
+                ctx.piSession.getActiveToolNames?.()?.includes('write')) {
+              const webpage = require('./automation-web-delivery.cjs');
+              if (webpage.returnedSource(rawText, ctx.acc, initialFromMessage) &&
+                  !ctx.acc.state.tools.slice(toolFrom).some(tool => tool.isError || tool.state === 'error')) {
+                completion = await ctx._promptComplete(webpage.correction, { images: [], canResume: () => !stopped() && repairAllowed() });
+                if (!completion?.incomplete && !stopped() && ctx.acc.status() === 'idle' &&
+                    !await webpage.hasDeliveredPage(ctx, initialFromMessage))
+                  throw Error('本轮返回了网页源码，但没有交付可预览的网页文件');
+              }
+            }
             verifyDrawing = !completion?.incomplete && drawingRequest &&
               !stopped() && ctx.acc.status() === 'idle' && drawingDelivery.needsFile(ctx.acc.state, initialFromMessage);
             if (verifyDrawing && repairAllowed() && drawingDelivery.canCorrect(ctx, ctx.acc.state.tools.slice(toolFrom))) {

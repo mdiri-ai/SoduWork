@@ -3,6 +3,47 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 
+test('a webpage delivery gets one correction only when an automation returns the document as source', () => {
+  const { returnedSource } = require('../main/pi-session/automation-web-delivery.cjs');
+  const check = (request, answer) => returnedSource('网页交付说明\n【已保存的工作说明】\n' + request,
+    { state: { messages: [{ role: 'assistant', blocks: [{ kind: 'text', text: answer }] }] } }, 0);
+  const page = '结果如下\n\x60\x60\x60html\n<!DOCTYPE html>\n<html lang="zh-CN"><body>报价</body></html>\n\x60\x60\x60';
+  for (const request of ['查询金价直接返回html格式', '将结果以 HTML 网页的格式直接返回', 'Return the result as an HTML page']) {
+    assert.equal(check(request, page), true);
+    assert.equal(check(request, '[打开网页](report.html)'), false);
+  }
+  for (const request of ['查询金价', '解释这段 HTML', '返回网页源码', '返回 HTML，禁止写文件', '生成 PDF，不要生成网页']) {
+    assert.equal(check(request, page), false);
+  }
+});
+
+test('Pi turns a source-only automation response into a file in the same run', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-automation-html-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const html = '<!doctype html><html><body>Fixture result</body></html>';
+  const answer = content => ({ index: 0, finish_reason: 'stop', delta: { role: 'assistant', content } });
+  let calls = 0;
+  const opened = await require('./fixture/pi-skill-model.cjs').open(t, root, {}, { respond() {
+    calls++;
+    if (calls === 1 || calls === 4) return answer(html);
+    if (calls === 5) return answer('[打开网页](missing.html)');
+    if (calls === 2) return { index: 0, finish_reason: 'tool_calls', delta: { role: 'assistant', tool_calls: [
+      { index: 0, id: 'save-page', type: 'function', function: { name: 'write',
+        arguments: JSON.stringify({ path: 'report.html', content: html }) } },
+    ] } };
+    return answer('[打开网页](report.html)');
+  } });
+  const result = await opened.session.submit('【已保存的工作说明】\n查询金价直接返回html格式', [],
+    { source: 'automation', submissionId: 'automation-fixture' }).completion;
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(calls, 3);
+  assert.equal(fs.readFileSync(path.join(root, 'work', 'report.html'), 'utf8'), html);
+  assert.equal(opened.session.snapshot().messages.filter(row => row.role === 'user').length, 1);
+  const missing = await opened.session.submit('将本轮结果以 HTML 网页格式直接返回', [], { source: 'automation' }).completion;
+  assert.equal(calls, 5);
+  assert.equal(missing.ok, false, 'a link to a nonexistent page cannot complete this run');
+});
+
 test('automation and UI really call the same chat open/send pipeline; internal completion stays out of IPC', async t => {
   // This offline Hub fixture must not depend on external DNS or live sockets.
   t.mock.method(global, 'fetch', async () => { throw new Error('Fixture Hub is unavailable'); });
@@ -41,6 +82,10 @@ test('automation and UI really call the same chat open/send pipeline; internal c
     const handle = { ref: options.ref, sessionId: 'ordinary-' + handles.length, cwd: options.cwd,
       on(listener) { this.listener = listener; }, close() {}, snapshot: () => ({ messages: [] }), inFlight: () => false, status: () => 'idle',
       submit(text, files, opts) { submits.push({ text, files, opts }); return { accepted: true, completion: Promise.resolve({ ok: true }) }; } };
+    if (options.deliveryWorkspace) {
+      handle.deliveryWorkspace = options.deliveryWorkspace;
+      handle.historyRow = () => ({ id: handle.sessionId, adapterId: 'pi', cwd: handle.cwd, state: 'idle' });
+    }
     handles.push(handle); return { ok: true, session: handle };
   }, list: () => handles, closeAll() {}, get: ref => handles.find(x => x.ref === ref),
   findBySessionId: id => handles.find(x => x.sessionId === id),
@@ -115,6 +160,15 @@ test('automation and UI really call the same chat open/send pipeline; internal c
     const followup = await handlers.get('pi-session-send')({ sender: {} }, automated.ref, '继续分析', [], {});
     assert.equal(followup.ok, true); assert.equal(submits.length, 3);
     assert.equal(submits[2].opts.source, undefined, 'a later ordinary turn must not inherit the automation source');
+    const scheduled = await service.open({ adapterId: 'pi', intent: 'chat' }, identity);
+    assert.equal(scheduled.ok, true, scheduled.reason);
+    assert.equal(opens.at(-1).workspaceBinding.scratchRef, scheduled.ref);
+    const folder = path.join(directory, 'automation-project');
+    fs.mkdirSync(folder);
+    const projectRun = await service.open({ adapterId: 'pi', intent: 'chat', cwd: folder }, identity);
+    assert.equal(projectRun.ok, true, projectRun.reason);
+    assert.ok(opens.at(-1).deliveryWorkspace.key, 'a shared project needs a per-chat directory to archive results');
+    assert.equal(opens.at(-1).workspaceBinding.scratchRef, undefined);
     assert.ok(opens.every(x => !x.taskRef && !x.intent));
     assert.ok(submits.every(x => !x.opts.taskId && !x.opts.controlled));
     assert.equal((await service.open({}, { ...identity, clientId: 'wrong' })).ok, false);
