@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+import hashlib
 import inspect
 import json
 import os
@@ -719,10 +720,22 @@ async def main() -> None:
                "assigned": assigned_task.owner_client_id,
                "siblingPool": sibling_pool_task.owner_client_id})
         token_row = await session.get(models.Integration, created_integration_id)
+        rotated_hash = (
+            hashlib.sha256(rotated_token.encode()).hexdigest()
+            if token_row is not None else None)
+        first_hash = (
+            hashlib.sha256(first_token.encode()).hexdigest()
+            if token_row is not None else None)
         check("only the rotated integration token remains authoritative",
-              token_row is not None and token_row.ingest_token == rotated_token
-              and token_row.ingest_token != first_token,
-              getattr(token_row, "ingest_token", None))
+              token_row is not None and token_row.ingest_token is None
+              and token_row.ingest_token_hash == rotated_hash
+              and token_row.ingest_token_hash != first_hash,
+              {"ingestTokenCleared": token_row is not None
+               and token_row.ingest_token is None,
+               "hashMatchesRotated": token_row is not None
+               and token_row.ingest_token_hash == rotated_hash,
+               "hashDiffersFromFirst": token_row is not None
+               and token_row.ingest_token_hash != first_hash})
         audit_blob = json.dumps([row.detail or {} for row in logs], ensure_ascii=False)
         check("audit details never retain credential plaintext",
               first_token not in audit_blob and rotated_token not in audit_blob
