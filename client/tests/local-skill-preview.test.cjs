@@ -120,7 +120,7 @@ test('rejects symlinked roots, file symlinks and file hardlinks', async t => {
   const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
   fs.symlinkSync(path.dirname(outside), directory, symlinkType);
   assert.deepEqual(await preview(f.event, name, sourceKey), unavailable);
-  fs.rmdirSync(directory);
+  fs.unlinkSync(directory);
   fs.rmdirSync(f.pi);
   fs.symlinkSync(path.dirname(outside), f.pi, symlinkType);
   assert.deepEqual(await preview(f.event, name, sourceKey), unavailable);
