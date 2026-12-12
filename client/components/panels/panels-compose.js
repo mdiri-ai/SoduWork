@@ -153,6 +153,13 @@
     open('cpWorkspace', 'cpWorkspacePop');
     open('cpPermission', 'cpPermissionPop');
     open('cpAbility', 'cpAbilityPop');
+    p.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !p.querySelector('#cpPermissionPop.show')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      _closeSetupPops();
+      p.querySelector('#cpPermission').focus();
+    }, true);
     p.querySelectorAll('.wc-popover').forEach((pop) => pop.addEventListener('click', (event) => event.stopPropagation()));
     if (global.ComposeRuntime) ComposeRuntime.bind(p, {
       api: _setupApi,
