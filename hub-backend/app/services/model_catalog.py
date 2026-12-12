@@ -14,22 +14,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
 from ..agent_catalog import managed_provider
-from . import model_config_guard, context_window, model_capabilities
-from .vision_policy import adapter_configured
+from . import context_window, model_capabilities, model_config_guard
 from .model_definition_contracts import (
-    MODEL_MODALITIES,
+    IMAGE_ROUTINGS as IMAGE_ROUTINGS,
+)
+from .model_definition_contracts import (
     MEDIA_ENDPOINTS,
-    IMAGE_ROUTINGS,
-    THINKING_MODES,
+    MODEL_MODALITIES,
     THINKING_FORMATS,
     THINKING_LEVELS,
-    normalize_modality,
-    normalize_image_routing,
     _clean_relative_path,
     _clean_thinking_config,
     clean_model_config,
     model_config,
+    normalize_modality,
 )
+from .model_definition_contracts import (
+    THINKING_MODES as THINKING_MODES,
+)
+from .model_definition_contracts import (
+    normalize_image_routing as normalize_image_routing,
+)
+from .vision_policy import adapter_configured
 
 log = logging.getLogger("uvicorn.error")
 
@@ -592,6 +598,7 @@ def probe_sync(base: str, key: str, model: str, kind: str = "openai-compat") -> 
     import ssl
     import urllib.error
     import urllib.request
+
     from . import model_errors
 
     def failure(error):

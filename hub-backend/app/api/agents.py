@@ -13,9 +13,9 @@ from ..db import get_session
 from ..deps import current_client
 from ..models import Client
 from ..services import agent_setup, model_catalog, runner_hub
-from ..services.agent_python_packages import RETIRED_QWENPAW
 from ..services.agent_messages import decorate_many as _decorate_agents
 from ..services.agent_messages import runtime_descriptor as _runtime_descriptor
+from ..services.agent_python_packages import RETIRED_QWENPAW
 from ..services.cluster_bus import bus
 from ..services.runner_inventory_scope import scope_for
 
