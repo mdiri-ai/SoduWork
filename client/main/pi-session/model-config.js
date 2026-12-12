@@ -191,6 +191,8 @@ async function fetchModel(identity, modelName = '', timeoutMs = 8000, fetchImpl 
       ...contextWindow.resolveContextWindow({ contextWindow: local.ctxWindow, advertisedContextWindow: local.advertisedContextWindow,
         modelName: local.name, provider: local.provider }),
       ...thinking,
+      ...(config.thinkingMode === 'none' && config.supportsReasoningEffort !== false &&
+        typeof config.thinkingLevelMap?.off === 'string' ? { thinkingLevelMap: { off: config.thinkingLevelMap.off } } : {}),
       ...(['none', 'always', 'controllable'].includes(config.thinkingMode) ? { thinkingMode: config.thinkingMode } : {}),
       ...(typeof config.thinkingAlwaysOn === 'boolean' ? { thinkingAlwaysOn: config.thinkingAlwaysOn } : {}),
       ...(config.thinkingFormat || thinking.format ? { thinkingFormat: config.thinkingFormat || thinking.format } : {}),
