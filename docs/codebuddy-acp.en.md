@@ -4,7 +4,7 @@
 
 In **Settings → Engine Management → Agent**, select **Install** on the **CodeBuddy Code** card. Review or edit the prefilled message in the Pi chat and send it. Pi can use its setup tool to ask the selected Runner to prepare Node.js 22.23.3 and install the pinned `@tencent-ai/codebuddy-code@2.191.0` package in CodeBuddy’s own package directory. If CodeBuddy is already present, open **Details** on the management card.
 
-Copy the account command from **Details**. Run it in a terminal as the operating-system user who runs the selected Runner and complete vendor sign-in. Ask Pi to test CodeBuddy or run the test from Agent Management. The test sends a real request through `codebuddy --acp` and checks the reply. It may consume vendor credits. [CodeBuddy sign-in guide](https://www.codebuddy.cn/docs/cli/quickstart) · [Supported ACP runtimes](acp-runtimes.en.md)
+Select the enterprise model in **Details** and run **Test**. The built-in adapter uses the specified model and gateway. The Windows acceptance test completed a conversation with an empty vendor profile. [Supported ACP runtimes](acp-runtimes.en.md)
 
 The custom recipe below gives a separate CodeBuddy installation its own ID and configuration.
 

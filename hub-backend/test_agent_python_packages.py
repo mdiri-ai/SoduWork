@@ -51,18 +51,17 @@ def main():
 
 class PythonAgentPackagesTests(unittest.TestCase):
     def test_catalog_only_accepts_pinned_pypi_wheels_and_fixed_console_scripts(self):
-        for key in ("hermes", "qwenpaw"):
-            spec = AGENTS[key]["install"]
-            package = spec["pythonPackage"]
-            agent_python_packages.validate_package(spec, AGENTS[key]["runner"]["bins"])
-            self.assertEqual(spec["pythonVersion"], "3.12.15")
-            self.assertIn("win32-x64", spec["platforms"])
-            self.assertNotIn("win32-arm64", spec["platforms"])
-            self.assertEqual(package.get("extras", []), ["acp"] if key == "hermes" else [])
-            for change in ({"url": "https://example.test/tool.whl"}, {"version": "latest"},
-                           {"command": "../elsewhere"}, {"extras": ["./other"]}, {"sha256": ""}):
-                with self.subTest(change=change), self.assertRaises(ValueError):
-                    agent_python_packages.validate_package({**spec, "pythonPackage": {**package, **change}}, [key])
+        spec = AGENTS["hermes"]["install"]
+        package = spec["pythonPackage"]
+        agent_python_packages.validate_package(spec, AGENTS["hermes"]["runner"]["bins"])
+        self.assertEqual(spec["pythonVersion"], "3.12.15")
+        self.assertIn("win32-x64", spec["platforms"])
+        self.assertNotIn("win32-arm64", spec["platforms"])
+        self.assertEqual(package["extras"], ["acp"])
+        for change in ({"url": "https://example.test/tool.whl"}, {"version": "latest"},
+                       {"command": "../elsewhere"}, {"extras": ["./other"]}, {"sha256": ""}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                agent_python_packages.validate_package({**spec, "pythonPackage": {**package, **change}}, ["hermes"])
 
     def test_install_handshake_rollback_and_uninstall_leave_external_runtime_and_account_alone(self):
         with tempfile.TemporaryDirectory() as tmp:

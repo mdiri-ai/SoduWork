@@ -64,6 +64,12 @@ def validate_catalog(data: dict) -> dict[str, dict]:
         runner = row.get('runner')
         if not isinstance(runner, dict) or runner.get('adapter') not in {'native', 'acp'}:
             raise ValueError(f'{key}: a reviewed native or ACP adapter is required')
+        if 'managedProvider' in runner:
+            from .services.enterprise_acp import PROVIDERS
+            if (row['modelMode'] != 'managed' or runner['adapter'] != 'acp'
+                    or not PROVIDERS.get(key) or runner['managedProvider'] != PROVIDERS[key]
+                    or runner.get('modelEnv') or runner.get('home') or runner.get('launchEnv')):
+                raise ValueError(f'{key}: unsupported enterprise model adapter')
         if runner['adapter'] == 'acp':
             if runner.get('launch') not in {None, 'node'}:
                 raise ValueError(f'{key}: unsupported ACP launcher')
@@ -123,6 +129,13 @@ def validate_catalog(data: dict) -> dict[str, dict]:
                 raise ValueError(f'{key}: invalid installation platforms')
         if install['installer'] == 'npm' and not re.fullmatch(r'(?:@[a-z0-9._-]+/)?[a-z0-9._-]+', str(install.get('pkg') or '')):
             raise ValueError(f'{key}: invalid npm package name')
+        if 'previousPackages' in install:
+            previous = install['previousPackages']
+            if (install['installer'] != 'npm' or not isinstance(previous, list) or not previous
+                    or any(not isinstance(name, str) or name == install.get('pkg') or
+                           not re.fullmatch(r'(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*', name)
+                           for name in previous) or len(set(previous)) != len(previous)):
+                raise ValueError(f'{key}: invalid previous npm packages')
         for field, family in (("nodeVersion", "node"), ("pythonVersion", "python")):
             if field in install and (not isinstance(install[field], str) or install[field] not in PINNED_TOOLCHAINS[family]):
                 raise ValueError(f'{key}: missing reviewed {family} distribution')
@@ -134,6 +147,10 @@ def validate_catalog(data: dict) -> dict[str, dict]:
 
 
 AGENTS = load_catalog()
+
+
+def managed_provider(key: str) -> str:
+    return (AGENTS.get(key) or {}).get("runner", {}).get("managedProvider", "")
 
 
 def install_specs() -> dict[str, dict]:

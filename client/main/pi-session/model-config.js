@@ -288,6 +288,7 @@ async function fetchModel(identity, modelName = '', timeoutMs = 8000, fetchImpl 
       ok: true,
       model: {
         baseUrl: hub + (d.path || '/api/v1/ai-proxy/v1'),
+        providerKind: d.protocol || 'openai-compat',
         key: d.key,
         mcpKey: d.mcpKey || '',
         id: d.model,

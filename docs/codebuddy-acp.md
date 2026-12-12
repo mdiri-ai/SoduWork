@@ -4,7 +4,7 @@
 
 在 **设置 → 引擎管理 → Agent** 找到 **CodeBuddy Code**，点击 **装上**。在 Pi 对话中查看或修改预填的提示词，然后发送。Pi 可以调用安装工具，请所选 Runner 准备 Node.js 22.23.3，并将固定版本 `@tencent-ai/codebuddy-code@2.191.0` 安装至 CodeBuddy 的独立包目录。如果已经安装，可在管理卡上打开 **详情**。
 
-从 **详情** 中复制账号命令，用运行目标 Runner 的系统账号打开终端，执行命令并完成厂商登录。随后可以在对话中请 Pi 实测 CodeBuddy，或在管理页点击 **测一下**。测试通过 `codebuddy --acp` 发起真实请求并核对回复，可能消耗厂商额度。[CodeBuddy 登录指南](https://www.codebuddy.cn/docs/cli/quickstart) · [支持的 ACP 底座](acp-runtimes.md)
+在 **详情** 选择企业模型，点击 **测一下**。内置适配器会使用所选模型和网关。Windows 验收已使用空白厂商账号目录完成一轮对话。[支持的 ACP 底座](acp-runtimes.md)
 
 以下自定义配方适用于希望给另一份 CodeBuddy 安装使用独立标识和配置的用户。
 

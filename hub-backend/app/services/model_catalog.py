@@ -13,6 +13,7 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
+from ..agent_catalog import managed_provider
 from . import model_config_guard, context_window, model_capabilities
 from .vision_policy import adapter_configured
 from .model_definition_contracts import (
@@ -523,7 +524,7 @@ async def usable(session: AsyncSession, client=None, modality: str = "chat") -> 
                     "keyFrom": key_from, "own": False})
     # Include personal models absent from the organization catalog.
     for c in personal_model_rows(getattr(client, "models", None)):
-        if not isinstance(c, dict) or normalize_modality(c.get("modality")) != wanted:
+        if not isinstance(c, dict) or normalize_modality(str(c.get("modality") or "")) != wanted:
             continue
         pid, nm = str(c.get("providerId") or ""), str(c.get("name") or "").strip()
         p = ps.get(pid)
@@ -650,7 +651,7 @@ def probe_sync(base: str, key: str, model: str, kind: str = "openai-compat") -> 
 async def resolve(session: AsyncSession, client, model_name: str = "",
                   modality: str = "chat", *, provider_id: str = "",
                   available: list[dict] | None = None,
-                  providers: dict[str, dict] | None = None) -> dict:
+                  providers: dict[str, dict] | None = None, agent: str = "") -> dict:
     """Resolve the selected model to endpoint, key, and model at dispatch time. Empty selection
     uses the client's default; return empty when resolution fails.
     """
@@ -660,6 +661,7 @@ async def resolve(session: AsyncSession, client, model_name: str = "",
     # both queries in `resolve`, adding avoidable round trips to the remote
     # PostgreSQL database before every model request.
     lst = list(available) if available is not None else await usable(session, client, wanted)
+    lst = agent_model_rows(lst, agent)
     if provider_id:
         lst = [row for row in lst if row["providerId"] == provider_id]
     if not lst:
@@ -673,6 +675,8 @@ async def resolve(session: AsyncSession, client, model_name: str = "",
     m = hit or lst[0]
     p = (providers if providers is not None else await effective_provider_map(session, client)).get(m["providerId"])
     if p is None:
+        return {}
+    if agent and managed_provider(agent) and p["kind"] != "openai-compat":
         return {}
     key, key_from = provider_key(p, client)
     if not (p["baseUrl"] and key):
@@ -708,7 +712,8 @@ def agent_choice(client, cli_key: str, override: str = "") -> tuple[str, str]:
     """Read legacy names and provider-qualified preferences without changing stored data."""
     table = getattr(client, "agent_models", None) or {}
     saved = table.get(str(cli_key or "").strip().lower(), "")
-    name = canonical_model_name(saved.get("name") if isinstance(saved, dict) else saved)
+    raw_name = saved.get("name") if isinstance(saved, dict) else saved
+    name = canonical_model_name(raw_name if isinstance(raw_name, str) else "")
     provider = str(saved.get("providerId") or "") if isinstance(saved, dict) else ""
     requested = canonical_model_name(override)
     return requested or name, provider if not requested or requested == name else ""
@@ -724,12 +729,19 @@ def agent_choice_row(rows, name, provider):
                  and (not provider or row.get("providerId") == provider)), None)
 
 
+def agent_model_rows(rows: list[dict], key: str) -> list[dict]:
+    """These ACP adapters implement OpenAI Chat Completions for enterprise models."""
+    if not key or not managed_provider(key):
+        return rows
+    return [row for row in rows if row.get("providerKind") in (None, "", "openai-compat")]
+
+
 async def resolve_for_agent(session: AsyncSession, client, cli_key: str,
                             override: str = "") -> dict:
     want, provider = agent_choice(client, cli_key, override)
     available = await usable(session, client)
-    selected = await resolve(session, client, want, provider_id=provider, available=available)
-    if selected or not want or provider:
+    selected = await resolve(session, client, want, provider_id=provider, available=available, agent=cli_key)
+    if selected or not want or provider or managed_provider(cli_key):
         return selected
     # Keep the reported fallback for legacy name-only probe/configuration requests.
     fallback = await resolve(session, client, "", available=available)

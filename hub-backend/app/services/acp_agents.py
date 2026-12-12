@@ -114,6 +114,8 @@ def _agent_args(key: str, cfg: dict) -> list[str]:
     spec = CATALOG.get(key) or {}
     args = ["acp"] if key == "opencode" else list(spec.get("acp") or ())
     llm = (cfg or {}).get("llm") or {}
+    if spec.get("managedProvider") == "codebuddy-openai-completions" and llm:
+        args = [*args, "--setting-sources", "user"]
     if key == "qwen" and llm.get("base") and llm.get("model"):
         # The key remains in OPENAI_API_KEY; only non-secret routing values are argv.
         args = ["--auth-type", "openai", "--model", str(llm["model"]),

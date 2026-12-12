@@ -393,12 +393,29 @@ function _consumeRunnerLines(lines, logPath, child) {
   }
 }
 
-function rpc(op, payload = {}, timeoutMs = 30000) {
+const managedProvidersByProcess = new WeakMap();
+async function rpc(op, payload = {}, timeoutMs = 30000) {
   const child = _proc;
   if (!child || child.killed || !child.stdin || !child.stdin.writable) {
     return Promise.reject(Object.assign(new Error(_lastError || 'Runner is not running'), {
       code: 'RUNNER_NOT_RUNNING',
     }));
+  }
+  if (payload?.llm || payload?.cfg?.llm) {
+    const key = payload.cfg?.local_cli || payload.key || payload.cli;
+    const provider = require('./agent-runtime/runtime-catalog').runtime(key)?.managedProvider;
+    if (provider) {
+      let verified = managedProvidersByProcess.get(child);
+      if (!verified) managedProvidersByProcess.set(child, verified = new Set());
+      if (!verified.has(provider)) {
+        const probe = await rpc('runtime.detect', { key, accessControlOnly: true }, 15000);
+        if (_proc !== child || !probe?.ok || probe.data?.managedProvider !== provider) {
+          return { ok: false, uncertain: false, code: 'MANAGED_PROVIDER_UNAVAILABLE',
+            error: '此执行机尚未支持所选底座的企业模型，请更新或重启执行机后重试。' };
+        }
+        verified.add(provider);
+      }
+    }
   }
   const id = Date.now().toString(36) + '-' + (++_rpcSeq).toString(36);
   const message = { ...(payload && typeof payload === 'object' ? payload : {}), op: String(op || '') };

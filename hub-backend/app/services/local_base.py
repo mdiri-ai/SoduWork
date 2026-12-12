@@ -1200,6 +1200,10 @@ def bind_command_environment(env: dict, argv: list[str]) -> dict:
         command = argv[separator + 1:]
         if command and "--agent-name" in argv[:separator]:
             key = argv[argv.index("--agent-name") + 1]
+            if (key == "omp" and env.get("PI_CODING_AGENT_DIR")
+                    and (_acp_agents.CATALOG.get(key) or {}).get("managedProvider") == "omp-openai"
+                    and "--config" not in command):
+                argv.extend(["--config", str(Path(env["PI_CODING_AGENT_DIR"]) / "config.yml")])
             if (_acp_agents.CATALOG.get(key) or {}).get("pythonPackage"):
                 from . import agent_python_packages
                 agent_python_packages.bind_environment(env, key, command[0])
@@ -1219,7 +1223,13 @@ def _env_for(prof: dict, cfg: dict, runtime_ref: str = "", *, require_model: boo
 
     That internal exception does not obtain credentials or authorize a managed turn.
     """
-    env = dict(os.environ)
+    acp_key = str(prof.get("acp_key") or "")
+    managed_provider = (_acp_agents.CATALOG.get(acp_key) or {}).get("managedProvider")
+    if managed_provider:
+        from . import enterprise_acp
+        env = enterprise_acp.isolated_environment(os.environ, acp_key)
+    else:
+        env = dict(os.environ)
     from . import runtime_images
     env.pop(runtime_images.ENV_KEY, None)
     if cfg.get(runtime_images.CFG_KEY):
@@ -1314,7 +1324,11 @@ def _env_for(prof: dict, cfg: dict, runtime_ref: str = "", *, require_model: boo
     base, key, model = llm.get("base", ""), llm.get("key", ""), llm.get("model", "")
     local_only = llm.get("localOnly") is True
     kind = llm.get("kind") or "openai-compat"
-    acp_key = str(prof.get("acp_key") or "")
+    if managed_provider:
+        handshake = not require_model and not llm
+        enterprise_acp.configure(acp_key, env, llm, runtime_root or _data_root(), runtime_ref,
+                                 handshake=handshake)
+        return _no_proxy_for(env, base) if not handshake else env
     if not (base and model and (key or local_only)):
         if prof is _PROFILES.get("pi"):
             if require_model:
