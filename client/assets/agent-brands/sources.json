@@ -20,9 +20,9 @@
     "collectionLicense": "CC0-1.0",
     "artworkOrigin": "simple-icons-official-source",
     "rightsNote": "The artwork is distributed through Simple Icons under CC0. The Pi name and mark remain trademarks of their respective owner; no endorsement is implied.",
-    "sha256": "d38eb6b9daebe9708fcc60ae17d51eedb9f1e65661c95cad5c2e1e273b77bf21",
-    "displayColor": "#000000",
-    "colorNote": "Simple Icons brand color applied to the unchanged path geometry."
+    "sha256": "e70959e7430fec56083618cd92737660ffe2916901289ba80b9a59a4c6852afb",
+    "displayColors": ["#F09082", "#4D9ABF", "#F1BE58"],
+    "colorNote": "The three fills match the supplied color reference. The silhouette is unchanged."
   },
   "opencode": {
     "file": "opencode.svg",

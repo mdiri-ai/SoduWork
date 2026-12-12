@@ -100,6 +100,7 @@ const peer = createRpcPeer({
       context.install({ resourcesPath: data.resourcesPath,
         grantLifetime: identity => identities.has(identity) ? grantOwner(identities.get(identity)).signal : AbortSignal.abort(),
         deviceAuth: { ensureSession: (_, identity) => peer.call('ensureSession', [identities.get(identity)]) },
+        agentSetup: (ref, args, revision, signal) => peer.call('agentSetup', [ref, args, revision], { signal, timeoutMs: 335000 }),
         ensureSession: (_, identity) => peer.call('ensureSession', [identities.get(identity)]),
         // Resolve desktop-owned model credentials through the trusted host. The
         // renderer never receives this value and the runtime does not read the

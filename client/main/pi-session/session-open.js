@@ -235,6 +235,28 @@ async function open(opts) {
       ? accessRules.create(opts.readOnly ? 'readonly' : 'standard', effectiveCwd) : null);
   if (accessPolicy) opts.readOnly = accessPolicy.mode === 'readonly';
   let access = null;
+  let setupService;
+  const setupTools = policy => require('./agent-setup-tool.cjs').definitions({ identity, policy,
+    async invoke(args, signal) {
+      const revision = access?.policy.revision;
+      const turn = require('./agent-setup-tool.cjs').currentTurn(piSession);
+      const check = () => {
+        if (!turn || turn !== require('./agent-setup-tool.cjs').currentTurn(piSession) ||
+            closed || liveAccess.changing() || accessChanges.pending() || !access ||
+            access.policy.mode === 'readonly' || access.policy.revision !== revision ||
+            grantStore?.ownerCurrent() === false) throw Error('会话身份或工具权限已变化，请重新检查底座。');
+      };
+      check();
+      const worker = require('../agent-runtime/process-context').current();
+      let result;
+      if (worker) result = await worker.agentSetup(ref, args, revision, signal);
+      else {
+        setupService ||= require('../agent-runtime/agent-setup-service.cjs').create({ identity,
+          current: () => deviceAuth.authenticatedIdentity(app) });
+        result = await setupService.run(args, signal, check, turnQueue.active()?.id);
+      }
+      check(); return result;
+    } });
   let resources;
   const resourceReads = require('../access-control/resource-read-scope');
   let turnReadScope;
@@ -304,7 +326,7 @@ async function open(opts) {
      * Wrap the SDK Bash tool with a default timeout while retaining its native cancellation
      * and process-tree termination behavior.
      */
-    args.customTools = [prepared[1], ...imageTools(resources),
+    args.customTools = [prepared[1], ...imageTools(resources), ...setupTools(accessPolicy),
       require('./vision-read-tool').create(sdk, args.cwd, identity, () => prep.model)];
     created = await require('./background-process').run(() => sdk.createAgentSession(args));
     require('../access-control/pi-tool-selection').restore(created.session, sdk,
@@ -441,7 +463,7 @@ async function open(opts) {
         settingsManager: nextResources.settingsManager, resourceLoader: nextResources.resourceLoader,
         sessionManager: previous.sessionManager,
         ...(policy.mode === 'readonly' ? { tools: ['read', 'list', 'glob', 'grep'] } : {}),
-        customTools: [bash, ...imageTools(nextResources),
+        customTools: [bash, ...imageTools(nextResources), ...setupTools(policy),
           require('./vision-read-tool').create(sdk, effectiveCwd, identity, () => prep.model)],
       }));
       try {
@@ -679,7 +701,7 @@ async function open(opts) {
         modelRuntime: runtime, cwd: effectiveCwd, agentDir: prep.agentDir,
         settingsManager: nextResources.settingsManager, resourceLoader: nextResources.resourceLoader,
         sessionManager: previous.session.sessionManager,
-        customTools: [bash, ...imageTools(nextResources),
+        customTools: [bash, ...imageTools(nextResources), ...setupTools(previous.policy),
           require('./vision-read-tool').create(sdk, effectiveCwd, identity, () => prep.model)],
       }));
       try {

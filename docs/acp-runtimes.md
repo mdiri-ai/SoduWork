@@ -4,14 +4,14 @@
 
 在 **设置 → 引擎管理 → Agent** 中，找到目标执行机上的底座卡片。
 
-1. 点击 **装上**，SoduWork 会打开新的本机 Pi 对话，并将所选执行机和底座填入提示词。发送这条提示词，查看会话中的安装卡。在普通对话中讨论安装不会触发托管安装作业。
-2. 核对安装卡上的机器、安装方式和运行时版本，点击 **确认安装** 才会开始下载。卡片显示进度，并在安装完成后重新探测。卡片显示 **安装说明** 或 **平台说明** 时，请按厂商指南安装，再在目标 Runner 上重新探测。MuseApp 使用 **配置服务**。
-3. 底座需要账号或模型配置时，在目标执行机上用运行 Runner 的系统账号操作。如果卡片提供终端命令，可直接复制。只提供 ACP 桥的底座通过对应厂商 CLI 或服务完成登录。
-4. 准备好后点击 **运行实测**。测试会发送简短请求并核对回复，可能消耗厂商额度。安装结果和实测结果分别记录。重开会话会显示上次记录的结果，可点击 **重新检查** 查看当前状态。
+1. 点击 **装上**。Pi 会打开普通对话草稿，填好执行机和底座。你可以修改提示词，也可以直接发送。
+2. 发送后，Pi 可以调用 `soduwork_agent_setup` 查询目标执行机的环境，安装目录中支持的版本，并在对话中告知结果。你可以继续询问安装进度、登录方式或配置步骤。
+3. 管理页显示 **安装说明** 或 **平台说明** 时，按厂商指南在目标执行机上操作。底座需要登录时，请使用运行 Runner 的系统账号。MuseApp 使用 **配置服务**。
+4. 准备好后，在管理页点击 **测一下**，或在对话中请 Pi 实测。实测会发送简短请求并核对回复，可能消耗厂商额度。安装状态和实测结果分别记录。
 
 ## 底座和启动命令
 
-本次对照的 Multica 版本注册了 31 个底座系列及衍生底座 Oh My Pi。SoduWork 已支持 Pi、Codex、OpenCode、Qwen Code、DeepSeek Harness 和 Kimi。下表列出新增的 26 个适配器。共享目录记录了程序别名、参数、厂商链接和安装提示。[Multica 底座清单](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/agent.go) · [Multica 衍生底座](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/builtin_runtimes.go) · [ACP 注册表](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork 共享目录](../hub-backend/app/agent_catalog.json)
+SoduWork 支持 Pi、Codex、Codex Harness、OpenCode、Qwen Code、DeepSeek Harness 和 Kimi Code。下表列出另外 26 个 ACP 适配器的安装方式和启动命令。共享目录记录了程序别名、参数、厂商链接和安装提示。[ACP 注册表](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork 共享目录](../hub-backend/app/agent_catalog.json)
 
 | 底座 | SoduWork 标识 | 安装方式 | ACP 入口 |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ Claude ACP 在 Windows 上需要 Git，并沿用 Claude Code 登录或 API 配�
 
 Cursor 需要先在执行机终端完成登录。Cursor 宣告支持 `cursor_login` 时，Runner 会在创建或恢复会话前通过 ACP 复用这次登录。[ACP 认证协议](https://agentclientprotocol.com/protocol/v1/authentication)
 
-MuseApp 在远端执行。请在 Runner 主机环境中将 `SODUWORK_MUSEAPP_ENDPOINT` 指向 receptionist 服务地址，需要认证时再设置 `SODUWORK_MUSEAPP_TOKEN`。内置协议桥验证服务协议版本 1，支持 HTTPS 和仅限回环地址的 HTTP，向远端发送文本请求。远端服务需要准备自己的文件和账号权限。本地工作目录用于识别和恢复会话。首次连接时请使用可丢弃的远端任务验证。[Receptionist 协议](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/museapp.go)
+MuseApp 在远端执行。请在 Runner 主机环境中将 `SODUWORK_MUSEAPP_ENDPOINT` 指向 receptionist 服务地址，需要认证时再设置 `SODUWORK_MUSEAPP_TOKEN`。内置协议桥验证服务协议版本 1，支持 HTTPS 和仅限回环地址的 HTTP，向远端发送文本请求。远端服务需要准备自己的文件和账号权限。本地工作目录用于识别和恢复会话。首次连接时请使用可丢弃的远端任务验证。[SoduWork MuseApp 协议桥](../hub-backend/app/services/museapp_acp.py)
 
 ## 新增底座
 

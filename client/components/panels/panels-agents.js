@@ -877,11 +877,11 @@ async function _agRun(ak, action) {
       }
       const name = String(agent.name || key);
       const runnerName = String(machine.label || rid);
-      const prefill = _agTx('请在「{runner}」安装 {agent}。请先检查运行环境和安装方式，安装后引导我配置并验证。')
-        .replace(/\{(runner|agent)\}/g, (_, field) => field === 'runner' ? runnerName : name);
+      const target = {runner:runnerName, runnerId:rid, agent:name, agentKey:key};
+      const prefill = _agTx('请用底座安装工具在「{runner}」（执行机 ID：{runnerId}）安装 {agent}（底座 ID：{agentKey}）。请先检查运行环境，安装后带我完成配置和测试。')
+        .replace(/\{(runner|runnerId|agent|agentKey)\}/g, (_, field) => target[field]);
       closeAgentsPanel();
-      window.openCreateEntry({tab:'chat', newSession:true, adapterId:'pi', prefill, agentInstallOwner:ownerScope,
-        agentInstallRequest:{key, runnerId:rid, name, runnerName, machineScope:machine.scope || ''}});
+      window.openCreateEntry({tab:'chat', newSession:true, adapterId:'pi', prefill});
       return;
     }
   }

@@ -232,6 +232,7 @@ async send(text, turnAttachments, sendOptions) {
         let restoreSkills = () => {};
         let restoreTools = () => {};
         let releaseImageTool = () => {};
+        let releaseSetupTool = () => {};
         let releaseReminder;
         let connectors = null;
         let modelRequestError = null;
@@ -289,6 +290,7 @@ async send(text, turnAttachments, sendOptions) {
             !ctx.handle.taskIds?.length && !runAsGoal && !ctx.goalVisible && turn.source !== 'automation';
           releaseImageTool = require('./image-generation-tool.cjs').prepare(ctx, ordinaryChat,
             turn.submissionId || ctx.desktopControlScope);
+          releaseSetupTool = require('./agent-setup-tool.cjs').prepare(ctx.piSession, ordinaryChat);
           restoreTools = require('./model-tools.cjs').prepare(ctx.piSession, ctx.prep.model,
             Boolean(effectivePluginIds.length || selectedSkills.skills.length ||
               runAsGoal && profile.kind !== 'conversation'));
@@ -670,6 +672,7 @@ async send(text, turnAttachments, sendOptions) {
           runControl.finishTurn(ctx.run);
           releaseReminder?.();
           releaseImageTool();
+          releaseSetupTool();
           try { restoreTools(); restoreSkills(); }
           finally {
             connectors?.cleanup();
