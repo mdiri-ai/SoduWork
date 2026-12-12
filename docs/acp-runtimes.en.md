@@ -4,10 +4,10 @@
 
 In **Settings → Engine Management → Agent**, open the card for the runtime on the machine that will execute the task.
 
-1. Click **Install**. SoduWork opens a new local Pi conversation and fills in the request with the selected runtime and Runner. Send that request to see the installation card. Ordinary chat messages about installation do not start a managed job.
-2. Check the machine, installation method and runtime version on the card. Click **Confirm installation** to start the download. The card reports progress and refreshes detection when installation finishes. For **Installation instructions** or **Platform details**, follow the provider guide and refresh detection on the selected Runner. MuseApp uses **Configure service**.
-3. If the runtime needs an account or model configuration, follow the card instructions on the selected machine using the operating-system account that runs the Runner. Copy the command from the card when provided. For an ACP bridge, complete sign-in in the underlying vendor CLI or service.
-4. Click **Run execution test** when ready. The test sends a short request and checks the reply, which may use vendor credits. The installation result and execution-test result are recorded separately. Opening a saved conversation shows the last recorded result. Click **Check again** to inspect the current installation.
+1. Click **Install** to open a normal Pi chat draft with the selected machine and runtime filled in. You can edit the request before sending it.
+2. After you send the message, Pi can call `soduwork_agent_setup` to inspect the target Runner, install the version supported by the catalog and report the result in the conversation. You can ask about progress, sign-in or configuration in a follow-up message.
+3. For **Installation instructions** or **Platform details**, follow the provider guide on the target machine. Sign in as the operating-system user who runs the Runner. MuseApp uses **Configure service**.
+4. When ready, run the execution test from Agent Management or ask Pi to test the runtime. The test sends a short request and checks the reply, which may use vendor credits. Installation status and test results are recorded separately.
 
 ## Providers and launch commands
 

@@ -785,12 +785,7 @@
       }
       return false;
     }
-    function canManageAgentSetup() {
-      const state = options.state();
-      return ['standard', 'full'].includes(state.accessPolicy?.mode) && state.nextAccessPolicy?.mode !== 'readonly' &&
-        !state.readOnlyHistory && !state.restoringHistory;
-    }
-    return { render, positionContext, waitForAccess, modelCatalogState, canManageAgentSetup, destroy() { offModels?.(); global.clearInterval?.(modelTimer); effortEpoch++; pendingEffort = null; options.draft?.destroy(); runtimePicker?.destroy(); sessionControls?.destroy(); close(); closeContext(); lifecycle.abort(); supersedeCatalog(); drag = null; }, isDragging: () => Boolean(drag), reset() { runtimePicker?.reset(); sessionControls?.reset(); close(); closeContext(); drag = null; render(); } };
+    return { render, positionContext, waitForAccess, modelCatalogState, destroy() { offModels?.(); global.clearInterval?.(modelTimer); effortEpoch++; pendingEffort = null; options.draft?.destroy(); runtimePicker?.destroy(); sessionControls?.destroy(); close(); closeContext(); lifecycle.abort(); supersedeCatalog(); drag = null; }, isDragging: () => Boolean(drag), reset() { runtimePicker?.reset(); sessionControls?.reset(); close(); closeContext(); drag = null; render(); } };
   }
   global.ChatComposerControls = { create };
 })(window);

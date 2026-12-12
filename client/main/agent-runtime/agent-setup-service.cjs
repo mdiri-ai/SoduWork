@@ -1,0 +1,211 @@
+'use strict';
+
+const deviceAuth = require('../device-auth-request');
+
+const RUNNER = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}$/;
+const KEY = /^[a-z][a-z0-9-]{0,39}$/;
+const JOB = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+const actions = ['list', 'inspect', 'install', 'probe', 'status'];
+const scopes = ['current-instance', 'bound-runner', 'personal-cloud'];
+const states = ['ready', 'ok', 'missing', 'broken', 'bad', 'nollm', 'needmodel', 'unknown', 'unauthed', 'disabled', 'setup'];
+const problem = (state, message) => ({ state, message });
+
+function valid(input) {
+  if (!input || !actions.includes(input.action)) return false;
+  if (input.action === 'list') return Object.keys(input).length === 1;
+  return typeof input.runnerId === 'string' && RUNNER.test(input.runnerId) &&
+    typeof input.agentKey === 'string' && KEY.test(input.agentKey) &&
+    Object.keys(input).every(k => ['action', 'runnerId', 'agentKey'].includes(k));
+}
+
+function manageable(machine) {
+  return machine && machine.online !== false && machine.eligible !== false &&
+    machine.canManage !== false && !machine.deploymentRestricted && machine.mode !== 'disabled';
+}
+
+function scopeOf(machine) {
+  return machine.scope || (machine.isCurrentDevice === true ? 'current-instance' : '');
+}
+
+function plan(agent, machine, privateModel) {
+  const state = agent.setupState || agent.displayState || agent.state;
+  const dependency = agent.dependencyEnvironment;
+  const info = { installed: agent.installed === true, runtimeState: states.includes(state) ? state : 'unknown' };
+  if (dependency?.scope === 'agent' && ['node', 'python'].includes(dependency.runtime) &&
+      /^\d+\.\d+\.\d+$/.test(dependency.version || '')) {
+    info.dependencyEnvironment = { scope: 'agent', runtime: dependency.runtime, version: dependency.version };
+  }
+  let next = 'none', message;
+  if (privateModel?.unavailable) message = '本机默认模型已不可用，请在底座管理页重新选择模型。';
+  else if (info.installed && state !== 'broken') {
+    if (state === 'unauthed') message = '此底座需要厂商账号，请在所选执行机的底座详情中完成授权。';
+    else if ((agent.modelGone || ['nollm', 'needmodel'].includes(state)) && !privateModel?.model) message = '请在底座管理页选定可用模型。';
+    else if (['unknown', 'disabled', 'setup'].includes(info.runtimeState)) message = '请先在底座详情核对配置和权限，再检查状态。';
+    else { next = 'probe'; message = '底座已安装，可以在这台执行机上运行一次真实测试。'; }
+  } else if (agent.key === 'museapp') message = '请在所选 Runner 配置 MuseApp receptionist 服务地址，再重新检查。';
+  else if (agent.installSupported === false || dependency?.supported === false) message = '当前执行机的平台没有可用的受管安装包，请查看底座详情中的厂商说明。';
+  else if (agent.installer === 'manual') message = '请按管理页底座详情中的厂商说明安装，再检查这台执行机。';
+  else if (agent.installable === false || !['managed', 'npm'].includes(agent.installer) ||
+      !['missing', 'broken'].includes(state)) message = '请在底座管理页核对当前安装状态。';
+  else if (agent.installer === 'npm' && dependency?.scope !== 'agent' && machine.env?.ok === false) message = '请先检查所选执行机的 Node.js 与 npm 环境。';
+  else { next = 'install'; message = state === 'broken' ? '可在所选执行机修复此底座。' : '可在所选执行机安装此底座。'; }
+  return { ...info, next, message };
+}
+
+function localSelection(identity, agent) {
+  if (agent.modelPick !== true) return null;
+  const defaults = require('../local-agent-model-store.cjs'), models = require('../local-model-store.cjs');
+  if (!defaults.configured()) return null;
+  const saved = defaults.fromIdentity(identity, agent.key);
+  if (saved.unavailable) return { unavailable: true };
+  const reference = saved.configured ? saved.modelName :
+    (!agent.modelProviderId && (!agent.model || agent.modelGone) && models.get().usable?.[0]?.name);
+  if (!reference) return null;
+  const model = models.resolve(reference);
+  return model?.modality === 'chat' && model.localOnly ? { model, revision: saved.revision } : { unavailable: true };
+}
+
+// Each instance belongs to one signed-in Pi conversation. Only this host code
+// receives Hub data, provider credentials and the raw job ID returned by Runner.
+function create({ identity, current, request = deviceAuth.fetchWithDeviceAuthRetry,
+  privateSelection = localSelection, privateProbe = require('../local-agent-probe.cjs').run,
+  pollWindowMs = 12000 }) {
+  const jobs = new Map(), submitting = new Set();
+  const lifetime = deviceAuth.grantLifetime(identity);
+  async function run(input, signal, checkSession = () => {}, turnId = '') {
+    if (!valid(input)) return problem('invalid', '请提供有效的操作、执行机 ID 与底座 key。');
+    const { action, runnerId, agentKey } = input;
+    const target = JSON.stringify([runnerId, agentKey]);
+    const abort = AbortSignal.any([signal, lifetime, AbortSignal.timeout(330000)].filter(Boolean));
+    const check = () => { abort.throwIfAborted(); checkSession(); };
+    async function currentIdentity() {
+      check();
+      const active = await current();
+      check();
+      if (!active?.session || active.hub !== identity.hub || active.clientId !== identity.clientId ||
+          deviceAuth.accountScopeKey(active) !== deviceAuth.accountScopeKey(identity)) throw Error('scope');
+      return active;
+    }
+    async function json(path, body) {
+      const active = await currentIdentity();
+      const response = await request(active, active.hub.replace(/\/+$/, '') + '/api/v1/' + path, {
+        method: body ? 'POST' : 'GET', redirect: 'error',
+        signal: AbortSignal.any([abort, AbortSignal.timeout(90000)]),
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
+      check();
+      if (!response.ok) { await response.body?.cancel?.(); throw Object.assign(Error('Hub'), { status: response.status }); }
+      const result = await response.json(); check(); return result;
+    }
+    async function permittedCloudIds() {
+      const inventory = await json('cloud-environments');
+      return new Set((inventory.environments || []).filter(env => env.online === true && env.canManage === true && manageable(env)).map(env => env.id));
+    }
+    async function available(rows) {
+      const selected = (Array.isArray(rows) ? rows : []).filter(row => row && typeof row.runnerId === 'string' &&
+        RUNNER.test(row.runnerId) && (!runnerId || row.runnerId === runnerId) && row.execution === 'runner' &&
+        scopes.includes(scopeOf(row)) && manageable(row));
+      if (!selected.some(row => scopeOf(row) === 'personal-cloud')) return selected;
+      const permitted = await permittedCloudIds();
+      return selected.filter(row => scopeOf(row) !== 'personal-cloud' || permitted.has(row.runnerId));
+    }
+    const old = jobs.get(target);
+    async function status(job) {
+      if (!job) return problem('no-job', '本会话尚未在此执行机为该底座提交作业。');
+      if (job.result) return job.result;
+      const raw = await json('agent-setup/job/' + encodeURIComponent(job.id));
+      if (raw.key !== agentKey || raw.action !== job.action || raw.id !== job.id.split('|')[2] ||
+          !['running', 'done'].includes(raw.state)) {
+        return job.result = problem('lost', '执行机返回了不匹配的作业，请重新检查安装状态。');
+      }
+      if (raw.state !== 'done') return { state: 'running', operation: job.action,
+        progressLines: Array.isArray(raw.lines) ? raw.lines.length : 0,
+        message: '作业正在执行，可使用 status 查询进度。' };
+      const ok = raw.ok === true;
+      return job.result = { state: 'done', operation: job.action, ok,
+        ...(job.action === 'probe' ? { probeKind: 'agent-execution' } : {}),
+        message: job.action === 'probe'
+          ? (ok ? '底座在所选执行机上的真实测试已通过。' : '底座实测失败，请查看管理页的账号与模型配置。')
+          : (ok ? '安装作业已完成，请重新检查底座状态，配置账号后可单独实测。' : '安装失败，请在所选执行机的底座详情中检查安装环境。') };
+    }
+    const mutation = action === 'install' || action === 'probe';
+    if (mutation && submitting.has(target)) return problem('running', '这台执行机的底座正在处理本会话的请求。');
+    if (mutation) submitting.add(target);
+    let posting = false;
+    try {
+      check();
+      if (action === 'status') {
+        // Runner's job endpoint checks current ownership. Poll without running
+        // installation detection for every available agent on every iteration.
+        await currentIdentity();
+        if (old?.scope === 'personal-cloud' && !(await permittedCloudIds()).has(runnerId))
+          return problem('denied', '当前账号无权访问所选云端执行机的作业。');
+        let result = await status(old);
+        const until = Date.now() + pollWindowMs;
+        while (old?.id && result.state === 'running' && Date.now() < until) {
+          await require('node:timers/promises').setTimeout(Math.min(1500, until - Date.now()), undefined, { signal: abort });
+          result = await status(old);
+        }
+        return result;
+      }
+      const inventory = await json('agent-setup' + (runnerId ? '?runnerId=' + encodeURIComponent(runnerId) : ''));
+      const machines = await available(inventory.machines);
+      if (action === 'list') return { state: 'inventory', machines: machines.map(row => ({
+        runnerId: row.runnerId, scope: scopeOf(row),
+        label: String(row.label || row.runnerId).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 80),
+        agentKeys: (row.agents || []).map(a => a.key).filter(k => typeof k === 'string' && KEY.test(k)) })) };
+      if (machines.length !== 1) return problem('unavailable', '找不到有管理权限的所选执行机，请检查连接与账号。');
+      const machine = machines[0], agent = machine.agents?.find(a => a.key === agentKey);
+      if (!agent) return problem('unavailable', '这台执行机未报告该底座，请检查执行机连接与目录。');
+      let local = null;
+      if (scopeOf(machine) === 'current-instance' && agent.modelPick === true && agent.installed === true) {
+        local = privateSelection(identity, agent);
+      }
+      const inspected = plan(agent, machine, local);
+      if (action === 'inspect') return { state: 'inspected', ...inspected };
+      if (old && !old.result) return await status(old);
+      // A model may ask twice with new SDK call IDs after seeing the successful
+      // receipt. A new user turn can intentionally run the same test again.
+      if (turnId && turnId === old?.turnId && old.result && (old.action === 'update' ? 'install' : old.action) === action)
+        return old.result;
+      if (old?.result?.state === 'uncertain' && !(old.action !== 'probe' && inspected.installed)) return old.result;
+      if (inspected.next !== action) return { state: 'guidance', ...inspected };
+      if (action === 'probe' && local?.model) {
+        const assertCurrent = () => {
+          check();
+          const live = privateSelection(identity, agent);
+          if (live?.revision !== local.revision || live?.model?.modelRef !== local.model.modelRef ||
+              live?.model?.baseUrl !== local.model.baseUrl || live?.model?.key !== local.model.key) throw Error('model changed');
+        };
+        const record = { action, turnId, scope: scopeOf(machine), result: problem('running', '本机正在测试此底座。') }; jobs.set(target, record);
+        try {
+          const result = await privateProbe({ runner: require('../runner-runtime'), agentId: agentKey, model: local.model, assertCurrent });
+          assertCurrent();
+          return record.result = { state: 'done', ok: result.ok === true, operation: 'probe', probeKind: 'agent-execution',
+            message: result.ok === true ? '本机私有模型与底座实测通过。' : '本机私有模型与底座实测失败。' };
+        } finally {
+          if (record.result.state === 'running') record.result = problem('interrupted', '本地测试已中断，请重新检查。');
+        }
+      }
+      const op = action === 'install' && inspected.runtimeState === 'broken' ? 'update' : action;
+      posting = true;
+      const started = await json('agent-setup/' + action, { runnerId, key: agentKey, ...(action === 'install' ? { action: op } : { model: '' }) });
+      const parts = typeof started.jobId === 'string' ? started.jobId.split('|') : [];
+      if (parts.length !== 3 || parts[0] !== 'runner' || parts[1] !== runnerId || !JOB.test(parts[2])) throw Error('job');
+      jobs.set(target, { id: started.jobId, action: op, turnId, scope: scopeOf(machine) });
+      return { state: 'running', operation: op, message: '作业已提交到所选执行机，请使用 status 查询结果。' };
+    } catch (error) {
+      if ([401, 403].includes(error.status)) return problem('denied', '账号身份已失效或没有管理这台执行机的权限。');
+      if (error.status === 410 && old) return old.result = problem('lost', '执行机已清理此作业，请重新检查底座状态。');
+      if (error.status === 404 && action === 'status') return problem('unavailable', '执行机目前不在线或无法访问。恢复连接后可继续查询本会话的作业。');
+      if (posting && ![400, 404, 409, 422].includes(error.status)) {
+        const result = problem('uncertain', '提交回执不完整。请在管理页核对作业或重新检查安装状态，避免重复执行。');
+        jobs.set(target, { action, result }); return result;
+      }
+      return problem('unavailable', '无法核对所选执行机的状态或会话权限，请重新检查。');
+    } finally { if (mutation) submitting.delete(target); }
+  }
+  return { run };
+}
+
+module.exports = { actions, valid, create };
