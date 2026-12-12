@@ -11,7 +11,7 @@ In **Settings → Engine Management → Agent**, open the card for the runtime o
 
 ## Providers and launch commands
 
-The reference version of Multica registers 31 provider families and the Oh My Pi derivative. SoduWork already supports Pi, Codex, OpenCode, Qwen Code, DeepSeek Harness and Kimi. The table lists the 26 additional adapters. The trusted catalog records executable aliases, arguments, provider links and installation hints. [Multica provider families](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/agent.go) · [Multica derivatives](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/builtin_runtimes.go) · [ACP registry](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork catalog](../hub-backend/app/agent_catalog.json)
+SoduWork supports Pi, Codex, Codex Harness, OpenCode, Qwen Code, DeepSeek Harness and Kimi Code. The table lists the installation methods and launch commands for 26 additional ACP adapters. The shared catalog records executable aliases, arguments, vendor links and installation instructions. [ACP registry](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork catalog](../hub-backend/app/agent_catalog.json)
 
 | Runtime | SoduWork ID | Installation | ACP entry point |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ Claude ACP uses the Claude Code login or API configuration and needs Git on Wind
 
 Sign in to Cursor in a terminal on the execution machine. When Cursor advertises `cursor_login`, the Runner reuses that sign-in through ACP before creating or resuming a session. [ACP authentication](https://agentclientprotocol.com/protocol/v1/authentication)
 
-MuseApp runs remotely. Set `SODUWORK_MUSEAPP_ENDPOINT` on the Runner host to the receptionist base URL and, when required, supply `SODUWORK_MUSEAPP_TOKEN` in that host's environment. The bridge checks protocol version 1, accepts HTTPS or loopback HTTP, and forwards text prompts. The remote service needs its own files and account access. The local working directory identifies the session for resume. Test first against a disposable remote task. [Receptionist protocol](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/museapp.go)
+MuseApp runs remotely. Set `SODUWORK_MUSEAPP_ENDPOINT` on the Runner host to the receptionist base URL and, when required, supply `SODUWORK_MUSEAPP_TOKEN` in that host's environment. The bridge checks protocol version 1, accepts HTTPS or loopback HTTP, and forwards text prompts. The remote service needs its own files and account access. The local working directory identifies the session for resume. Test first against a disposable remote task. [SoduWork MuseApp protocol bridge](../hub-backend/app/services/museapp_acp.py)
 
 ## Add a provider
 

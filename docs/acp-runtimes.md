@@ -11,7 +11,7 @@
 
 ## 底座和启动命令
 
-本次对照的 Multica 版本注册了 31 个底座系列及衍生底座 Oh My Pi。SoduWork 已支持 Pi、Codex、OpenCode、Qwen Code、DeepSeek Harness 和 Kimi。下表列出新增的 26 个适配器。共享目录记录了程序别名、参数、厂商链接和安装提示。[Multica 底座清单](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/agent.go) · [Multica 衍生底座](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/builtin_runtimes.go) · [ACP 注册表](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork 共享目录](../hub-backend/app/agent_catalog.json)
+SoduWork 支持 Pi、Codex、Codex Harness、OpenCode、Qwen Code、DeepSeek Harness 和 Kimi Code。下表列出另外 26 个 ACP 适配器的安装方式和启动命令。共享目录记录了程序别名、参数、厂商链接和安装提示。[ACP 注册表](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork 共享目录](../hub-backend/app/agent_catalog.json)
 
 | 底座 | SoduWork 标识 | 安装方式 | ACP 入口 |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ Claude ACP 在 Windows 上需要 Git，并沿用 Claude Code 登录或 API 配�
 
 Cursor 需要先在执行机终端完成登录。Cursor 宣告支持 `cursor_login` 时，Runner 会在创建或恢复会话前通过 ACP 复用这次登录。[ACP 认证协议](https://agentclientprotocol.com/protocol/v1/authentication)
 
-MuseApp 在远端执行。请在 Runner 主机环境中将 `SODUWORK_MUSEAPP_ENDPOINT` 指向 receptionist 服务地址，需要认证时再设置 `SODUWORK_MUSEAPP_TOKEN`。内置协议桥验证服务协议版本 1，支持 HTTPS 和仅限回环地址的 HTTP，向远端发送文本请求。远端服务需要准备自己的文件和账号权限。本地工作目录用于识别和恢复会话。首次连接时请使用可丢弃的远端任务验证。[Receptionist 协议](https://github.com/multica-ai/multica/blob/3c698f62708d1da6329e763fc1d22a18655df57d/server/pkg/agent/museapp.go)
+MuseApp 在远端执行。请在 Runner 主机环境中将 `SODUWORK_MUSEAPP_ENDPOINT` 指向 receptionist 服务地址，需要认证时再设置 `SODUWORK_MUSEAPP_TOKEN`。内置协议桥验证服务协议版本 1，支持 HTTPS 和仅限回环地址的 HTTP，向远端发送文本请求。远端服务需要准备自己的文件和账号权限。本地工作目录用于识别和恢复会话。首次连接时请使用可丢弃的远端任务验证。[SoduWork MuseApp 协议桥](../hub-backend/app/services/museapp_acp.py)
 
 ## 新增底座
 
