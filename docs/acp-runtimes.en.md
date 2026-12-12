@@ -4,61 +4,53 @@
 
 In **Settings → Engine Management → Agent**, open the card for the runtime on the machine that will execute the task.
 
-1. Click **Install** to open a normal Pi chat draft with the selected machine and runtime filled in. You can edit the request before sending it.
-2. After you send the message, Pi can call `soduwork_agent_setup` to inspect the target Runner, install the version supported by the catalog and report the result in the conversation. You can ask about progress, sign-in or configuration in a follow-up message.
-3. For **Installation instructions** or **Platform details**, follow the provider guide on the target machine. Sign in as the operating-system user who runs the Runner. MuseApp uses **Configure service**.
-4. When ready, run the execution test from Agent Management or ask Pi to test the runtime. The test sends a short request and checks the reply, which may use vendor credits. Installation status and test results are recorded separately.
+1. Click **Install** to open a normal Pi chat draft for the selected machine and runtime. Send the message when ready.
+2. Pi uses `soduwork_agent_setup` to install the pinned release on that Runner. The installer checks the ACP handshake. For OpenClaw it checks the CLI version and ACP subcommand locally, as the handshake requires a running Gateway.
+3. Open **Details**. For **Enterprise models supported**, select an authorized OpenAI Chat Completions model in SoduWork. For **Vendor account models only**, complete the vendor's sign-in on the execution machine. **Configure models in the CLI** identifies a provider with its own model configuration.
+4. Run **Test** to send a short request and check the model's reply. The test uses the selected account or model and may consume credits.
 
 ## Providers and launch commands
 
-SoduWork supports Pi, Codex, Codex Harness, OpenCode, Qwen Code, DeepSeek Harness and Kimi Code. The table lists the installation methods and launch commands for 26 additional ACP adapters. The shared catalog records executable aliases, arguments, vendor links and installation instructions. [ACP registry](https://github.com/agentclientprotocol/registry/tree/1f3a1d816f7290fedc0320615d65dd657589f1c0) · [SoduWork catalog](../hub-backend/app/agent_catalog.json)
+The following optional ACP runtimes extend Pi, Codex, Codex Harness, OpenCode, Qwen Code, DeepSeek Harness and Kimi Code. Installation availability follows the selected machine's OS, architecture and package recipe. [Runtime catalog and vendor sources](../hub-backend/app/agent_catalog.json)
 
-| Runtime | SoduWork ID | Installation | ACP entry point |
-| --- | --- | --- | --- |
-| Claude Code ACP | `claude-acp` | Private npm | `claude-agent-acp` |
-| CodeBuddy Code | `codebuddy` | Private npm | `codebuddy --acp` |
-| GitHub Copilot CLI | `copilot` | Private npm | `copilot --acp` |
-| Cursor Agent | `cursor` | Native release | `cursor-agent acp` |
-| Devin CLI | `devin` | Native release | `devin acp` |
-| DimCode | `dim` | Private npm | `dim acp` |
-| Factory Droid | `droid` | Private npm | `droid exec --output-format acp-daemon` |
-| Grok Build | `grok` | Private npm | `grok agent stdio` |
-| Kiro CLI | `kiro` | Vendor installer | `kiro-cli acp` |
-| Muse Code | `muse` | Native release | `muse acp` |
-| Qoder CLI | `qoder` | Private npm | `qodercli --acp` |
-| Amp | `amp` | Vendor installer | `amp-acp` |
-| Google Antigravity | `antigravity` | Native release | `agy acp --process-per-session` |
-| MiniMax Code | `mcode` | Private npm | `mcode acp` |
-| OpenClaw | `openclaw` | Private npm | `openclaw acp` |
-| Hermes Agent | `hermes` | Dedicated Python environment | `hermes acp` |
-| Reasonix | `reasonix` | Private npm | `reasonix acp` |
-| Qoder CLI CN | `qoderclicn` | Private npm | `qoderclicn --acp` |
-| TRAE CLI | `traecli` | Vendor installer | `traecli acp serve` |
-| QwenPaw | `qwenpaw` | Dedicated Python environment | `qwenpaw acp` |
-| ZeroClaw | `zeroclaw` | Vendor installer | `zeroclaw acp` |
-| Oh My Pi | `omp` | Native release | `omp acp` |
-| CodeArts Agent | `codearts` | Vendor installer | `codearts acp` |
-| DevEco Code | `deveco` | Private npm | `deveco acp` |
-| ZCode | `zcode` | Vendor installer | `zcode-acp-server` |
-| MuseApp | `museapp` | Service setup | Bundled receptionist v1 bridge |
+| Runtime | Pinned version | Installation | ACP entry point | Model source in SoduWork |
+| --- | --- | --- | --- | --- |
+| Claude Code ACP | `0.117.1` | Private npm | `claude-agent-acp` | Configured in the CLI |
+| CodeBuddy Code | `2.191.0` | Private npm | `codebuddy --acp` | Enterprise model |
+| GitHub Copilot CLI | `1.0.125` | Private npm | `copilot --acp` | Enterprise model |
+| Cursor Agent | `2026.12.10` | Native release | `cursor-agent acp` | Vendor account models only |
+| Devin CLI | `3000.17.16` | Native release | `devin acp --process-model in-process` | Vendor account models only |
+| DimCode | `0.5.38` | Private npm | `dim acp` | Configured in the CLI |
+| Factory Droid | `1.32.4` | Private npm | `droid exec --output-format acp-daemon` | Configured in the CLI |
+| Grok Build | `1.0.111` | Private npm | `grok agent stdio` | Configured in the CLI |
+| Muse Code | `1.4.28` | Native release | `muse acp` | Configured in the CLI |
+| Qoder CLI | `1.1.111` | Private npm | `qodercli --acp` | Configured in the CLI (account’s BYOK catalog) |
+| Google Antigravity | `1.5.29` | Native release | `agy acp --process-per-session` | Vendor account models only |
+| MiniMax Code | `0.8.8` | Private npm | `mcode acp` | Enterprise model |
+| OpenClaw | `2026.12.10` | Private npm | `openclaw acp` | Configured in the CLI |
+| Hermes Agent | `0.19.0` | Private Python environment | `hermes acp` | Enterprise model |
+| Reasonix | `2.61.0` | Private npm | `reasonix acp` | Configured in the CLI |
+| Qoder CLI CN | `1.1.111` | Private npm | `qoderclicn --acp` | Configured in the CLI (account’s BYOK catalog) |
+| TRAE CLI | `0.221.0` | Native release | `traecli acp serve` | Vendor account models only |
+| ZeroClaw | `0.9.0` | Native release | `zeroclaw acp` | Enterprise model |
+| Oh My Pi | `19.5.1` | Native release | `omp acp` | Enterprise model |
+| DevEco Code | `0.3.1-stable` | Private npm | `deveco acp` | Configured in the CLI |
 
-Of these 26 adapters, 12 use private npm packages, five use native releases on supported platforms, two use managed Python environments, six use vendor installation instructions, and MuseApp connects to an existing service. Each npm runtime has its own package directory. SoduWork provides Node.js 22.23.3 for these runtimes and Node.js 24.18.0 for OpenClaw. Hermes Agent and QwenPaw each get a separate virtual environment using Python 3.12.15. Runtimes with the same interpreter version can share the verified interpreter download. Packages and virtual environments stay with their runtime. A remote Runner prepares these files on its own machine.
+The enterprise adapters run in a dedicated configuration directory with the selected endpoint, model and process-scoped credential. The Hub and desktop check the Runner's adapter capability before sending credentials. Update the Runner if Agent Management requests an update.
 
-Native installation verifies the release SHA-256. Muse Code and Oh My Pi have packages for macOS, Linux and Windows on x64 and arm64. Oh My Pi ships a standalone executable with Bun built in. Cursor Agent, Devin CLI and Google Antigravity have native packages for Windows x64 and arm64. Check the card for the supported release on the target machine. Vendor authentication, credentials and remote services remain under the control of the runtime provider and the Runner’s operating-system account.
+The Windows x64 enterprise checks used the pinned CLI, an empty user profile and a local Chat Completions test endpoint. Each check opened an ACP session and verified the requested model, authorization and returned text. Vendor subscriptions and production gateways require a test with the intended account. Factory Droid requires Factory authorization even when separately configured for a custom model. DevEco requires the user to complete its initial consent.
 
-Among the platform-limited npm recipes, Copilot, Droid, Grok and Reasonix ship x64 and arm64 packages for all three systems. DimCode ships both architectures for macOS and Linux, and x64 for Windows. DevEco Code ships both architectures for macOS and x64 for Windows. Consult the card’s vendor link for additional platform requirements.
+Both Qoder editions require sign-in. Individual plans with BYOK can use the **Custom** tab in `/model` to select a provider and model available to that account. MiniMax Code installs the full `@minimax-ai/code` runtime. Machines with the older launcher can reinstall from Agent management. Its session database needs a short local data path on Windows and a filesystem that supports hard links. [Qoder CLI custom models](https://docs.qoder.com/cli/custom-models) · [Qoder CLI CN custom models](https://docs.qoder.cn/en/cli/custom-models)
 
-Claude ACP uses the Claude Code login or API configuration and needs Git on Windows. The MiniMax npm package provides `code-acp` and may download `mcode` on first launch. The international and Chinese editions of Qoder use separate npm packages and accounts. Set up and start the Gateway before using OpenClaw. Amp and ZCode each require their own host program and an ACP bridge. Muse Code uses the vendor’s experimental ACP mode.
+After installing OpenClaw, use `openclaw onboard` to configure the Gateway and its model. Start the configured Gateway and click **Test** to verify the ACP session and model reply. [OpenClaw ACP bridge](https://docs.openclaw.ai/cli/acp)
 
-Sign in to Cursor in a terminal on the execution machine. When Cursor advertises `cursor_login`, the Runner reuses that sign-in through ACP before creating or resuming a session. [ACP authentication](https://agentclientprotocol.com/protocol/v1/authentication)
-
-MuseApp runs remotely. Set `SODUWORK_MUSEAPP_ENDPOINT` on the Runner host to the receptionist base URL and, when required, supply `SODUWORK_MUSEAPP_TOKEN` in that host's environment. The bridge checks protocol version 1, accepts HTTPS or loopback HTTP, and forwards text prompts. The remote service needs its own files and account access. The local working directory identifies the session for resume. Test first against a disposable remote task. [SoduWork MuseApp protocol bridge](../hub-backend/app/services/museapp_acp.py)
+The managed installer provisions the catalog's Node.js or Python version. Each Agent has its own package directory or virtual environment. Native recipes verify the platform-specific release digest. Oh My Pi includes Bun in its executable. Cursor reuses the execution user's sign-in when the CLI advertises its ACP login method. [ACP authentication](https://agentclientprotocol.com/protocol/v1/authentication)
 
 ## Add a provider
 
 1. Confirm the provider's stdio ACP executable and argument vector. Verify the protocol version with `initialize`, then test session creation, prompt updates, completion and cancellation. Advertise resume and tool capabilities only when the provider implements them. [ACP protocol](https://agentclientprotocol.com/protocol/v1/initialization)
-2. Add the stable ID, display name, transport, model ownership, goal support, access-control declaration, executable names, arguments and installation source to the shared catalog. Use `runner.adapter: acp`, `modelMode: account` and `install.probe: acp` for account-backed ACP providers. Verify the publisher, `pkg`, pinned `version`, executable and any `platforms` constraints for private npm installs. For native installs, put each platform’s fixed HTTPS release URL, SHA-256 and entry point in `nativeRelease`. Other distributions need a vendor link and manual instructions. Set `accountArgs` when the same executable supports interactive login or configuration. Keep credentials in the vendor account store or the execution host environment. Validate unified access modes and native goals separately.
+2. Add the stable ID, display name, transport, model ownership, goal support, access-control declaration, executable names, arguments and installation source to the shared catalog. Use `runner.adapter: acp`, `modelMode: account` and `install.probe: acp` for account-backed ACP providers. Verify the publisher, `pkg`, pinned `version`, executable and any `platforms` constraints for private npm installs. For native installs, put each platform’s fixed HTTPS release URL, SHA-256 and entry point in `nativeRelease`. List a new runtime once a pinned installation recipe and the packaged ACP entry point work on the target platform. Verify any managed model adapter by passing the selected model and a synthetic credential to an isolated endpoint, then checking the reply. Set `accountArgs` when the same executable supports interactive login or configuration. Keep credentials in the vendor account store or the execution host environment. Validate unified access modes and native goals separately.
 3. Desktop startup creates a Cordis plugin for each catalog adapter. The registry owns sessions, detects duplicate IDs and prevents unloading a live adapter. The same catalog drives Hub and Runner discovery. For a private executable, use **Connect a new Agent runtime** with a separate `custom-` ID. [Desktop assembly](../client/main/agent-runtime/cordis-host.js) · [Custom setup example](codebuddy-acp.en.md)
 4. Add the local icon and its pinned source, license and digest to the brand inventory. Register the display name in the desktop brand table and the history sidebar fallback so that saved chats retain their runtime label during minimal startup. Run the catalog, Runner lifecycle and desktop integration checks. Use isolated accounts to record which provider versions completed a real turn. [Brand inventory](../client/assets/agent-brands/sources.json) · [Desktop brands](../client/components/panels/agent-brand.js) · [History sidebar](../client/components/workspace/workspace-chat-list.js)
 
-From `hub-backend/`, run `python -m unittest test_agent_catalog test_acp_process_lifecycle test_museapp_acp` in the activated development environment. From `client/`, run `npm test`. Fixture tests cover routing and protocol behavior. Each vendor's credentials, service availability and live billing are separate acceptance conditions.
+From `hub-backend/`, run `python -m unittest test_agent_catalog test_acp_process_lifecycle test_enterprise_acp` in the activated development environment. From `client/`, run `npm test`. Fixture tests cover routing and protocol behavior. Each vendor's credentials, service availability and live billing are separate acceptance conditions.

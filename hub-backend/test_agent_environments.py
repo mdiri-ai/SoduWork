@@ -16,7 +16,8 @@ class AgentEnvironmentTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, SODUWORK_DATA_ROOT=str(self.root)))
 
     def test_same_command_name_is_bound_to_its_agent_and_interpreter(self):
-        for key in ("codebuddy", "openclaw"):
+        self.enterContext(patch.dict(AGENTS["copilot"]["install"], nodeVersion="24.18.0"))
+        for key in ("codebuddy", "copilot"):
             with environments.staging_npm(key) as publish:
                 node, npm = environments.interpreter(key)
                 for path in (node, npm):
@@ -31,7 +32,7 @@ class AgentEnvironmentTests(unittest.TestCase):
             self.assertTrue(environments.owns_npm(key))
         names = ["tool"]
         first = agent_npm_runtime.private_bin(names, key="codebuddy")
-        second = agent_npm_runtime.private_bin(names, key="openclaw")
+        second = agent_npm_runtime.private_bin(names, key="copilot")
         self.assertNotEqual(first, second)
         child = {"PATH": "keep", "NODE_PATH": "global", "npm_config_prefix": "system"}
         agent_npm_runtime.bind_agent_environment(child, "codebuddy", first)
@@ -39,13 +40,13 @@ class AgentEnvironmentTests(unittest.TestCase):
         self.assertEqual(child["NPM_CONFIG_PREFIX"], str(environments.prefix("codebuddy")))
         self.assertIn("22.23.3", child["PATH"].split(os.pathsep)[0])
         other = {}
-        agent_npm_runtime.bind_agent_environment(other, "openclaw", second)
+        agent_npm_runtime.bind_agent_environment(other, "copilot", second)
         self.assertIn("24.18.0", other["PATH"].split(os.pathsep)[0])
         with patch.dict(AGENTS["codebuddy"]["install"], nodeVersion="24.18.0"):
             self.assertEqual(environments.version_for("codebuddy", installed=True), "22.23.3")
         environments.remove_npm("codebuddy")
         self.assertFalse(Path(first).exists())
-        self.assertEqual(Path(second).read_text(), "openclaw")
+        self.assertEqual(Path(second).read_text(), "copilot")
 
     def test_failed_update_leaves_the_original_generation_selected(self):
         key = "codebuddy"

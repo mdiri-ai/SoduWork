@@ -1,0 +1,115 @@
+"""Check that the managed ACP child uses the designated model and credentials."""
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app.services import npm_enterprise_acp
+
+
+class NpmEnterpriseAcpTest(unittest.TestCase):
+    def test_mcode_old_private_launcher_offers_reinstallation_and_is_not_the_full_runtime(self):
+        from app.services import agent_setup
+
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            package_root = prefix / "node_modules" if os.name == "nt" else prefix / "lib" / "node_modules"
+            previous = package_root / "@minimax-ai" / "code-acp"
+            previous.mkdir(parents=True)
+            entry = previous / "acp.js"
+            entry.write_text("fixture", encoding="utf-8")
+            (previous / "package.json").write_text(json.dumps({
+                "name": "@minimax-ai/code-acp", "version": "0.8.8", "bin": {"code-acp": "acp.js"},
+            }), encoding="utf-8")
+            shim = prefix / "code-acp.cmd" if os.name == "nt" else prefix / "bin" / "code-acp"
+            shim.parent.mkdir(exist_ok=True)
+            relative = os.path.relpath(entry, shim.parent).replace(os.sep, "/")
+            shim.write_text(f'@"%dp0%/{relative}"' if os.name == "nt" else f'#!/bin/sh\n"$basedir/{relative}"',
+                            encoding="utf-8")
+            shim.chmod(0o755)
+            with (patch.dict(agent_setup._SPECS["mcode"], pkg="@minimax-ai/code",
+                             previousPackages=["@minimax-ai/code-acp"]),
+                  patch.object(agent_setup, "_bin_of", return_value=str(shim)),
+                  patch.object(agent_setup.agent_npm_runtime, "private_bin", return_value=str(shim)),
+                  patch.object(agent_setup.agent_npm_runtime, "package_roots", return_value=[str(package_root)])):
+                record = agent_setup.detect("mcode", has_model=True, probes={})
+                self.assertFalse(record["installed"])
+                self.assertEqual(record["setupState"], "broken")
+                self.assertTrue(record["present"] and record["canUninstall"])
+                self.assertNotEqual(record.get("installSupported"), False)
+                self.assertIn("重新安装完整的 @minimax-ai/code@", record["runtimeIssue"])
+                self.assertEqual(record["version"], "")
+
+    def test_anonymous_local_endpoint_keeps_each_agents_required_auth_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            route = {"base": "http://127.0.0.1:8000/v1", "model": "local", "localOnly": True, "key": ""}
+            for agent, name, expected in (("codebuddy", "CODEBUDDY_API_KEY", "no-key-required"),
+                                          ("copilot", "COPILOT_PROVIDER_API_KEY", ""),
+                                          ("mcode", "SODUWORK_MCODE_KEY", "no-key-required")):
+                env = {}
+                npm_enterprise_acp.configure(agent, env, route, Path(directory))
+                self.assertEqual(env[name], expected)
+
+    def test_mcode_selects_the_assigned_model_without_storing_its_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = {"PATH": "bin", "MCODE_CONFIG_DIR": "personal", "MCODE_ACP_PACKAGE_NAME": "alternate",
+                   "mavis_region": "personal", "MINIMAX_API_KEY": "personal"}
+            route = {"base": "https://gateway.example/v1", "model": "team/chat", "key": "fixture-only-key"}
+            npm_enterprise_acp.configure("mcode", env, route, home)
+            raw = (home / ".minimax" / "config.yaml").read_text(encoding="utf-8")
+            self.assertNotIn(route["key"], raw)
+            self.assertEqual(env["SODUWORK_MCODE_KEY"], route["key"])
+            self.assertFalse(set(env) & {"MCODE_CONFIG_DIR", "MCODE_ACP_PACKAGE_NAME", "mavis_region", "MINIMAX_API_KEY"})
+            config = json.loads(raw)
+            self.assertEqual(config["defaultFlashModel"], config["defaultModel"])
+            self.assertEqual(config["defaultModel"], "custom_provider:soduwork/team/chat")
+            provider = config["custom_provider"]["soduwork"]
+            self.assertEqual(provider["models"], {"team/chat": {}})
+            self.assertEqual(provider["options"], {"baseURL": route["base"], "authMode": "api-key",
+                                                   "apiKey": "${SODUWORK_MCODE_KEY}"})
+
+    def test_mcode_refuses_config_interpolation_or_thinking_suffix_in_model(self):
+        from app.services.enterprise_acp import ModelRouteError
+        with tempfile.TemporaryDirectory() as directory:
+            for model in ("model#thinking", "model-${OTHER}"):
+                with self.subTest(model=model), self.assertRaises(ModelRouteError):
+                    npm_enterprise_acp.configure("mcode", {}, {"model": model, "base": "https://gateway.example/v1",
+                                                             "key": "fixture-only-key"}, Path(directory))
+
+    def test_codebuddy_replaces_the_personal_login_and_uses_the_selected_model(self):
+        env = {"CODEBUDDY_AUTH_TOKEN": "personal", "codebuddy_internet_environment": "internal",
+               "CODEBUDDY_IS_SANDBOX": "1", "PATH": "runtime-bin"}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            npm_enterprise_acp.configure("codebuddy", env, {
+                "base": "https://gateway.example/v1", "model": "team-model", "key": "fixture",
+            }, home)
+            self.assertEqual(env, {
+                "PATH": "runtime-bin", "CODEBUDDY_CONFIG_DIR": directory, "DISABLE_AUTOUPDATER": "1",
+                "CODEBUDDY_BASE_URL": "https://gateway.example/v1", "CODEBUDDY_API_KEY": "fixture",
+                "CODEBUDDY_MODEL": "team-model",
+            })
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_copilot_uses_only_the_enterprise_provider_in_offline_mode(self):
+        env = {
+            "PATH": "runtime-bin", "COPILOT_PROVIDER_API_KEY_COMMAND": "personal-command",
+            "copilot_provider_headers": "personal-headers", "COPILOT_PROVIDERS_CONFIG": "personal.json",
+            "COPILOT_PROVIDER_WIRE_MODEL": "personal-model", "GH_TOKEN": "personal",
+            "GITHUB_TOKEN": "personal", "COPILOT_GITHUB_TOKEN": "personal",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            npm_enterprise_acp.configure("copilot", env, {
+                "base": "https://gateway.example/v1", "model": "team-model", "key": "fixture",
+            }, home)
+            self.assertEqual(env, {
+                "PATH": "runtime-bin", "COPILOT_HOME": directory, "COPILOT_OFFLINE": "true",
+                "COPILOT_PROVIDER_TYPE": "openai", "COPILOT_PROVIDER_WIRE_API": "completions",
+                "COPILOT_PROVIDER_BASE_URL": "https://gateway.example/v1",
+                "COPILOT_PROVIDER_API_KEY": "fixture", "COPILOT_MODEL": "team-model",
+            })
+            self.assertEqual(list(home.iterdir()), [])

@@ -29,6 +29,8 @@ function create(model, adapterId, capabilityIds, toolsRequired = false) {
     const thinking = thinkingCapabilities.profile(model);
     cfg.llm = {
       base: String(model.baseUrl), key: String(model.key || ''), model: wireModel,
+      ...(model.api || model.providerKind ? { kind: model.api === 'openai-completions'
+        ? 'openai-compat' : model.api || model.providerKind } : {}),
       ...(model.localOnly ? { localOnly: true, authMode: model.authMode || 'api-key' } : {}),
       ...(!model.localOnly && model.quotaProvider ? { quotaProvider: model.quotaProvider } : {}),
       ...(!model.localOnly && model.selectionName ? { selectionName: model.selectionName } : {}),

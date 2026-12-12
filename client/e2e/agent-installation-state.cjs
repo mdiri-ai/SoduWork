@@ -224,7 +224,7 @@ if (typeof electron === 'string') {
     for (const key of ['codex']) {
       await js(`document.querySelector('[data-atoggle="fixture-local~${key}"]').click();void 0;`);
       assert.equal(await js(`document.querySelectorAll('.ag-drawer [data-amodel]').length`),0);
-      assert.match(await js(`document.querySelector('.ag-drawer .ag-model').textContent`),/自己的账号与模型/);
+      assert.match(await js(`document.querySelector('.ag-drawer .ag-model').textContent`),/仅厂商账号模型/);
       await js(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));void 0;`);
       report.cases.push({accountAgent:key,localModelsExcluded:true});
     }

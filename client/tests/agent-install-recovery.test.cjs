@@ -19,6 +19,10 @@ test('account runtimes expose installation and a separate execution test once de
     const agent = { key: 'fixture', name: 'Fixture ACP', state: 'missing', installed: false, installer,
       modelPick: false, installHow: 'Install the provider CLI and its adapter.', configHow: 'Sign in on this machine.' };
     assert.match(f._agRowHtml(agent, { runnerId: 'office' }), /data-ainstall="office~fixture"/);
+    assert.match(f._agRowHtml(agent, {}), /仅厂商账号模型/);
+    assert.match(f._agRowHtml({ ...agent, modelPick: true }, {}), /支持企业模型/);
+    assert.match(f._agBodyHtml({ ...agent, cliModelConfig: true }), /CLI 自行配置模型/);
+    assert.match(f._agBodyHtml({ ...agent, modelMode: 'managed' }), /请更新执行机以使用企业模型/);
     assert.ok(f._agBodyHtml(agent, '', 'office~fixture').includes(agent.installHow));
     Object.assign(agent, { state: 'ready', installed: true });
     const status = f._agPresentation(agent, 'office~fixture');
@@ -27,6 +31,51 @@ test('account runtimes expose installation and a separate execution test once de
     assert.match(f._agBodyHtml(agent, '', 'office~fixture'), /data-aprobe="office~fixture"/);
     assert.equal(f._agPresentation({ ...agent, probe: { ok: true, at: 123 } }, 'office~fixture').label, '测通了');
   }
+});
+
+test('an older Runner keeps installed packages manageable and explains the required model adapter update', () => {
+  const f = fixture();
+  const key = 'office~mcode', machine = { runnerId: 'office' };
+  const agent = { key:'mcode', name:'MiniMax Code', installer:'npm', installed:true, canUninstall:true,
+    state:'unknown', setupState:'unknown', modelMode:'managed', modelPick:false,
+    why:'所选执行机尚未支持这个底座的企业模型接入，请先更新并重启该 Runner。' };
+  const card = f._agRowHtml(agent, machine), detail = f._agBodyHtml(agent, '', key);
+  assert.match(card, /需更新执行机/);
+  assert.match(card, /查看更新说明/);
+  assert.ok(card.includes(agent.why) && detail.includes(agent.why));
+  assert.doesNotMatch(card, /支持企业模型|data-arefresh|data-aprobe/);
+  assert.match(detail, /data-aunin="office~mcode"/);
+  assert.doesNotMatch(detail, /data-aprobe|data-amodel/);
+  const missing = { ...agent, state:'missing', setupState:'missing', installed:false, canUninstall:false };
+  assert.match(f._agRowHtml(missing, machine), /data-ainstall="office~mcode"/);
+  assert.match(f._agRowHtml(missing, machine), /请更新执行机以使用企业模型/);
+});
+
+test('a retired Runner-owned package only offers confirmed removal on its original machine', async () => {
+  const f = fixture(), calls = [], ak = 'office~qwenpaw';
+  f.agent = { key:'qwenpaw', name:'QwenPaw', installer:'managed', cleanupOnly:true, canUninstall:true,
+    installSupported:false, present:false, installed:false, setupState:'retired', modelPick:false };
+  vm.runInContext('_agData.machines[0].agents=[agent]', f);
+  f.SoduWorkAPI = {agentInstall: async (...args) => { calls.push(args); return {jobId:'removal'}; }};
+  f._agRender = () => {};
+  f._agPoll = () => {};
+  const card = f._agRowHtml(f.agent, {runnerId:'office'});
+  assert.match(card, /QwenPaw/);
+  assert.match(card, /data-aunin="office~qwenpaw"/);
+  assert.match(card, /卸载受管副本/);
+  const blocked = /data-ainstall|data-aprobe|data-acheck|data-alogin|data-amodel|data-arefresh|仅厂商账号模型/;
+  assert.doesNotMatch(card + f._agBodyHtml(f.agent, '', ak), blocked);
+  for (const action of ['install', 'repair', 'update', 'check', 'probe', 'login']) await f._agRun(ak, action);
+  let clicked;
+  f._agBind({querySelectorAll: selector => selector === '[data-aunin]' ? [{
+    addEventListener: (_name, callback) => { clicked = callback; }, getAttribute: () => ak,
+  }] : []});
+  clicked();
+  assert.equal(vm.runInContext('_agOpen', f), ak);
+  assert.match(f._agBodyHtml(f.agent, '', ak), /data-adoun="office~qwenpaw"/);
+  assert.deepEqual(calls, []);
+  await f._agRun(ak, 'uninstall');
+  assert.deepEqual(calls, [['qwenpaw', 'uninstall', 'office']]);
 });
 
 test('platform-limited packages and the remote Muse bridge offer their applicable next step', async () => {

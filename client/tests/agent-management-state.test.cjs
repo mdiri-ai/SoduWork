@@ -30,6 +30,18 @@ test('managed Agent defaults disclose Anthropic incompatibility while account-ba
   assert.doesNotMatch(f.context._agModelHtml({ modelPick: false, key: 'codex', model: 'anthropic-model' }), /OpenAI 兼容/);
 });
 
+test('enterprise ACP model menus offer only compatible services and preserve an unavailable choice', () => {
+  const f = fixture();
+  f.run("_agData={models:[{name:'native',providerKind:'anthropic'},{name:'compatible'}],completionsModels:[{name:'compatible'}]}");
+  const agent = { modelPick: true, key: 'copilot', managedProvider: 'copilot-openai-completions' };
+  const html = f.context._agModelHtml(agent);
+  assert.match(html, /value="compatible"/);
+  assert.doesNotMatch(html, /value="native"/);
+  assert.match(f.context._agModelHtml({ ...agent, model: 'native', modelGone: true }), /native（已不可用）/);
+  f.run('_agData.completionsModels=[]');
+  assert.match(f.context._agModelHtml(agent), /OpenAI Chat Completions/);
+});
+
 test('Agent management renders only this client even when cloud and other instances share its label', () => {
   const f = fixture();
   f.context.machines = [machine([base]),

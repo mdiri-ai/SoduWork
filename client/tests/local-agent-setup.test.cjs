@@ -110,6 +110,24 @@ async function automaticModelFixture({ agents = [{ key: 'dsh', modelPick: true, 
   return h;
 }
 
+test('enterprise ACP defaults skip a native provider and keep an unavailable explicit pick', async () => {
+  const base = { key: 'copilot', modelPick: true, installed: true, state: 'ready',
+    managedProvider: 'copilot-openai-completions' };
+  const hubModels = [{ name: 'native', providerKind: 'anthropic' }, { name: 'compatible', providerKind: 'openai-compat' }];
+  const h = await automaticModelFixture({ agents: [base, { key: 'pi', modelPick: true }], localNames: [], hubModels });
+  const setup = await h.api.localAgentSetup();
+  assert.deepEqual(plain(setup.completionsModels).map(row => row.name), ['compatible']);
+  assert.deepEqual(plain(setup.agents).map(agent => agent.modelEffective), ['compatible', 'native']);
+  const pinned = await automaticModelFixture({ agents: [{ ...base, model: 'native', modelGone: true, modelEffective: '' }],
+    localNames: [automaticLocalModel], hubModels });
+  const result = await pinned.api.localAgentSetup();
+  assert.deepEqual(plain(result.completionsModels).map(row => row.name), [automaticLocalModel, 'compatible']);
+  assert.equal(result.agents[0].modelGone, true);
+  assert.equal(result.agents[0].modelEffective, '');
+  await assert.rejects(pinned.api.agentProbe('copilot', '', localRunner.runnerId));
+  assert.equal(pinned.privateProbes.length, 0);
+});
+
 test('the sole local model becomes an effective managed Agent default without persisting a selection', async () => {
   const managed = ['pi', 'qwen', 'opencode', 'dsh', 'kimi', 'codex-harness'];
   const agents = managed.map(key => ({ key, modelPick: true, installed: true, state: 'ready',

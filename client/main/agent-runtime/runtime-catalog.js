@@ -33,6 +33,8 @@ function normalize(row) {
   return freeze({
     id: row.id, displayName: row.displayName.trim(), summary: String(row.summary || ''),
     transport: row.transport, modelMode: row.modelMode, goalMode: row.goalMode,
+    ...(row.runner?.managedProvider || row.managedProvider ?
+      { managedProvider: row.runner?.managedProvider || row.managedProvider } : {}),
     group: row.group === 'recommended' ? 'recommended' : 'more',
     order: Number.isFinite(row.order) ? row.order : 999,
     accessControl: { schema: policy.schema, supported: policy.supported,
