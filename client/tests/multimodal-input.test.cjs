@@ -57,7 +57,7 @@ test('proxy input metadata requires an explicit native image route',async t=>{
 
 test('real Pi session sends original PNG, retains it in history and reads images through its registered tool',async t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'soduwork-modality-wire-'));
-  const cwd=path.join(root,'work'),agentDir=path.join(root,'agent');
+  const cwd=path.join(root,'work'),agentDir=path.join(root,'pi-agent');
   fs.mkdirSync(cwd);fs.mkdirSync(agentDir);
   const captured=[];
   const server=http.createServer((req,res)=>{
@@ -131,13 +131,43 @@ test('real Pi session sends original PNG, retains it in history and reads images
     'text transport receives no historical user or tool image pixels');
   const visibleFollowup=session.snapshot().messages.findLast(message=>message.role==='user');
   assert.equal(visibleFollowup.text,'不考虑截图了，继续按文字沟通。','runtime limitations remain hidden metadata, not user-written text');
-  const rejected=await session.send('Describe this image with the selected text-only model.',
-    [{path:imagePath,name:'fixture.png',mimeType:'image/png'}]);
+  const request = 'Describe this image with the selected text-only model.';
+  const submissionId = 'first-12345678-1234-1234-1234-123456789012';
+  const rejected = await session.submit(request, [{path:imagePath,name:'fixture.png',mimeType:'image/png'}],
+    { submissionId }).completion;
   assert.equal(rejected.ok,false);
   assert.match(rejected.reason,/原图已保留.*未自动更换模型/);
+  const retained = session.snapshot().messages.filter(message => message.submissionId === submissionId);
+  assert.equal(retained.length, 1);
+  assert.equal(retained[0].text, request);
+  assert.equal(retained[0].attachments[0].name, 'fixture.png');
   assert.equal(captured.length,5,'new attachments still call neither the text model nor an adapter');
   assert.equal(fs.readFileSync(imagePath).toString('base64'),png,'original pixels remain available');
   assert.equal((await session.selectModel('fixture')).ok,true);
   assert.equal((await session.submit('Describe the original screenshot again with the native model.').completion).ok,true);
-  assert.ok(JSON.stringify(captured.at(-1).messages).includes('data:image/png;base64,'+png),'switching back recovers original history pixels');
+  const submitted = captured.at(-1).messages.find(message => message.role === 'user' && JSON.stringify(message.content).includes(request));
+  assert.ok(JSON.stringify(submitted?.content).includes('data:image/png;base64,'+png), 'the rejected request keeps its own pixels on continuation');
+
+  const app = { isPackaged: false, getPath: () => root };
+  const workspace = require('../main/conversation/delivery-workspace.cjs').allocate(cwd);
+  const fresh = await sessions.open({ app, identity: {}, cwd, ref: 'first-image', deliveryWorkspace: workspace });
+  assert.ok(fresh.ok, fresh.reason);
+  try {
+    const chat = fresh.session;
+    assert.equal(chat.historyRow().id, chat.sessionId, 'a real Pi project run can register output ownership before its first send');
+    assert.equal(chat.historyRow().nativeSessionStarted, false);
+    assert.ok((await chat.selectModel('text-only')).ok);
+    const first = await chat.submit(request, [{ path: imagePath, name: 'fixture.png', mimeType: 'image/png' }],
+      { submissionId }).completion;
+    assert.equal(first.ok, false);
+    const receipt = await require('../main/conversation/first-send-receipt.cjs').received({
+      app, session: sessions, row: { adapterId: 'pi', sessionId: chat.sessionId, nativeSubmissionId: submissionId }, guard() {},
+    });
+    assert.equal(receipt, true, 'the sidebar can confirm the very first submission directly from disk');
+    assert.ok((await chat.selectModel('fixture')).ok);
+    assert.ok((await chat.submit('继续').completion).ok);
+    assert.deepEqual(chat.snapshot().messages.filter(row => row.role === 'user').map(row => row.text), [request, '继续']);
+  } finally {
+    await fresh.session.close();
+  }
 });
