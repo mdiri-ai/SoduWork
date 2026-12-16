@@ -85,7 +85,8 @@ function responseError(res, data) {
   if (Array.isArray(detail)) detail = detail.map(validationMessage).filter(Boolean).join('；')
   else if (detail && typeof detail === 'object') detail = detail.message || ''
   if (typeof detail !== 'string' || /^\s*</.test(detail)) detail = ''
-  const code = res.headers.get('X-Error-Code') || ''
+  const bodyCode = data?.detail?.code
+  const code = res.headers.get('X-Error-Code') || (typeof bodyCode === 'string' ? bodyCode : '')
   if (code) detail = serverMessage({ key: code }, detail)
   const error = new Error(detail || tx("请求失败（HTTP {0}）", [res.status]))
   error.status = res.status
@@ -145,22 +146,30 @@ async function call(method, path, body, timeout = REQUEST_TIMEOUT) {
     body: body != null ? JSON.stringify(body) : undefined }, timeout)
 }
 
-async function upload(path, file) {
+async function upload(path, file, timeout = 90000) {
   const fd = new FormData(); fd.append('file', file)
-  return authenticatedData(path, { method: 'POST', body: fd }, 90000)
+  return authenticatedData(path, { method: 'POST', body: fd }, timeout)
 }
 
+
+function pluginUploadTimeout(files, minimum) {
+  // Allow for a 256 KiB/s upstream on media packages as well as server validation.
+  const bytes = Array.from(files || []).reduce((total, file) => total + (Number(file?.size) || 0), 0)
+  return Math.max(minimum, 60000 + Math.ceil(bytes / (256 * 1024)) * 1000)
+}
 
 async function uploadForm(path, form, timeout = 120000) {
   return authenticatedData(path, { method: 'POST', body: form }, timeout)
 }
-async function download(path, filename, timeout = 120000) {
+async function download(path, filename, timeout = 120000, revokeDelay = 1000) {
+  const generation = authGeneration
   const data = await authenticatedData(path, {}, timeout,
     response => response.ok ? response.blob() : responseData(response))
+  if (generation !== authGeneration) throw authenticationChanged()
   const url = URL.createObjectURL(data)
   const link = document.createElement('a')
   link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  setTimeout(() => URL.revokeObjectURL(url), revokeDelay)
 }
 
 export const api = {
@@ -214,15 +223,6 @@ export const api = {
   batchUpdateUsers: (b) => call('POST', '/admin/users/batch', b),
   createUser: (b) => call('POST', '/admin/users', b),
   updateUser: (id, b) => call('PATCH', '/admin/users/' + id, b),
-  // Occupational profiles describe work without granting permissions; scenarios link intent, capabilities, workflows, and delivery criteria.
-  workCatalog: (orgId = '') => call('GET', '/admin/work-catalog' +
-    (orgId ? '?orgId=' + encodeURIComponent(orgId) : '')),
-  createProfession: (b) => call('POST', '/admin/work-catalog/professions', b),
-  updateProfession: (id, b) => call('PATCH', '/admin/work-catalog/professions/' + encodeURIComponent(id), b),
-  deleteProfession: (id) => call('DELETE', '/admin/work-catalog/professions/' + encodeURIComponent(id)),
-  createWorkScenario: (b) => call('POST', '/admin/work-catalog/scenarios', b),
-  updateWorkScenario: (id, b) => call('PATCH', '/admin/work-catalog/scenarios/' + encodeURIComponent(id), b),
-  deleteWorkScenario: (id) => call('DELETE', '/admin/work-catalog/scenarios/' + encodeURIComponent(id)),
   // Compatibility occupation list for the user editor.
   positions: (orgId = '') => call('GET', '/admin/positions' + (orgId ? '?orgId=' + encodeURIComponent(orgId) : '')),
   manageRecords: (kind, body) => call('POST', '/admin/business-records/' + kind, body),
@@ -271,6 +271,8 @@ export const api = {
   addProjectTask: (id, b) => call('POST', '/admin/projects/' + id + '/tasks', b),
   deleteProject: (id) => call('DELETE', '/admin/projects/' + id),
   updateProject: (id, b) => call('PUT', '/admin/projects/' + id, b),
+  projectIssueDelivery: (id) => call('GET', '/admin/automation-projects/' + encodeURIComponent(id) + '/issue-delivery'),
+  saveProjectIssueDelivery: (id, body) => call('PUT', '/admin/automation-projects/' + encodeURIComponent(id) + '/issue-delivery', body, REPOSITORY_TIMEOUT),
   // Manage repositories within projects and associate them with execution-runtime projects.
   repos: (pid, includeManaged = false) => call('GET', '/admin/projects/' + pid + '/repos' + (includeManaged === true ? '?includeManaged=true' : '')),
   addRepo: (pid, b) => call('POST', '/admin/projects/' + pid + '/repos', b),
@@ -302,6 +304,7 @@ export const api = {
   clientUpdateAttempts: (filter = {}) => {
     const q = new URLSearchParams()
     if (filter.releaseId) q.set('releaseId', filter.releaseId)
+    if (filter.page) q.set('page', filter.page)
     if (filter.state && filter.state !== 'all') q.set('state', filter.state)
     const qs = q.toString()
     return call('GET', '/admin/client-update-attempts' + (qs ? '?' + qs : ''))
@@ -382,10 +385,10 @@ export const api = {
     Array.from(files || []).forEach((file) => form.append('files', file))
     form.append('rightsConfirmed', rightsConfirmed ? 'true' : 'false')
     form.append('sourceLabel', sourceLabel || '')
-    return uploadForm('/admin/plugins/bulk-import', form, 180000)
+    return uploadForm('/admin/plugins/bulk-import', form, pluginUploadTimeout(files, 180000))
   },
   pluginActivity: (id, limit = 40) => call('GET', '/admin/plugins/' + id + '/activity?limit=' + limit),
-  importPlugin: (file) => upload('/admin/plugins/import', file),
+  importPlugin: (file) => upload('/admin/plugins/import', file, pluginUploadTimeout([file], 90000)),
   downloadPluginStarter: () => download('/admin/plugins/starter', 'soduwork-workflow-starter.soduwork-plugin'),
   pluginPublishers: () => call('GET', '/admin/plugin-publishers'),
   pluginPublisherCandidate: (versionId) =>
@@ -411,8 +414,12 @@ export const api = {
     'POST', '/admin/plugins/evaluation-runs/' + id + '/cancel', {}),
   bindPlugin: (id, b) => call('POST', '/admin/plugins/' + id + '/bindings', b),
   updatePluginBinding: (id, b) => call('PATCH', '/admin/plugins/bindings/' + id, b),
-  pluginRuns: (taskId = '') => call('GET', '/admin/plugin-runs' +
-    (taskId ? '?taskId=' + encodeURIComponent(taskId) : '')),
+  pluginRuns: (taskId = '', pluginId = '') => {
+    const q = new URLSearchParams()
+    if (taskId) q.set('taskId', taskId)
+    if (pluginId) q.set('pluginId', pluginId)
+    return call('GET', '/admin/plugin-runs' + (q.size ? '?' + q : ''))
+  },
   pluginRun: (id) => call('GET', '/admin/plugin-runs/' + id),
   startPluginRun: (taskId, b) => call('POST', '/admin/tasks/' + taskId + '/plugin-runs', b),
   // Delivery overview uses shared task-state semantics for attention, active work, and completion.
@@ -423,7 +430,6 @@ export const api = {
       ...(options.execution && { execution: options.execution }) }),
   /* Separate provider credentials from models; secrets are write-only. */
   modelCatalog: () => call('GET', '/admin/model-catalog'),
-  firstChatReadiness: () => call('GET', '/admin/first-chat-readiness'),
   testModelProviderConnection: (body) => call('POST', '/admin/model-providers/test-connection', body),
   checkModelCapabilities: (body) => call('POST', '/admin/model-capabilities/check', body, 140000),
   saveModelProvider: (pid, b) => call('PUT', '/admin/model-providers/' + encodeURIComponent(pid), b),
@@ -453,17 +459,10 @@ export const api = {
     new URLSearchParams({ checksum, path, offset })),
   reviewSkillSubmission: (id, body) => call('POST',
     '/admin/capabilities/skill-submissions/' + encodeURIComponent(id) + '/review', body),
-  downloadSkillSubmission: async (id, checksum, path, name) => {
-    const { res, data } = await fetchSafe('/api/v1/admin/capabilities/skill-submissions/' +
-      encodeURIComponent(id) + '/download?' + new URLSearchParams({ checksum, path: path || '' }),
-      { headers: { Authorization: 'Bearer ' + token } }, 60000,
-      response => response.ok ? response.blob() : responseData(response))
-    if (!res.ok) throw responseError(res, data)
-    const url = URL.createObjectURL(data)
-    const link = document.createElement('a')
-    link.href = url; link.download = path ? path.split('/').pop() : name + '.skill'; link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 30000)
-  },
+  downloadSkillSubmission: (id, checksum, path, name) => download(
+    '/admin/capabilities/skill-submissions/' + encodeURIComponent(id) + '/download?' +
+    new URLSearchParams({ checksum, path: path || '' }),
+    path ? path.split('/').pop() : name + '.skill', 60000, 30000),
   capabilityCatalog: () => call('GET', '/admin/capabilities'),
   previewCapabilityPolicy: (cfg) => call('POST', '/admin/capabilities/policy/preview', { cfg }),
   saveCapabilityPolicy: (cfg) => call('PUT', '/admin/capabilities', { cfg }),
@@ -495,6 +494,7 @@ export const api = {
   // Execute only with run=true and the server AUTOBATCH_ENABLED switch enabled.
   autobatch: (run) => call('GET', '/admin/autobatch' + (run ? '?run=true' : '')),
   bindings: () => call('GET', '/admin/bindings'),
+  createBinding: (body) => call('POST', '/admin/bindings', body),
   deleteBinding: (id) => call('DELETE', '/admin/bindings/' + id),
   unassigned: () => call('GET', '/admin/unassigned'),
   assign: (id, b) => call('POST', '/admin/unassigned/' + id + '/assign', b),

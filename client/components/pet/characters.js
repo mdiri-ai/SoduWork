@@ -4,14 +4,6 @@
  */
 
 const PET_CHARACTERS = {
-  /* Default desktop appearance shares the approved transparent color logo. */
-  soduwork: {
-    name: 'SoduWork',
-    dsKey(gender) { return '--c-ds'; },
-    render(gender, cv) {
-      return '<image class="soduwork-logo" href="icon.png" x="8" y="8" width="104" height="104" preserveAspectRatio="xMidYMid meet" pointer-events="none"/>';
-    }
-  },
   /* SoduWork brand companion: the approved local logo with task-state feedback. */
   soduwork: {
     name: "SoduWork·品牌伙伴",
@@ -443,7 +435,12 @@ function renderPetSVG(gender) {
   };
   let html;
   try {
-    html = ch.render(gender || cfg.gender || 'boy', cv);
+    const selected = typeof currentSkinId === 'function' && currentSkinId();
+    const cutout = selected && typeof SkinArt !== 'undefined' && !SkinRegistry.isRemote(selected)
+      ? SkinArt.source(selected, 'pet') : '';
+    html = cutout
+      ? `<image x="8" y="8" width="104" height="104" href="${cutout}"/>`
+      : ch.render(gender || cfg.gender || 'boy', cv);
   } catch (e) {
     console.error('[renderPetSVG] render failed, fallback bear', e);
     html = PET_CHARACTERS.bear.render(gender || cfg.gender || 'boy', cv);

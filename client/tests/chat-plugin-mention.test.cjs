@@ -156,7 +156,7 @@ test('desktop chat sends a display-safe selection and leaves trusted resolution 
   assert.match(chat, /ComposeSkills\.create/);
   assert.match(chat, /(?:ctx\.)?_loadChatSkills/);
   assert.match(read('components', 'panels', 'chat-plugin-mention.js'), /SoduWorkPluginIcon/);
-  assert.match(read('components', 'panels', 'panels-compose-skills.js'), /SoduWorkPluginIcon\.image/);
+  assert.match(read('components', 'panels', 'panels-compose-skills.js'), /SoduWorkPluginIcon\?\.image\?\.\(item\.icon\)/);
   assert.match(chat, /(?:ctx\.)?_pluginResolveBusy/);
   assert.match(chat, /sendEpoch !== (?:ctx\.)?_viewEpoch/);
   assert.match(read('components', 'panels', 'chat-plugin-mention.js'), /event\.isComposing/);
@@ -169,7 +169,8 @@ test('desktop chat sends a display-safe selection and leaves trusted resolution 
   assert.match(read('components', 'panels', 'chat-plugin-mention.js'), /dataset\.installable/);
   assert.match(read('components', 'panels', 'chat-plugin-mention.js'), /work\.plugin\.create/);
   assert.match(chat, /const submissionRef = retainedRef \|\| (?:ctx\.)?_ref/);
-  assert.match(chat, /api\.send\(submissionRef, text, attachmentRefs, \{\s*plugins: resolvedPlugins,\s*sentAt,\s*projectId:[\s\S]*submissionId/);
+  assert.match(chat, /const turnOptions = \{\s*plugins: resolvedPlugins,\s*sentAt,\s*projectId:[\s\S]*?submissionId/);
+  assert.match(chat, /api\.send\(submissionRef, text, attachmentRefs, turnOptions\)/);
   assert.match(chat, /data-plugin-retry/);
   assert.match(chat, /(?:ctx\.)?_submissionDrafts/);
   assert.doesNotMatch(chat, /SoduWorkAPI\.resolveConversationPlugins/);
@@ -240,8 +241,7 @@ test('new composer routes picked work action capsules while preserving literal s
   assert.doesNotMatch(compose, /SoduWorkAPI\.resolveConversationPlugins/);
   assert.match(compose, /initialPlugins/);
   assert.match(chat, /delete launchOptions\.initialPlugins/);
-  assert.match(chat, /(?:ctx\.)?_send\(first,\s*\{\s*plugins: initialPlugins,\s*skills: initialSkills,\s*attachments: Array\.isArray\(_sessionOptions\.attachments\) \? _sessionOptions\.attachments : \[\],?\s*\}\)/,
-    'first-turn handoff preserves both plugin/skill selections and compose-stage attachments');
+  // compose-first-send-race exercises the first-turn plugin, skill and attachment payload through the actual composer.
   const scope = {}; scope.window = scope;
   vm.runInNewContext(read('components', 'panels', 'plugin-ui-host.js'), scope);
   scope.PluginUIHost.registerAction({ id: 'work.requirement.create', command: '需求', open() {} });
@@ -255,10 +255,10 @@ test('new composer routes picked work action capsules while preserving literal s
 
 test('conversation picker keeps the full catalog available for scrolling and search', () => {
   const picker = read('components', 'panels', 'chat-plugin-mention.js');
-  const css = read('components', 'panels', 'chat-plugin-mention.css');
+  const css = read('components', 'panels', 'work-composer.css');
   assert.doesNotMatch(picker, /\.slice\(0, 8\)/);
-  assert.match(css, /\.nplugin-menu[\s\S]*overflow:auto/);
-  assert.match(css, /\.nplugin-menu\{position:fixed/,
+  assert.match(picker, /navigation\.place\(menu, host, eventRoot\)/);
+  assert.match(css, /\.wc-candidate-menu[^{]*\{[^}]*position:fixed[^}]*overflow:auto/,
     'the picker must escape clipped composer containers');
   assert.match(picker, /function positionMenu\(\)/,
     'the picker must position itself against the viewport before opening');

@@ -30,9 +30,10 @@ test('packaged desktop dependencies keep the audited security baseline', () => {
   assert.ok(atLeast(builder, '26.15.3'), `electron-builder ${builder} is below 26.15.3`);
   assert.ok(atLeast(pkg.devDependencies.electron, '44.9.1'));
   assert.match(pkg.devDependencies['electron-builder'], /26\.15\.3/);
-  // SDK 1.4 has no internal shrinkwrap, so audited dependency overrides can take effect.
-  assert.equal(pkg.dependencies['@earendil-works/pi-coding-agent'], '1.4.0');
-  assert.equal(pi, '1.4.0');
+  // The SDK must allow the audited dependency overrides to take effect.
+  assert.equal(pi, '1.10.0');
+  assert.equal(pkg.dependencies['@earendil-works/pi-coding-agent'], pi);
+  assert.equal(pkg.overrides[`@earendil-works/pi-coding-agent@${pi}`].undici, '8.12.4');
   assert.equal(lock.packages['node_modules/@earendil-works/pi-coding-agent'].hasShrinkwrap, undefined);
   for (const [name, row] of Object.entries(lock.packages)) {
     if (name.endsWith('/undici')) {
@@ -42,6 +43,9 @@ test('packaged desktop dependencies keep the audited security baseline', () => {
     if (name.endsWith('/fast-uri')) {
       const minimum = { 2: '2.4.8', 3: '3.1.9', 4: '4.2.3' }[parts(row.version)[0]];
       assert.ok(minimum && atLeast(row.version, minimum), `${name}@${row.version} needs a reviewed URI fix`);
+    }
+    if (name.endsWith('/minimatch') && parts(row.version)[0] >= 7) {
+      assert.ok(atLeast(row.version, '11.0.8'), `${name}@${row.version} needs a reviewed minimatch fix`);
     }
     if (row.dev) continue;
     if (name.endsWith('/brace-expansion')) assert.ok(atLeast(row.version, '5.0.12'));

@@ -4,6 +4,15 @@
 function taskPrompt(task, instruction) {
   const t = task || {};
   const lines = ['需求：' + String(t.title || '未命名需求')];
+  // Repository issue numbers are local to the project. Never substitute a dispatch ID or a URL.
+  const provider = t.repositoryIssue?.provider || t.origin;
+  const platform = provider === 'github' || provider === 'github_issue' ? 'GitHub'
+    : provider === 'gitlab' || provider === 'gitlab_issue' ? 'GitLab' : '';
+  const iid = t.repositoryIssue?.issueIid ?? t.requirementContent?.sourceIssue?.iid;
+  if (platform && (typeof iid === 'number' || typeof iid === 'string') &&
+      /^[1-9]\d*$/.test(iid) && Number.isSafeInteger(Number(iid))) {
+    lines.push('来源：' + platform + ' Issue #' + iid);
+  }
   const render = value => Array.isArray(value) ? value.map(render).filter(Boolean).join('\n')
     : value && typeof value === 'object' ? JSON.stringify(value, null, 2)
       : String(value == null ? '' : value);
@@ -31,11 +40,16 @@ function resultState(result) {
   if (result.paused || result.recovering) return 'waiting';
   const s = result.snapshot || {};
   const execution = s.execution || {};
-  if (/^(error|failed|blocked|incomplete|unreachable|no-output)$/.test(s.status || '') ||
-      /^(blocked|failed|incomplete)$/.test((execution.quality || {}).phase || '') ||
-      /^(blocked|failed|incomplete)$/.test((execution.harness || {}).state || '')) return 'failed';
+  const quality = execution.quality || {};
+  // Pi retains the last goal audit after returning to ordinary chat. Its
+  // phase, harness and derived pause describe that goal, not this submission.
+  const goalApplies = quality.required !== false;
+  if (/^(error|failed|blocked|incomplete|unreachable|no-output)$/.test(s.status || '')) return 'failed';
+  const failedGoal = /^(blocked|failed|incomplete)$/;
+  if (goalApplies && (failedGoal.test(quality.phase) || failedGoal.test(execution.harness?.state))) return 'failed';
   if (/^(aborted|cancelled|stopped)$/.test(s.status || '')) return 'stopped';
-  if (s.pendingUi || /waiting|paused/.test(s.status || '') || execution.paused) return 'waiting';
+  const executionPaused = execution.paused && (goalApplies || quality.phase !== 'paused' || execution.limitRequest);
+  if (s.pendingUi || /waiting|paused/.test(s.status || '') || executionPaused) return 'waiting';
   return 'completed';
 }
 

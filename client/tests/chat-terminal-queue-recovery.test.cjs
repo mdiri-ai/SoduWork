@@ -106,6 +106,17 @@ test('verification replies cannot replace another chat or newer runtime events',
   }
 });
 
+test('automatic local observation does not show a manual verification banner on a running requirement', async () => {
+  const snapshot = await failedSnapshot(true);
+  snapshot.status = 'streaming';
+  snapshot.execution.observingLocally = true;
+  snapshot.execution.turnQueue = { activeTaskId: 'req-local', paused: false };
+  const f = queueFixture(snapshot);
+  assert.doesNotMatch(f.render(), /nqueue-paused|核实执行状态|data-queue-action="resume"/);
+  snapshot.execution.observingLocally = false;
+  assert.match(f.render(), /核实执行状态/);
+});
+
 test('known terminal empty failures do not invent a continue-queue action', async () => {
   const f = queueFixture(await failedSnapshot(false));
   assert.doesNotMatch(f.render(), /nqueue-paused|核实执行状态|data-queue-action="resume"/);
@@ -140,7 +151,7 @@ test('chat runtime maintenance opens cloud computers only for the cloud conversa
   const button = {setAttribute() {},addEventListener() {},after() {}};
   const more = {addEventListener:(name,fn) => handlers.set(name,fn)};
   const globals = {AbortController,setTimeout: fn => retries.push(fn),document:{createElement:() => pop,addEventListener() {}},addEventListener() {},
-    openAgentsEntry:() => calls.push('agents'),WorkspaceHost:{open:page => calls.push(page)}};
+    openAgentsEntry:options => calls.push(options.tab),WorkspaceHost:{open:page => calls.push(page)}};
   globals.window = globals;
   vm.runInNewContext(fs.readFileSync(require.resolve('../components/panels/chat-runtime-picker.js'),'utf8'),globals);
   globals.ChatRuntimePicker.create({querySelector:selector => selector === '#nchatRuntime' ? button

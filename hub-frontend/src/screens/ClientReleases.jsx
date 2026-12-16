@@ -102,6 +102,9 @@ export default function ClientReleases() {
   const [releases, setReleases] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [localizedNotes, setLocalizedNotes] = useState(() => new Map())
+  const [notesFailed, setNotesFailed] = useState(false)
+  const [notesRevision, setNotesRevision] = useState(0)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [confirmEnable, setConfirmEnable] = useState(null)   // Release awaiting enablement.
   const [toggling, setToggling] = useState('')
@@ -113,6 +116,9 @@ export default function ClientReleases() {
   const [attemptsError, setAttemptsError] = useState(null)
   const refreshAttempts = useRef(null)
   const [releaseFilter, setReleaseFilter] = useState('')
+  const [page, setPage] = useState(1)
+  const [attemptTotal, setAttemptTotal] = useState(0)
+  const [attemptLimit, setAttemptLimit] = useState(50)
   const [stateFilter, setStateFilter] = useState('all')
   const manage = can('client.update')
 
@@ -120,13 +126,8 @@ export default function ClientReleases() {
     setLoading(true)
     setError('')
     try {
-      const [data, localized] = await Promise.all([api.clientReleases(), api.clientReleaseNotes().catch(error => {
-        if (error.status === 404) return { notes: [] }; // Rolling upgrade: older Hub.
-        throw error;
-      })]);
-      const byVersion = new Map((localized.notes || []).map(row => [row.version + '/' + row.channel, row]));
-      setReleases((Array.isArray(data?.releases) ? data.releases : []).map(row => ({ ...row,
-        localizedNotes: byVersion.get(row.version + '/' + row.channel)?.locales })))
+      const data = await api.clientReleases()
+      setReleases(Array.isArray(data?.releases) ? data.releases : [])
     } catch (e) {
       setError(e.message || tx("版本列表没有加载出来"))
     }
@@ -137,9 +138,26 @@ export default function ClientReleases() {
 
   useEffect(() => {
     let active = true
+    setNotesFailed(false)
+    api.clientReleaseNotes().then(data => {
+      if (!active) return
+      const notes = Array.isArray(data?.notes) ? data.notes : []
+      setLocalizedNotes(new Map(notes.map(row => [row.version + '/' + row.channel, row.locales])))
+    }).catch(error => {
+      if (!active) return
+      setLocalizedNotes(new Map())
+      // Older Hubs have no localized release-notes endpoint.
+      setNotesFailed(error.status !== 404)
+    })
+    return () => { active = false }
+  }, [notesRevision])
+
+  useEffect(() => {
+    let active = true
     let pending = false
     setAttempts([])
     setCounts({})
+    setAttemptTotal(0)
     setAttemptsError(null)
 
     async function refresh() {
@@ -147,10 +165,13 @@ export default function ClientReleases() {
       pending = true
       setAttemptsLoading(true)
       try {
-        const data = await api.clientUpdateAttempts({ releaseId: releaseFilter, state: stateFilter })
+        const data = await api.clientUpdateAttempts({ releaseId: releaseFilter, state: stateFilter, page })
         if (active) {
           setAttempts(Array.isArray(data?.attempts) ? data.attempts : [])
           setCounts(data?.counts || {})
+          setAttemptTotal(data?.total ?? null)
+          setAttemptLimit(data?.limit || 50)
+          if (data?.page && data.page !== page) setPage(data.page)
           setAttemptsError(null)
         }
       } catch (error) {
@@ -169,7 +190,12 @@ export default function ClientReleases() {
       clearInterval(timer)
       refreshAttempts.current = null
     }
-  }, [releaseFilter, stateFilter])
+  }, [releaseFilter, stateFilter, page])
+
+  function refreshAfterReleaseChange() {
+    load()
+    setNotesRevision(revision => revision + 1)
+  }
 
   async function toggle(row, enabled) {
     setToggling(row.id)
@@ -177,7 +203,7 @@ export default function ClientReleases() {
       await api.setClientReleaseEnabled(row.id, enabled)
       toast(enabled ? tx("已启用 {0}（{1}）", [row.version, row.platform]) : tx("已停用 {0}（{1}）", [row.version, row.platform]))
       setConfirmEnable(null)
-      load()
+      refreshAfterReleaseChange()
     } catch (e) {
       toast(tx("操作失败：") + (e.message || tx("请稍后重试")))
     }
@@ -195,6 +221,10 @@ export default function ClientReleases() {
       </button>}
     </div>
 
+    {!loading && !error && releases.length > 0 && notesFailed && <div className="cr-error" role="status">
+      {tx('多语言更新内容暂时无法加载。')}{' '}
+      <button type="button" className="admin-text-action" onClick={() => setNotesRevision(revision => revision + 1)}>{tx('重试')}</button>
+    </div>}
     {loading ? <Loading /> : error ? <div className="cr-error">{error}</div> :
       releases.length ? <div className="cr-list" role="region" aria-label={tx("版本列表")}>
         <div className="cr-table-head" role="row">
@@ -217,7 +247,8 @@ export default function ClientReleases() {
               </span>
             </div>
             {[...new Set(group.rows.map(row => {
-              const content = row.localizedNotes?.[uiLocale] || row.localizedNotes?.['en-US'];
+              const locales = localizedNotes.get(row.version + '/' + row.channel)
+              const content = locales?.[uiLocale] || locales?.['en-US'];
               return content ? [content.summary, ...content.sections.flatMap(s =>
                 [s.title, ...s.items.map(i => '• ' + i.text)])].join('\n') : row.notes;
             }).filter(Boolean))].map(notes =>
@@ -267,7 +298,7 @@ export default function ClientReleases() {
         <p>{tx("点右上角「上传发布」，选择一个安装包，后台会自动解析、签名并登记。")}</p>
       </div>}
 
-    {uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} onDone={() => { setUploadOpen(false); load() }} />}
+    {uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} onDone={() => { setUploadOpen(false); refreshAfterReleaseChange() }} />}
     {confirmEnable && <Confirm
       title={tx("启用该版本？")}
       text={confirmEnable.platform === 'android'
@@ -285,15 +316,17 @@ export default function ClientReleases() {
       error={attemptsError}
       releaseFilter={releaseFilter}
       stateFilter={stateFilter}
-      onReleaseFilter={setReleaseFilter}
-      onStateFilter={setStateFilter}
+      page={page} total={attemptTotal} limit={attemptLimit} onPage={setPage}
+      onReleaseFilter={value => { setPage(1); setReleaseFilter(value) }}
+      onStateFilter={value => { setPage(1); setStateFilter(value) }}
       onRefresh={() => refreshAttempts.current?.()} />
   </section>
 }
 
 /* Show per-device update activity after release dispatch. */
 function AttemptsPanel({ releases, attempts, counts, loading, error = null,
-                         releaseFilter, stateFilter, onReleaseFilter, onStateFilter, onRefresh }) {
+                         releaseFilter, stateFilter, onReleaseFilter, onStateFilter, onRefresh,
+                         page = 1, total = attempts.length, limit = 50, onPage }) {
   const orderedCounts = ATTEMPT_STATE_ORDER
     .filter((s) => (counts[s] || 0) > 0)
     .map((s) => ({ state: s, n: counts[s], ...(ATTEMPT_STATE_META[s] || { label: s, tone: 'wait' }) }))
@@ -368,6 +401,13 @@ function AttemptsPanel({ releases, attempts, counts, loading, error = null,
       <b>{tx("还没有升级任务")}</b>
       <p>{tx("设备在检查更新时会收到启用的版本；也可以在设备详情里手动下发升级。")}</p>
     </div>}
+    {attempts.length > 0 && total != null && <footer className="list-pager">
+      <span>{tx("第 {0}–{1} 条，共 {2} 条", [(page - 1) * limit + 1, (page - 1) * limit + attempts.length, total])}</span>
+      {total > limit && <div>
+        <button type="button" disabled={page <= 1} onClick={() => onPage(page - 1)}>{tx("上一页")}</button>
+        <button type="button" disabled={page * limit >= total} onClick={() => onPage(page + 1)}>{tx("下一页")}</button>
+      </div>}
+    </footer>}
   </div>
 }
 
@@ -380,30 +420,39 @@ function UploadModal({ onClose, onDone }) {
   const [busy, setBusy] = useState(false)
   const controller = useRef(null)
   const [progress, setProgress] = useState({ loaded: 0, total: 0, sent: false })
-  useEffect(() => () => controller.current?.abort(), [])
+  useEffect(() => () => {
+    controller.current?.abort()
+    controller.current = null
+  }, [])
   const [error, setError] = useState('')
 
   async function submit() {
     const installer = installerRef.current && installerRef.current.files[0]
     if (!installer) { setError(tx("请选择安装包文件")); return }
     if (controller.current) return
-    controller.current = new AbortController()
+    const transfer = new AbortController()
+    controller.current = transfer
     setProgress({ loaded: 0, total: 0, sent: false })
     setBusy(true)
     setError('')
     try {
       const data = await api.uploadClientRelease(installer, {
         channel,
-        signal: controller.current.signal, onProgress: (loaded, total, sent) => setProgress({ loaded, total, sent }),
+        signal: transfer.signal, onProgress: (loaded, total, sent) => {
+          if (controller.current === transfer) setProgress({ loaded, total, sent })
+        },
       })
+      if (controller.current !== transfer) return
       const rel = data && data.release
       toast(data?.created === false ? tx("该安装包已登记，保留原有发布状态。") : rel
         ? tx("已上传 {0}（{1} / {2}），当前为停用状态，确认后请点「启用」", [rel.version, rel.platform, rel.arch])
         : tx("上传成功"))
       onDone()
     } catch (e) {
+      if (controller.current !== transfer) return
       setError(e.name === 'AbortError' ? tx("已取消上传") : e.message || tx("上传失败，请稍后重试"))
     }
+    if (controller.current !== transfer) return
     controller.current = null
     setBusy(false)
   }
@@ -411,17 +460,17 @@ function UploadModal({ onClose, onDone }) {
   return <Modal dirty={!busy && Boolean(channel || installerName)} title={tx("上传客户端发布")} icon="send" busy={busy} onClose={onClose}
     foot={dismiss => <>
       <button className="btn btn-ghost" disabled={busy && progress.sent} onClick={() => busy ? controller.current?.abort() : dismiss()}>
-        {busy ? tx("上传中，请勿关闭") : tx("取消")}
+        {busy ? tx("取消上传") : tx("取消")}
       </button>
       <button className="btn btn-primary" disabled={busy} onClick={submit}>
-        {busy ? tx("上传中，安装包较大请稍候…") : tx("上传")}
+        {busy ? (progress.sent ? tx("处理中…") : tx("上传中…")) : tx("上传")}
       </button>
     </>}>
     <div className="cr-upload">
       <p className="cr-upload-hint">{tx("只需上传安装包，后台自动解析版本与平台、签名并登记。新登记的安装包默认停用，确认后再启用。")}</p>
       <label className="cr-file-field">
         <span>{tx("发布通道")}</span>
-        <select value={channel} onChange={e => setChannel(e.target.value)} disabled={busy}>
+        <select className="f-in" value={channel} onChange={e => setChannel(e.target.value)} disabled={busy}>
           <option value="">{tx("使用当前环境默认通道")}</option>
           <option value="stable">{tx("正式渠道")}</option>
           <option value="beta">Beta</option>
@@ -431,19 +480,19 @@ function UploadModal({ onClose, onDone }) {
       <label className="cr-file-field">
         <span>{tx("安装包")}</span>
         <input ref={installerRef} type="file" disabled={busy} className="cr-file-native"
-          onChange={(e) => setInstallerName(e.target.files[0] ? e.target.files[0].name : '')} />
+          onChange={(e) => { setError(''); setInstallerName(e.target.files[0] ? e.target.files[0].name : '') }} />
         <span className="cr-file-row">
           <span className="cr-file-chip btn btn-ghost xs" aria-hidden="true">{tx("选择文件")}</span>
           <span className="cr-file-name">{installerName || tx("未选择任何文件")}</span>
         </span>
         <small>{tx("SoduWork-x.y.z-Setup.exe / .dmg / .deb / .rpm / .tar.gz / .AppImage")} / SoduWork-Mobile-x.y.z.apk</small>
       </label>
-      {busy && <div className="cr-upload-status">
+      {busy && <div className="cr-upload-status" role="status">
         <progress aria-label={tx("上传进度")} value={progress.total ? progress.loaded : undefined} max={progress.total || 1} />
         <span>{progress.sent ? tx("文件已传输，后台正在解析、签名并登记…") : progress.total
           ? `${Math.floor(progress.loaded / progress.total * 100)}% · ${progress.loaded.toLocaleString()} / ${progress.total.toLocaleString()} B` : tx("上传中…")}</span>
       </div>}
-      {error && <div className="cr-upload-error">{error}</div>}
+      {error && <div className="cr-upload-error" role="alert">{error}</div>}
     </div>
   </Modal>
 }

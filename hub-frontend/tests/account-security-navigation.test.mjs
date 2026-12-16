@@ -139,10 +139,34 @@ test('a confirmed asynchronous guard resumes only its requested navigation once'
   assert.equal(screen(), 'overview')
 })
 
-test('all 23 admin links share the rendered page title in every supported language', async t => {
+test('old work catalog bookmarks replace the current history entry with the overview', async t => {
+  const { screen, links, values, history } = await mount(t, { isSuper: true, hash: '#/work-catalog' })
+  assert.equal(links().some(link => link.props.href === '#/work-catalog'), false)
+  assert.equal(screen(), 'overview')
+  assert.equal(values.get('soduwork-hub-screen'), 'overview')
+  assert.equal(history.location.hash, '#/overview')
+  assert.equal(history.entries.length, 1)
+})
+
+test('restoring the retired catalog respects the first permitted page', async t => {
+  const { screen, values, history } = await mount(t, {
+    active: 'work-catalog', permissions: ['work.catalog.manage', 'user.manage'],
+  })
+  assert.equal(screen(), 'users')
+  assert.equal(history.location.hash, '#/users')
+  assert.equal(values.get('soduwork-hub-screen'), 'users')
+})
+
+test('the catalog permission alone does not grant access to another screen', async t => {
+  const { screen, links } = await mount(t, { hash: '#/work-catalog', permissions: ['work.catalog.manage'] })
+  assert.equal(links().length, 0)
+  assert.equal(screen(), undefined)
+})
+
+test('all 22 admin links share the rendered page title in every supported language', async t => {
   const { page, links, screen, history } = await mount(t, { isSuper: true, hash: '#/identity' })
   assert.equal(screen(), 'identity', 'the URL wins over the remembered overview')
-  assert.equal(links().length, 23)
+  assert.equal(links().length, 22)
   for (const locale of ['en-US', 'ja-JP', 'ko-KR', 'zh-CN']) {
     page.act(() => setLocale(locale))
     for (const href of links().map(link => link.props.href)) {
@@ -189,17 +213,41 @@ test('authentication keeps a shared link across password login and expiration', 
   const { page, history, screen, events, values } = await mount(t, { token: '', hash: '#/identity' })
   const login = () => page.nodes(node => node.type === 'Login')[0]
   assert.ok(login())
+  assert.equal(login().props.initialError, '')
   assert.equal(document.title, '登录 SoduWork 管理端')
   assert.equal(values.get('soduwork-hub-screen'), 'identity', 'remember the target before an IdP redirect')
   page.act(() => login().props.onLogin())
   await page.flush()
   assert.equal(screen(), 'identity')
   page.act(() => events.dispatchEvent(new Event('soduwork-hub-unauth')))
-  assert.ok(login())
+  assert.equal(login().props.initialError, '登录已失效，请重新登录')
   assert.equal(history.location.hash, '#/identity')
+  page.act(() => login().props.onLogin())
+  await page.flush()
+  assert.equal(screen(), 'identity')
+  page.act(() => events.dispatchEvent(new Event('soduwork-hub-unauth')))
   page.act(() => login().props.onBack())
   assert.ok(page.nodes(node => node.type === 'Landing').length)
   assert.equal(history.location.hash, '')
+  page.act(() => page.nodes(node => node.type === 'Landing')[0].props.onLogin())
+  assert.equal(login().props.initialError, '')
+})
+
+test('an expired stored session opens sign-in with a localized notice on reload', async t => {
+  const { page, history } = await mount(t, { hash: '#/identity', loadUser: async () => {
+    window.dispatchEvent(new Event('soduwork-hub-unauth'))
+    throw Error('Session expired')
+  } })
+  for (const [locale, notice] of [
+    ['en-US', 'Session expired, please sign in again'],
+    ['ja-JP', 'セッションの有効期限が切れました。もう一度ログインしてください。'],
+    ['ko-KR', '세션이 만료되었습니다. 다시 로그인해 주세요.'],
+  ]) {
+    setLocale(locale)
+    page.render({})
+    assert.equal(page.nodes(node => node.type === 'Login')[0].props.initialError, notice)
+  }
+  assert.equal(history.location.hash, '#/identity')
 })
 
 test('public download anchors still open the landing page', async t => {

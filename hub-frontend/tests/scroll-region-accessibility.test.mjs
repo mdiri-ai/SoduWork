@@ -43,7 +43,6 @@ async function mountScreen(t, name) {
     dependencies: {
       '../api.js': { api, can: () => true },
       './requirement-governance.js': requirementGovernance,
-      './FirstChatChecklist.jsx': 'FirstChatChecklist',
       './operations-copy.js': operationsCopy,
       './OperationsApprovalQueue.jsx': 'ApprovalQueue', './OperationsFailures.jsx': 'OperationsFailures',
       './PluginRunDialogs.jsx': { RunDrawer: 'RunDrawer' },
@@ -54,7 +53,6 @@ async function mountScreen(t, name) {
       '../viewport-height.js': { useViewportHeight: () => null },
       '../FilterControls.jsx': { FilterInput: 'FilterInput', FilterSelect: 'FilterSelect' },
       '../ListPager.jsx': 'ListPager',
-      './operations-copy.js': { operationsText: (value) => value },
       './operations-insights-charts.jsx': { UsageTrend: 'UsageTrend' },
       './overview.css': {}, './operations-insights.css': {}, './operations-center.css': {},
     },

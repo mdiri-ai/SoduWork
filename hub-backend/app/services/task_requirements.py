@@ -13,6 +13,7 @@ from .. import models
 
 KINDS = {"requirement", "bug", "ticket", "improvement", "other"}
 TRIAGE = {"intake", "clarifying", "ready"}
+PRIORITIES = {"low", "normal", "high", "critical"}
 EXTRA_KEYS = {"kind", "acceptanceCriteria", "triageStage", "archivedAt", "visibility",
               "automationScheduleId", "requirementVersion"}
 BUSINESS_KEYS = {"title", "note", "source", "priority", "tags", "requesterUserId",
@@ -20,11 +21,16 @@ BUSINESS_KEYS = {"title", "note", "source", "priority", "tags", "requesterUserId
 EXECUTION_REFERENCE_KEYS = {"requesterUserId", "projectId", "repoId"}
 
 
+def validate_priority(priority):
+    if not isinstance(priority, str) or priority not in PRIORITIES:
+        raise HTTPException(400, "优先级不正确")
+
+
 def is_review_submitter(task, client):
     """Only the assigned executor account, or an unassigned execution owner, submits work."""
     from . import task_access
     assignee = str(task.assignee_user_id or "")
-    return bool(client.user_ref and assignee == str(client.user_ref)) if assignee else task_access.is_owner(task, client)
+    return bool(client.user_ref and (assignee == str(client.user_ref) if assignee else task_access.is_owner(task, client)))
 
 
 def ensure_executable(task):
@@ -87,6 +93,7 @@ class _ListRead:
     grants: dict[str, list]
     repository_issues: dict
     reviewable: set[str] | None = None
+    claimed: set[str] | None = None
 
 
 async def source_access(session, client, task, *, prepared=None):
@@ -249,10 +256,17 @@ async def can_read_attachment(session, client, task, attachment):
 
 async def decorate(session, client, task, api, *, context=None, prepared=None, edit_facts=None):
     from . import task_access
+    review_ids = {key: api.pop(key) for key in ("reviewRequestId", "reviewArtifactId") if key in api}
     execution = await task_access.can_view(session, client, task)
     authority = await can_manage(session, client, task, context, prepared=prepared)
+    claimed = prepared.claimed if prepared is not None else None
     if "requirementEditBlocked" not in api:
         from . import requirement_edit_policy
+        if edit_facts is None and prepared is None:
+            edit_facts, has_claim = await requirement_edit_policy.response_facts(session, task)
+            # A claim still requires the full account, device and ownership checks below.
+            if not has_claim:
+                claimed = set()
         await requirement_edit_policy.decorate_many(session, [task], [api], facts=edit_facts)
     editable = authority and not api.get("requirementEditBlocked", False)
     content = public_content(task)
@@ -263,6 +277,7 @@ async def decorate(session, client, task, api, *, context=None, prepared=None, e
                    "visibility", "sharedOrgId", "automationScheduleId", "requirementStage", "requirementVersion", "migratedRequirements", "reviewedAt"}
         allowed.update({"maintenanceBlocked", "maintenanceBlockReason", "projectionPending"})
         allowed.update({"hasExecutionHistory", "requirementEditBlocked", "requirementEditBlockReason"})
+        allowed.update({"issueDeliveryAwaitingMerge", "issueDeliveryCompleted"})
         api = {key: value for key, value in api.items() if key in allowed}
         snapshots = list(task.legacy_requirements or [])
         visible = await readable_sources(session, client, task, prepared=prepared) if snapshots else []
@@ -315,10 +330,20 @@ async def decorate(session, client, task, api, *, context=None, prepared=None, e
         and client.user_ref and str(getattr(task, "created_by", "") or "") == str(client.user_ref)
         )
     )
+    if pending_review:
+        api.update(review_ids)
     from . import repository_issue_access, task_execution_claim
     api["canClaimExecution"] = execution and task_execution_claim.available(task, client, api)
-    return await repository_issue_access.decorate(session, client, task, api,
-        prepared=prepared.repository_issues if prepared is not None else None)
+    issues = prepared.repository_issues if prepared is not None else await repository_issue_access.projection(
+        session, client, [task])
+    if claimed is None:
+        claimed = await task_execution_claim.claimed_ids(session, client, [(task, api)])
+    api["claimedByMe"] = task.id in claimed
+    if task.origin in repository_issue_access.ISSUE_ORIGINS:
+        issue = issues.get(task.id)
+        api["claimedByMe"] = bool(api["claimedByMe"] and issue and issue["member"]
+                                  and issue["source"]["startedAt"] is None)
+    return await repository_issue_access.decorate(session, client, task, api, prepared=issues)
 
 
 async def apply(session, client, task, data, *, creating=False, preserve_title=False):
@@ -327,12 +352,16 @@ async def apply(session, client, task, data, *, creating=False, preserve_title=F
     edit_facts = None
     if not creating:
         from . import requirement_edit_policy
+        if {"title", "note", "description"}.intersection(data):
+            from . import conversation_content
+            if conversation_content.is_cloud_task(task):
+                raise HTTPException(409, "请在云端会话中管理会话内容")
         if requirement_edit_policy.DEFINITION_KEYS.intersection(data):
             edit_facts = await requirement_edit_policy.ensure_allowed(session, task)
         if {"actualStart", "actualEnd"}.intersection(data):
             requirement_edit_policy.preserve_manual_history(session, task, task.status, task.status)
-    if "priority" in data and data["priority"] not in {"low", "normal", "high", "critical"}:
-        raise HTTPException(400, "优先级不正确")
+    if "priority" in data:
+        validate_priority(data["priority"])
     if "title" in data:
         # Legacy PUT replay includes complete saved text, including undo after a
         # successful DELETE. Never shorten that text while acknowledging a save.
@@ -502,7 +531,9 @@ async def decorate_many(session, client, rows, apis):
     from . import requirement_review_access
     reviewable = await requirement_review_access.pending_task_ids(session, client.user_ref,
         [task.id for task, api in pairs if api.get("requirementStage") == "reviewing"])
-    prepared = _ListRead(context[0], scope, grants, repository_issues, reviewable)
+    from . import task_execution_claim
+    claimed = await task_execution_claim.claimed_ids(session, client, pairs, user=context[0])
+    prepared = _ListRead(context[0], scope, grants, repository_issues, reviewable, claimed)
     return [await decorate(session, client, task, api, context=context, prepared=prepared)
             for task, api in pairs]
 

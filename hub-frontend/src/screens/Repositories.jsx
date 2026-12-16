@@ -1,4 +1,5 @@
 import { catalogRows, catalogSearchView, scheduleCatalogSearch } from './repository-catalog-search.js'
+import { selectedRepositoryBranch } from './repository-branches.js'
 import { translateText as tx, localeMap, useLocale } from '../i18n.js'
 /*
  * Enterprise repository catalog exposes sync health, search, and project attachment. Each
@@ -25,12 +26,18 @@ function EmptyPanel({ icon, title, text }) {
 }
 
 const fmtTime = (ms) => {
-  if (!ms) return tx("从未同步")
   const d = new Date(ms)
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 const supportsIssues = (provider) => ['gitlab', 'github'].includes(String(provider || '').toLowerCase())
+
+function hasSyncAccount(source) {
+  const config = source.config || {}
+  // GitLab can still sync through an existing device credential binding.
+  return source.pullAccountSet || (String(source.type).toLowerCase() === 'gitlab' &&
+    Boolean(String(config.credentialClientId || config.credential_client_id || '').trim()))
+}
 
 const PROVIDER_META = localeMap(() => ({
   github: { mark: 'GH', label: 'GitHub', hint: '使用可读取仓库的 Personal Access Token；需要回写标签时还须有 Issue 写入权限。' },
@@ -59,7 +66,7 @@ export default function Repositories() {
 
   const sources = useMemo(() => (integrations || []).filter(
     (i) => supportsIssues(i.type) && i.enabled !== false), [integrations, uiLocale])
-  const missingAccounts = sources.filter((source) => !source.pullAccountSet).length
+  const configuredSources = sources.filter(hasSyncAccount)
 
   const catalog = useMemo(() => catalogRows(pages), [pages])
   const load = useCallback(async () => {
@@ -88,7 +95,9 @@ export default function Repositories() {
       }
       if (request !== loadRequest.current) return
       setPages(results)
-    } catch (e) { if (request === loadRequest.current) toast(tx("仓库目录没有加载：") + e.message) }
+    } catch (e) {
+      if (request === loadRequest.current) setCatalogError({ detail: e.message || String(e) })
+    }
     finally { if (request === loadRequest.current) setLoading(false) }
   }, [manage])
   useEffect(() => {
@@ -155,8 +164,13 @@ export default function Repositories() {
     for (const row of catalog) by[row.provider] = (by[row.provider] || 0) + 1
     return by
   }, [catalog])
+  const emptyHint = !manage ? tx('请联系管理员同步仓库目录。')
+    : syncing ? tx('等待同步结果')
+    : !configuredSources.length ? tx('请先在上方代码源卡片保存拉取账号。')
+    : configuredSources.some(source => !source.repositorySyncAt) ? tx('点击已配置代码源上的「立即同步」。')
+    : configuredSources.some(source => source.repositorySyncOk === false) ? tx('请查看失败原因，处理后重试同步。')
+    : tx('请确认拉取账号有权访问要同步的仓库。')
   return <section className="pg-work-panel rc-page">
-    {manage && missingAccounts > 0 && <div className="hintline">{tx("{0} 个代码源尚未配置固定拉取账号。", [missingAccounts])}</div>}
     {manage && integrations !== null && <div className="rc-sources">
       {sources.length ? sources.map((s) => <SourceCard key={s.id} source={s}
         syncing={syncing === s.id} anySyncing={!!syncing} stage={syncStage}
@@ -167,8 +181,9 @@ export default function Repositories() {
     </div>}
 
     {!loading && catalogError && <div className="rc-source-err" role="alert">
-      <strong>{catalogError.retained ? tx("仓库目录读取失败，暂时保留已有目录。") : tx("部分仓库目录读取失败，以下代码源暂未显示。")}</strong>
-      <ul>{catalogError.failures.map((failure) => <li key={failure.id}>{failure.name}{'：'}{failure.detail}</li>)}</ul>
+      <strong>{catalogError.detail ? tx("仓库目录没有加载：") + catalogError.detail
+        : catalogError.retained ? tx("仓库目录读取失败，暂时保留已有目录。") : tx("部分仓库目录读取失败，以下代码源暂未显示。")}</strong>
+      {catalogError.failures && <ul>{catalogError.failures.map((failure) => <li key={failure.id}>{failure.name}{'：'}{failure.detail}</li>)}</ul>}
       <button className="btn btn-ghost btn-sm" onClick={load}>{tx("重新加载")}</button>
     </div>}
 
@@ -200,14 +215,14 @@ export default function Repositories() {
           {can('task.dispatch') && <button className="admin-text-action" onClick={() => setMapping(row)}>{tx("挂进项目")}</button>}
         </span>
       </div>)}
-    </div> : !search.failures.length && (sources.length > 0 || catalog.length > 0 || !manage) ? <EmptyPanel icon="box" title={catalog.length ? tx("没有匹配的仓库") : tx("目录里还没有仓库")}
-      text={catalog.length ? tx("换个关键词试试。") : manage ? tx("请查看上方各代码源的同步状态。") : tx("请联系管理员同步仓库目录。")} /> : null}
+    </div> : !catalogError && !search.failures.length && (sources.length > 0 || catalog.length > 0 || !manage) ? <EmptyPanel icon="box" title={catalog.length ? tx("没有匹配的仓库") : tx("目录里还没有仓库")}
+      text={catalog.length ? tx("换个关键词试试。") : emptyHint} /> : null}
 
     {manage && issueSettings && <RepositoryIssueSync key={issueSettings.id} row={issueSettings}
       onClose={() => setIssueSettings(null)}
       onUpdated={(value) => setPages(current => current.map(page => ({ ...page, items: page.items.map(row =>
         row.id === issueSettings.id ? { ...row, issueSync: value } : row) })))} />}
-    {mapping && <MapToProjectModal row={mapping} onClose={() => setMapping(null)}
+    {mapping && <MapToProjectModal key={mapping.id} row={mapping} onClose={() => setMapping(null)}
       onDone={() => { setMapping(null); toast(tx("已挂进项目，可在「项目与仓库」里继续配置流程")) }} />}
   </section>
 }
@@ -247,9 +262,12 @@ function SourceCard({ source: s, syncing, anySyncing, stage, syncError, onSync, 
   const [saving, setSaving] = useState(false)
   const manage = can('integration.manage')
   const busy = saving || !!probe?.busy
-  const bad = s.repositorySyncOk === false
-  const lastStatus = bad ? tx("同步失败") : !s.repositorySyncAt ? tx("待同步")
-    : s.repositorySyncCount === 0 ? tx("未发现仓库") : tx("同步成功")
+  const canSync = hasSyncAccount(s)
+  const bad = !syncing && canSync && s.repositorySyncOk === false
+  const showLastSync = !syncing && canSync && !!s.repositorySyncAt
+  const lastStatus = syncing ? tx('同步中…') : !canSync ? tx('未配置拉取账号')
+    : bad ? tx('同步失败') : !showLastSync ? tx('尚未同步')
+    : s.repositorySyncCount === 0 ? tx('未发现仓库') : tx('同步成功')
   const scopeId = useId()
   const scope = tx("同步此代码源中拉取账号可访问的仓库，可能需要几分钟。已有项目映射保持不变。")
   const base = (s.config || {}).base_url || ''
@@ -308,12 +326,12 @@ function SourceCard({ source: s, syncing, anySyncing, stage, syncError, onSync, 
       <span className={'rc-mark lg rc-pv-' + String(s.type).toLowerCase()}>{meta.mark}</span>
       <div className="rc-source-id">
         <b>{s.name}</b>
-        <small>{base || meta.label}</small>
+        <small title={base || meta.label}>{base || meta.label}</small>
       </div>
       <div className="rc-source-nums">
-        <div><b>{s.repositorySyncCount || 0}</b><span>{tx("仓库")}</span></div>
-        <div><b className={bad ? 'bad' : 'ok'}><i />{lastStatus}</b>
-          <span>{fmtTime(s.repositorySyncAt)}</span></div>
+        {showLastSync && !bad && s.repositorySyncCount > 0 && <div><b>{s.repositorySyncCount}</b><span>{tx('仓库')}</span></div>}
+        <div><b className={bad ? 'bad' : showLastSync ? 'ok' : undefined}><i />{lastStatus}</b>
+          {showLastSync && <span>{fmtTime(s.repositorySyncAt)}</span>}</div>
       </div>
       {manage && <div className="rc-source-act">
         <button className={'rc-acct' + (s.pullAccountSet ? ' set' : '') + (open ? ' open' : '')}
@@ -323,14 +341,14 @@ function SourceCard({ source: s, syncing, anySyncing, stage, syncError, onSync, 
           <Icon name="key" />{s.pullAccountSet ? (s.pullAccountUser || tx("已配置")) : tx("配拉取账号")}
           <Icon name="chevron" />
         </button>
-        <button className="btn btn-ghost btn-sm" disabled={anySyncing} onClick={onSync} title={scope} aria-describedby={scopeId}>
-          <Icon name="refresh" />{syncing ? tx("同步中…") : tx("立即同步")}</button>
+        {canSync && <button className="btn btn-ghost btn-sm" disabled={anySyncing} onClick={onSync} title={scope} aria-describedby={scopeId}>
+          <Icon name="refresh" />{tx("立即同步")}</button>}
       </div>}
     </div>
-    {manage && <p className="rc-sync-scope" id={scopeId}>{scope}</p>}
+    {manage && canSync && <p className="rc-sync-scope" id={scopeId}>{scope}</p>}
     {syncing && <SyncProgress stage={stage} />}
     {syncError && syncError !== s.repositorySyncError && <p className="rc-sync-scope" role="status">{tx("本次同步请求：{0}", [syncError])}</p>}
-    {bad && !syncing && <div className="rc-source-err" role="alert">{s.repositorySyncError || tx("上次同步失败")}</div>}
+    {bad && <div className="rc-source-err" role="alert">{s.repositorySyncError || tx("上次同步失败")}</div>}
     {manage && open && <div className="rc-source-cfg">
       <label className="pg-field"><span>{tx("拉取账号用户名")}</span>
         <input className="f-in" value={user} disabled={busy} onChange={(e) => edit(setUser, e.target.value)} placeholder={tx("例如 gengyong.hu")} /></label>
@@ -361,28 +379,37 @@ function MapToProjectModal({ row, onClose, onDone }) {
   const uiLocale = useLocale();
   const [projects, setProjects] = useState([])
   const [pid, setPid] = useState('')
-  const [branches, setBranches] = useState([row.defaultBranch || 'main'])
+  const [branches, setBranches] = useState(null)
+  const [branchError, setBranchError] = useState('')
   const [form, setForm] = useState({
     name: row.displayName || row.fullName, kind: 'other',
     branch: row.defaultBranch || 'main', mergeBranch: row.defaultBranch || 'main', localDir: '',
   })
   const [busy, setBusy] = useState(false)
   useEffect(() => {
+    let active = true
     api.projects().then((items) => {
+      if (!active) return
       setProjects(items || [])
       if ((items || [])[0]) setPid(items[0].id)
-    }).catch((e) => toast(tx("项目列表没有加载：") + e.message))
+    }).catch((e) => { if (active) toast(tx("项目列表没有加载：") + e.message) })
     api.repositoryBranches(row.id)
-      .then((r) => { if ((r.items || []).length) setBranches(r.items) })
-      .catch(() => {})   // Fall back to the default branch if branch lookup is unavailable.
-  }, [row.id])
+      .then((r) => { if (active) setBranches(r.items || []) })
+      .catch((e) => {
+        if (!active) return
+        setBranches([row.defaultBranch || 'main'])
+        setBranchError(e.message || String(e))
+      })
+    return () => { active = false }
+  }, [row.id, row.defaultBranch])
 
+  const branch = selectedRepositoryBranch(branches, form.branch)
+  const mergeBranch = selectedRepositoryBranch(branches, form.mergeBranch)
   async function save() {
-    if (!pid) return toast(tx("请选择项目"))
-    if (!form.branch.trim()) return toast(tx("请选择工作分支"))
+    if (busy || !pid || !branch || !mergeBranch) return
     setBusy(true)
     try {
-      await api.addRepoFromCatalog(pid, { catalogId: row.id, ...form })
+      await api.addRepoFromCatalog(pid, { catalogId: row.id, ...form, branch, mergeBranch })
       onDone()
     } catch (e) { toast(tx("没挂上：") + e.message) } finally { setBusy(false) }
   }
@@ -390,7 +417,7 @@ function MapToProjectModal({ row, onClose, onDone }) {
   return <Modal scope="project-governance" title={tx("挂进项目：") + (row.displayName || row.fullName)} draft={[pid === projects[0]?.id ? '' : pid, form]} busy={busy} onClose={onClose} footer={dismiss =>
     <>
       <button className="btn btn-ghost" disabled={busy} onClick={dismiss}>{tx("取消")}</button>
-      <button className="btn btn-primary" disabled={busy} onClick={save}>{busy ? tx("正在挂载…") : tx("挂进项目")}</button>
+      <button className="btn btn-primary" disabled={busy || !pid || !branch || !mergeBranch} onClick={save}>{busy ? tx("正在挂载…") : tx("挂进项目")}</button>
     </>
   }>
     <div className="rc-map-grid">
@@ -398,13 +425,15 @@ function MapToProjectModal({ row, onClose, onDone }) {
           {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </SelectMenu></label>
       <label>{tx("在项目里叫什么")}<input className="f-in" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
-      <label>{tx("工作分支（执行时从这里拉）")}<SelectMenu className="f-sel" value={form.branch} onChange={(e) => setForm({ ...form, branch: e.target.value, mergeBranch: form.mergeBranch === form.branch ? e.target.value : form.mergeBranch })}>
-          {branches.map((b) => <option key={b} value={b}>{b}</option>)}
+      <label>{tx("工作分支（执行时从这里拉）")}<SelectMenu className="f-sel" value={branch} disabled={!branches?.length || busy} onChange={(e) => setForm({ ...form, branch: e.target.value, mergeBranch: mergeBranch === branch ? e.target.value : mergeBranch })}>
+          {branches?.map((b) => <option key={b} value={b}>{b}</option>)}
         </SelectMenu></label>
-      <label>{tx("合并目标分支（交付判定）")}<SelectMenu className="f-sel" value={form.mergeBranch} onChange={(e) => setForm({ ...form, mergeBranch: e.target.value })}>
-          {branches.map((b) => <option key={b} value={b}>{b}</option>)}
+      <label>{tx("合并目标分支（交付判定）")}<SelectMenu className="f-sel" value={mergeBranch} disabled={!branches?.length || busy} onChange={(e) => setForm({ ...form, mergeBranch: e.target.value })}>
+          {branches?.map((b) => <option key={b} value={b}>{b}</option>)}
         </SelectMenu></label>
     </div>
+    {branchError ? <p className="rc-map-note" role="alert">{tx("分支列表暂不可用，可继续使用默认分支：")}{branchError}</p>
+      : branches?.length === 0 && <p className="rc-map-note" role="status">{tx("远端仓库暂无分支。创建分支后再挂进项目。")}</p>}
     <p className="rc-map-note">{tx("挂载只是登记映射，不会立即拉代码；安排执行时执行机才按需 clone。")}</p>
   </Modal>
 }

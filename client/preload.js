@@ -42,9 +42,11 @@ const conversationSession = {
     ipcRenderer.on('models-changed', handler);
     return () => ipcRenderer.removeListener('models-changed', handler);
   },
-  runtimeModels: (adapterId) => ipcRenderer.invoke('pi-session-runtime-models', String(adapterId || '')),
+  runtimeModels: (adapterId, ref, ensureCompatible = false, model) => ipcRenderer.invoke('pi-session-runtime-models', String(adapterId || ''), ref, ensureCompatible === true, model),
   capabilities: (options) => timedPageInvoke('conversation-capabilities', options || {}),
+  localSkillPreview: (name, sourceKey) => timedPageInvoke('conversation-local-skill-preview', name, sourceKey),
   localRequirementParse: params => ipcRenderer.invoke('pi-session-local-requirement-parse', params || {}),
+  localUsage: days => ipcRenderer.invoke('pi-session-local-usage', days),
   pathForFile: (file) => {
     try { return webUtils.getPathForFile(file); } catch (error) { return ''; }
   },
@@ -59,15 +61,33 @@ const conversationSession = {
   restoreHistory: (id) => ipcRenderer.invoke('pi-session-history-restore', String(id || '')),
   deleteHistory: (id, options) => ipcRenderer.invoke('pi-session-history-delete', String(id || ''), options || null),
   permanentDeleteHistory: (id) => ipcRenderer.invoke('pi-session-history-permanent-delete', String(id || '')),
+  // Conversation branching reuses the account conversation on the Hub; the
+  // branch request id is generated in the main process, never by the page.
+  branch: (sessionId, options) => ipcRenderer.invoke('pi-session-conversation-branch', String(sessionId || ''), options || null),
   memory: Object.assign(
     Object.fromEntries(['preview', 'cancel', 'confirm', 'list', 'get', 'options', 'update', 'archive', 'restore', 'delete']
       .map(name => [name, (...args) => ipcRenderer.invoke('session-memory-' + name, ...args)])),
     { dimensions: Object.fromEntries(['list', 'get', 'create', 'update', 'archive', 'restore', 'delete', 'context']
       .map(name => [name, (...args) => ipcRenderer.invoke('memory-dimension-' + name, ...args)])) }
   ),
+  connectorDraft: (ref, target, revision) => ipcRenderer.invoke('pi-session-connector-draft', ref, target, revision),
   recentPluginDraft: () => ipcRenderer.invoke('pi-session-recent-plugin-draft'),
-  pluginDraft: (ref, target) => ipcRenderer.invoke('pi-session-plugin-draft', ref, target),
+  pluginDraft: (ref, target, revision) => ipcRenderer.invoke('pi-session-plugin-draft', ref, target, revision),
   open: (opts) => ipcRenderer.invoke('pi-session-open', opts || {}),
+  startFirstSend: input => ipcRenderer.invoke('pi-first-send-start', input),
+  waitFirstSend: id => ipcRenderer.invoke('pi-first-send-wait', id),
+  attachFirstSend: (id, attemptId) => ipcRenderer.invoke('pi-first-send-attach', id, attemptId),
+  discardFirstSend: (id, attemptId) => ipcRenderer.invoke('pi-first-send-discard', id, attemptId),
+  firstSends: () => ipcRenderer.invoke('pi-first-send-list'),
+  firstSendAssociations: () => ipcRenderer.invoke('pi-first-send-associations'),
+  ackFirstSendAssociations: (id, sessionId) => ipcRenderer.invoke('pi-first-send-ack-associations', id, sessionId),
+  retryFirstSendInPlace: (id, attemptId, ref, text, files, options) =>
+    ipcRenderer.invoke('pi-first-send-retry-in-place', id, attemptId, ref, text, files, options),
+  onFirstSendsChanged(fn) {
+    const listener = () => fn();
+    ipcRenderer.on('pi-first-send-changed', listener);
+    return () => ipcRenderer.removeListener('pi-first-send-changed', listener);
+  },
   // Automation openings retain the current main-process identity so a local
   // personal-plugin lock is verified before the first ordinary-chat turn.
   openAutomation: (opts) => ipcRenderer.invoke('pi-session-automation-open', opts || {}),
@@ -88,17 +108,21 @@ const conversationSession = {
   updateQueue: (ref, id, action, value) => ipcRenderer.invoke('pi-session-queue-update', ref, id, action, value),
   selectAgent: (ref, agentId, selection) => ipcRenderer.invoke('pi-session-select-agent', ref, agentId, selection),
   conversationRuntimes: (ref, options) => ipcRenderer.invoke('pi-session-conversation-runtimes', ref, options || {}),
-  selectModel: (ref, name) => ipcRenderer.invoke('pi-session-select-model', ref, name),
+  selectModel: (ref, name, providerId) => ipcRenderer.invoke('pi-session-select-model', ref, name, providerId),
   setThinking: (ref, value) => ipcRenderer.invoke('pi-session-set-thinking', ref,
     typeof value === 'string' ? value : Boolean(value)),
+  manageGrants: (ref, adapterId, revision, key) => ipcRenderer.invoke('pi-session-grants', ref, adapterId, revision, key),
   setAccessMode: (ref, mode, expectedRevision, options) => ipcRenderer.invoke('pi-session-set-access-mode', ref, mode, expectedRevision, options || {}),
   snapshot: (ref, options) => ipcRenderer.invoke('pi-session-snapshot', ref, options || {}),
-  outputs: (ref) => ipcRenderer.invoke('pi-session-outputs', ref),
+  outputs: (ref, options) => ipcRenderer.invoke('pi-session-outputs', ref, options),
   artifactAction: (ref, artifactId, action) =>
     ipcRenderer.invoke('pi-session-artifact-action', ref, artifactId, action),
+  prepareMateOutput: (ref, id, expected) => ipcRenderer.invoke('mate-message-prepare-output', ref, id, expected),
+  checkMateOutput: (ref, id, expected) => ipcRenderer.invoke('mate-message-prepare-output', ref, id, { ...expected, checkOnly: true }),
   pickShareFolder: () => ipcRenderer.invoke('mate-message-pick-folder'),
   attachmentImage: (ref, token, mode) =>
     ipcRenderer.invoke('pi-session-attachment-image', ref, token || '', mode || 'full'),
+  openInputAttachment: (ref, token) => ipcRenderer.invoke('pi-session-open-input-attachment', ref, token),
   copyImage: (pngData) => ipcRenderer.invoke('conversation-copy-image', pngData),
   copyAttachmentImage: (ref, token, pngData) =>
     ipcRenderer.invoke('pi-session-copy-attachment-image', ref, token || '', pngData),
@@ -110,6 +134,7 @@ const conversationSession = {
   toolDetail: (ref, id) => ipcRenderer.invoke('pi-session-tool-detail', ref, id),
   writeOutput: (ref, p, text) => ipcRenderer.invoke('pi-session-write-output', ref, p, text),
   readOutputBinary: (ref, p) => ipcRenderer.invoke('pi-session-read-output-binary', ref, p),
+  requirementDeliveryReceipts: (ref, taskId) => ipcRenderer.invoke('requirement-delivery-receipts', ref, taskId),
   inspectDelivery: (ref, ids) => ipcRenderer.invoke('conversation-delivery-inspect', ref, ids),
   prepareDelivery: (ref, ids) => ipcRenderer.invoke('conversation-delivery-prepare', ref, ids),
   openDeliveryArchive: (ref, ids, options) => ipcRenderer.invoke('conversation-delivery-open-archive', ref, ids, options)
@@ -128,6 +153,8 @@ const conversationSession = {
   pickCwd: (options) => ipcRenderer.invoke('pi-session-pick-cwd', options || {}),
   openWorkdir: () => ipcRenderer.invoke('pi-session-open-workdir'),
   openSessionWorkdir: (ref) => ipcRenderer.invoke('pi-session-open-session-workdir', ref),
+  newChatWorkdir: (ref) => ipcRenderer.invoke('pi-session-open-session-workdir', ref, 'new-chat'),
+  settledHistoryCopy: (ref) => ipcRenderer.invoke('pi-session-open-session-workdir', ref, 'settled-history'),
   setMode: (m) => ipcRenderer.invoke('pi-session-mode', m),
   // Return a stop receipt so the renderer can enter a pending state once and
   // wait for the main process to acknowledge the request.  The main process
@@ -256,6 +283,8 @@ const workPreviewAppHost = {
  */
 let overlayShapeRevision = 0;
 let lastOverlayShapeRects = null;
+let lastOverlayVisualRects;
+let lastOverlayPetPriorityRects = [];
 let pendingOverlayBlur = false;
 let deliveredOverlayBlurRevision = -1;
 const overlayBlurConsumers = new Set();
@@ -293,16 +322,21 @@ function observeOverlayShapeState(info) {
      * revision query returns. Main correctly rejects that revision-zero packet;
      * replay the cached geometry once the current main-process revision is known.
      */
-    ipcRenderer.send('window-set-overlay-shape', lastOverlayShapeRects, overlayShapeRevision);
+    ipcRenderer.send('window-set-overlay-shape', lastOverlayShapeRects, overlayShapeRevision, lastOverlayVisualRects, lastOverlayPetPriorityRects);
   }
   return info;
 }
 
-function sendOverlayShape(rects) {
+function sendOverlayShape(rects, visualRects, petPriorityRects = []) {
   lastOverlayShapeRects = Array.isArray(rects)
     ? rects.map(rect => rect && typeof rect === 'object' ? { ...rect } : rect)
     : rects;
-  ipcRenderer.send('window-set-overlay-shape', lastOverlayShapeRects, overlayShapeRevision);
+  lastOverlayVisualRects = Array.isArray(visualRects)
+    ? visualRects.map(rect => rect && typeof rect === 'object' ? { ...rect } : rect)
+    : undefined;
+  lastOverlayPetPriorityRects = Array.isArray(petPriorityRects)
+    ? petPriorityRects.map(rect => rect && typeof rect === 'object' ? { ...rect } : rect) : [];
+  ipcRenderer.send('window-set-overlay-shape', lastOverlayShapeRects, overlayShapeRevision, lastOverlayVisualRects, lastOverlayPetPriorityRects);
 }
 
 ipcRenderer.on('overlay-window-blur', (_event, revision) => {
@@ -320,7 +354,11 @@ const soduWorkBridge = {
   },
   automationPreflight: payload => ipcRenderer.invoke('automation-preflight', payload || {}),
   automationConversationsWake: payload => ipcRenderer.invoke('automation-conversations-wake', payload || {}),
-  platformConnections: Object.fromEntries(['status','refresh','prepare','connect','cancel','disconnect','openAuth'].map(action => [action, (provider, payload) => ipcRenderer.invoke('platform-connection-' + action, provider, payload || {})])),
+  platformConnections: Object.fromEntries(['status','refresh','prepare','connect','cancel','disconnect','openAuth',
+    'list','create','update','discard'].map(action =>
+    [action, (provider, payload) => ipcRenderer.invoke('platform-connection-' + action, provider, payload || {})])),
+  connectorSecrets: Object.fromEntries(['open', 'read', 'cancel', 'reopen'].map(action =>
+    [action, payload => ipcRenderer.invoke('connector-secrets-' + action, payload)])),
   closeWindow: () => ipcRenderer.send('window-close'),
   minimizeWindow: () => ipcRenderer.send('window-minimize'),
   setAlwaysOnTop: (flag) => ipcRenderer.send('window-set-always-on-top', flag),
@@ -329,6 +367,11 @@ const soduWorkBridge = {
   setOverlayShape: sendOverlayShape,
   setOverlayDragging: (dragging) => ipcRenderer.send('window-set-overlay-dragging', !!dragging),
   getOverlayShape: () => Promise.resolve(ipcRenderer.invoke('window-get-overlay-shape')).then(observeOverlayShapeState),
+  onOverlayDisplaysChanged: callback => {
+    const handler = (_event, info) => { try { callback(info); } catch (_) { /* Listener isolation. */ } };
+    ipcRenderer.on('overlay-displays-changed', handler);
+    return () => ipcRenderer.removeListener('overlay-displays-changed', handler);
+  },
   getWindowBounds: () => ipcRenderer.invoke('window-get-bounds'),
   getScreenSize: () => ipcRenderer.invoke('screen-get-size'),
 
@@ -356,6 +399,7 @@ const soduWorkBridge = {
   deviceAuthMigrateLegacy: payload => timedPageInvoke('device-auth-migrate-legacy', payload),
   clientDomainRead: (domain, scope, fresh) => timedPageInvoke('client-domain-read', domain, scope, fresh === true),
   clientDomainInvalidate: (domain, scope) => ipcRenderer.invoke('client-domain-invalidate', domain, scope),
+  clientDomainRecoverModels: scope => ipcRenderer.invoke('client-domain-invalidate', 'models', scope, { recoverFailure: true }),
   onClientDomainChanged: callback => {
     const handler = (_event, value) => callback(value);
     ipcRenderer.on('client-domain-changed', handler);
@@ -381,6 +425,7 @@ const soduWorkBridge = {
   },
   /* Keep cloud-computer credentials in the main process; expose sanitized connection state only. */
   cloudComputer: {
+    recover: (args) => ipcRenderer.invoke('cloud-computer-recover', args || {}),
     get: (scope) => ipcRenderer.invoke('cloud-computer-get', scope || {}),
     status: (scope) => ipcRenderer.invoke('cloud-computer-status', scope || {}),
     save: (input) => ipcRenderer.invoke('cloud-computer-save', input || {}),
@@ -451,7 +496,7 @@ const soduWorkBridge = {
     update: (id, options) => ipcRenderer.invoke('app-settings-update', id || '', options || {}),
   },
   localModels: {
-    get: () => ipcRenderer.invoke('local-models-get'),
+    get: historyChoice => ipcRenderer.invoke('local-models-get', historyChoice),
     save: input => ipcRenderer.invoke('local-models-save', input || {}),
     test: (providerId, modelName) => ipcRenderer.invoke('local-models-test', String(providerId || ''), String(modelName || '')),
     checkCapabilities: input => ipcRenderer.invoke('local-models-capabilities-check', input || {}),
@@ -476,8 +521,11 @@ const soduWorkBridge = {
   personalPlugins: {
     debug: (ref, options) => ipcRenderer.invoke('personal-plugin-debug', ref || '', options || {}),
     choosePackage: () => ipcRenderer.invoke('personal-plugin-choose-package'),
+    editMedia: (id, version) => ipcRenderer.invoke('personal-plugin-edit-media', id, version),
     list: (options) => timedPageInvoke('personal-plugin-list', options || {}),
     get: (pluginId) => ipcRenderer.invoke('personal-plugin-get', pluginId || ''),
+    connectionDraft: (pluginId, checksum, name) =>
+      ipcRenderer.invoke('personal-plugin-connection-draft', pluginId, checksum, name),
     preflight: (body) => ipcRenderer.invoke('personal-plugin-preflight', body || {}),
     preflightArchive: (name, content) =>
       ipcRenderer.invoke('personal-plugin-preflight-archive', name || '', content || ''),
@@ -495,6 +543,7 @@ const soduWorkBridge = {
     exportToFile: (pluginId) => ipcRenderer.invoke('personal-plugin-export', pluginId || ''),
     exportDraft: (pluginId) => ipcRenderer.invoke('personal-plugin-export', pluginId || ''),
     publisherIdentity: () => ipcRenderer.invoke('personal-plugin-publisher-identity'),
+    publishArchive: (pluginId, options) => ipcRenderer.invoke('personal-plugin-publish-archive', pluginId, options),
     signPayload: (payload) => ipcRenderer.invoke('personal-plugin-sign', payload || {}),
   },
 
@@ -517,6 +566,13 @@ const soduWorkBridge = {
   /* Open library bytes retrieved by the renderer through authenticated requests. */
   openLibraryExternally: (payload) => ipcRenderer.invoke('library-open-external', payload || {}),
   revealLibraryItem: (payload) => ipcRenderer.invoke('library-reveal', payload || {}),
+  downloadLibraryRemote: (payload) => ipcRenderer.invoke('library-download-remote', payload || {}),
+  onLibraryDownloadProgress: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('library-download-progress', handler);
+    return () => ipcRenderer.removeListener('library-download-progress', handler);
+  },
+  revealLibraryDownload: (payload) => ipcRenderer.invoke('library-download-reveal', payload || {}),
   localLibrary: {
     context: (payload) => ipcRenderer.invoke('library-local-context', payload || {}),
     call: (action, payload) => ipcRenderer.invoke('library-local-call', action, payload || {}),
@@ -541,8 +597,8 @@ const soduWorkBridge = {
   reportTheme: (snapshot) => ipcRenderer.send('client-theme', snapshot),
   accessPreferences: {
     get: () => timedPageInvoke('access-preferences-get'),
-    set: (mode, revision) => ipcRenderer.invoke('access-preferences-set', { mode, revision }),
-    remember: mode => ipcRenderer.invoke('access-preferences-remember', { mode }),
+    set: (mode, revision, anchor) => ipcRenderer.invoke('access-preferences-set', { mode, revision,
+      ...(process.platform === 'linux' && anchor ? { anchor } : {}) }),
     onChange: callback => {
       const listener = (_event, value) => callback(value);
       ipcRenderer.on('access-preferences-changed', listener);
@@ -565,6 +621,13 @@ const soduWorkBridge = {
    * runtime access and credentials and batch event publication.
    */
   conversationSession,
+  deviceDirect: {
+    publishSidebarOrder: input => ipcRenderer.invoke('device-direct-sidebar-order', input),
+    ...Object.fromEntries(['status', 'listen', 'stop', 'offer', 'connect', 'peers', 'disconnect', 'history']
+      .map(action => [action, input => ipcRenderer.invoke('device-direct-' + action, input || {})])),
+    migration: Object.fromEntries(['preview', 'start', 'status', 'resume', 'cancel']
+      .map(action => [action, input => ipcRenderer.invoke('device-migration-' + action, input || {})])),
+  },
   workPreviewAppHost,
   fileTypeIcon: (type) => ipcRenderer.invoke('file-type-icon', type),
   piSession: conversationSession,
@@ -582,6 +645,7 @@ const soduWorkBridge = {
    * excluding the sender to avoid echoes.
    */
   broadcast: (kind, payload) => ipcRenderer.send('soduwork-work-broadcast', String(kind || ''), payload || null),
+  presentNotification: packet => ipcRenderer.invoke('notification-present', packet),
   onBroadcast: (cb) => ipcRenderer.on('soduwork-work-broadcast', (_e, kind, payload) => {
     try { cb(kind, payload); } catch (e) { /* Contain callback exceptions. */ }
   }),

@@ -1,5 +1,6 @@
 // Capability policy and submission attribution copy.
 export default {
+  "已完成包结构、SKILL.md 和路径安全检查。相同版本保持原开放状态，新建或更新的 Skill 需由管理员开放。": "Package structure, SKILL.md and path safety checks passed. Identical versions keep their current access. An administrator must enable new or updated Skills.",
   "无法预览开放策略：": "Could not preview the access policy: ",
   "开放策略变更预览": "Review access policy changes",
   "确认保存": "Confirm and save",
@@ -42,6 +43,7 @@ export default {
   "目标 Runner 也必须安装同名 Skill；建议导入公司能力库固化版本": "The target Runner must have the same Skill installed. Import it into the company catalog to pin its version.",
   "需执行机同名能力": "Matching Skill required on Runner",
   "有环境要求": "Environment requirements",
+  "技能包内容指纹，客户端 v 徽章与其前 12 位一致即同一份": "Package content fingerprint. The client v badge matches its first 12 characters.",
   "员工个人 Skill": "Employee personal Skills",
   "仅本人可用；管理员可据此发现值得沉淀的工作方法": "For personal use only; admins can identify methods worth sharing",
   "员工个人 Skill 列表，可滚动": "Employee personal Skill list, scrollable",
@@ -57,6 +59,7 @@ export default {
 }
 
 export const ja = {
+  "已完成包结构、SKILL.md 和路径安全检查。相同版本保持原开放状态，新建或更新的 Skill 需由管理员开放。": "パッケージ構成、SKILL.md、パスの安全性を確認しました。同じバージョンは現在の公開状態を維持します。新規または更新した Skill は管理者による公開が必要です。",
   "无法预览开放策略：": "公開ポリシーをプレビューできません：",
   "开放策略变更预览": "公開ポリシーの変更を確認",
   "确认保存": "確認して保存",
@@ -99,6 +102,7 @@ export const ja = {
   "目标 Runner 也必须安装同名 Skill；建议导入公司能力库固化版本": "対象 Runner にも同名の Skill が必要です。組織の能力ライブラリへのインポートでバージョンを固定できます。",
   "需执行机同名能力": "実行端末に同名 Skill が必要",
   "有环境要求": "環境要件あり",
+  "技能包内容指纹，客户端 v 徽章与其前 12 位一致即同一份": "技能パッケージの内容指紋。クライアントの v バッジが先頭 12 桁と一致すれば同一ファイルです。",
   "员工个人 Skill": "従業員の個人 Skill",
   "仅本人可用；管理员可据此发现值得沉淀的工作方法": "本人のみ使用可能。管理者は共有に適した作業方法を見つけられます",
   "员工个人 Skill 列表，可滚动": "従業員の個人 Skill 一覧、スクロール可能",
@@ -114,6 +118,7 @@ export const ja = {
 };
 
 export const ko = {
+  "已完成包结构、SKILL.md 和路径安全检查。相同版本保持原开放状态，新建或更新的 Skill 需由管理员开放。": "패키지 구조, SKILL.md 및 경로 안전성 검사를 완료했습니다. 동일한 버전은 기존 공개 상태를 유지합니다. 새로 추가하거나 업데이트한 Skill은 관리자가 공개해야 합니다.",
   "无法预览开放策略：": "공개 정책을 미리 볼 수 없습니다: ",
   "开放策略变更预览": "공개 정책 변경 미리보기",
   "确认保存": "확인 후 저장",
@@ -156,6 +161,7 @@ export const ko = {
   "目标 Runner 也必须安装同名 Skill；建议导入公司能力库固化版本": "대상 Runner에도 같은 이름의 Skill이 설치되어 있어야 합니다. 조직 기능 라이브러리로 가져와 버전을 고정하는 것이 좋습니다.",
   "需执行机同名能力": "실행 기기에 같은 이름의 Skill 필요",
   "有环境要求": "환경 요구 사항 있음",
+  "技能包内容指纹，客户端 v 徽章与其前 12 位一致即同一份": "기술 패키지 콘텐츠 지문입니다. 클라이언트 v 배지가 앞 12자와 일치하면 동일한 파일입니다.",
   "员工个人 Skill": "직원 개인 Skill",
   "仅本人可用；管理员可据此发现值得沉淀的工作方法": "본인만 사용할 수 있으며, 관리자는 공유할 만한 작업 방법을 확인할 수 있습니다",
   "员工个人 Skill 列表，可滚动": "직원 개인 Skill 목록, 스크롤 가능",
