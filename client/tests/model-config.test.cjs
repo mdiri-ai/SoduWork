@@ -19,6 +19,23 @@ async function fetchDeclaredModel(metadata) {
     false, 'kimi');
 }
 
+test('a pinned catalog row needs confirmation from the Hub before Pi can run it', async () => {
+  const { fetchModel } = require('../main/pi-session/model-config');
+  const owner = { hub: 'https://hub.example.test', clientId: 'device-pinned', session: 'device-session' };
+  const selection = 'personal-row:second';
+  async function resolve(selectionName, metadata) {
+    return fetchModel(owner, selectionName, 1000,
+      async () => Response.json({ ok: true, key: 'fixture', model: 'shared-model', ...metadata }),
+      true, 'pi', { providerId: 'service-b' });
+  }
+  assert.equal((await resolve('shared-model', { providerKey: 'service-a' })).ok, false);
+  assert.equal((await resolve(selection, { providerKey: 'service-b' })).ok, false);
+  const confirmed = await resolve(selection, { providerKey: 'service-b', selectionName: selection });
+  assert.equal(confirmed.ok, true, confirmed.reason);
+  assert.equal(confirmed.model.id, 'shared-model');
+  assert.equal(confirmed.model.selectionName, selection);
+});
+
 test('unsupported streaming keeps Hub archives readable while rejecting a new Pi turn', async t => {
   const modelConfig = require('../main/pi-session/model-config');
   const rootDir = fsNode.mkdtempSync(path.join(os.tmpdir(), 'soduwork-history-capability-'));
@@ -139,6 +156,21 @@ test('Hub explicit thinking level remains explicit through the runner boundary',
     assert.equal(result.model.thinkingLevel, thinkingLevel);
     assert.equal(create(result.model, 'kimi').llm.thinkingLevel, thinkingLevel);
   }
+});
+
+test('conflicting mandatory-thinking declarations reject runtime admission without breaking normalization', async t => {
+  const cfg = require('../main/pi-session/model-config');
+  const ref = 'local:model-' + '7'.repeat(32);
+  t.mock.method(require('../main/local-model-store.cjs'), 'resolve', () => ({
+    modelRef: ref, name: 'glm_5.3_flash', baseUrl: 'https://fixture.invalid/v1', key: '',
+    config: { thinkingMode: 'none' },
+  }));
+  const local = await cfg.fetchModel(null, ref, 1000, () => { throw Error('No request expected'); }, false, 'pi', { allowLocal: true });
+  assert.equal(local.ok, false); assert.equal(local.code, 'MODEL_THINKING_CONFLICT');
+  assert.match(local.reason, /不支持关闭思考/);
+  const managed = await fetchDeclaredModel({ model: 'glm-5.3', reasoning: false });
+  assert.equal(managed.ok, false); assert.equal(managed.code, 'MODEL_THINKING_CONFLICT');
+  assert.match(managed.reason, /不支持关闭思考/);
 });
 
 test('模型中心支持个人自建服务与本地服务', () => {

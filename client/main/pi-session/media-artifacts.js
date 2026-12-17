@@ -10,12 +10,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const generatedImage = require('./generated-image.cjs');
 const { fetchWithDeviceAuthRetry } = require('../device-auth-request');
 
 // Keep the desktop ceiling aligned with the server's documented upper bound.
 // The server still applies the configured per-deployment VIDEO_MAX_MB limit.
 const MAX_BYTES = 2048 * 1024 * 1024;
-const IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+const IMAGE_MAX_BYTES = generatedImage.MAX_BYTES;
 const ATTACHMENT_PATH = /^\/(?:api\/v1\/)?attachments\/[A-Za-z0-9-]{8,64}$/;
 const INDEX_NAME = '.soduwork-media-index.json';
 const outputQueues = new Map();
@@ -112,8 +113,12 @@ function fromToolEvent(event) {
   return _fromGatewayEnvelope(result);
 }
 
+function _normalizeMimeType(value) {
+  return String(value || '').split(';', 1)[0].trim().toLowerCase();
+}
+
 function _safeFilename(raw, mimeType) {
-  const normalizedType = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+  const normalizedType = _normalizeMimeType(mimeType);
   const wantedExtension = VIDEO_EXTENSIONS.get(normalizedType);
   if (!wantedExtension) throw new Error('视频结果的文件类型不受支持');
   let name = path.basename(String(raw || '').replace(/\\/g, '/'));
@@ -126,7 +131,7 @@ function _safeFilename(raw, mimeType) {
 }
 
 function _videoSignature(prefix, mimeType) {
-  const type = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+  const type = _normalizeMimeType(mimeType);
   const raw = Buffer.isBuffer(prefix) ? prefix : Buffer.from(prefix || []);
   if (type === 'video/mp4' || type === 'video/quicktime') {
     return raw.length >= 12 && raw.subarray(4, 8).equals(Buffer.from('ftyp'));
@@ -247,7 +252,7 @@ async function _readIndex(outputDir) {
   } catch (_) { return {}; }
 }
 
-async function _indexedFile(outputDir, artifact, origin) {
+async function _indexedFile(outputDir, artifact, origin, signal, guard) {
   const aid = String(artifact && artifact.attachmentId || '');
   if (!aid) return null;
   const index = await _readIndex(outputDir);
@@ -256,6 +261,7 @@ async function _indexedFile(outputDir, artifact, origin) {
   const target = path.resolve(outputDir, relative);
   if (!target.startsWith(path.resolve(outputDir) + path.sep)) return null;
   try {
+    guard?.(target);
     const stat = await fs.promises.stat(target);
     if (!stat.isFile() || !stat.size) return null;
     if (_safeFilename(path.basename(target), artifact.mimeType) !== path.basename(target)) return null;
@@ -264,6 +270,10 @@ async function _indexedFile(outputDir, artifact, origin) {
     const prefix = Buffer.alloc(16);
     const read = await handle.read(prefix, 0, prefix.length, 0).finally(() => handle.close());
     if (!_videoSignature(prefix.subarray(0, read.bytesRead), artifact.mimeType)) return null;
+    if (artifact.kind === 'image') {
+      if (stat.size > IMAGE_MAX_BYTES) return null;
+      await generatedImage.validate({ file: target, expectedType: artifact.mimeType, signal });
+    }
     return {
       path: target,
       name: path.basename(target),
@@ -274,7 +284,11 @@ async function _indexedFile(outputDir, artifact, origin) {
       artifactId: aid,
       mimeType: String(artifact.mimeType || 'video/mp4'),
     };
-  } catch (_) { return null; }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error.code === 'IMAGE_VALIDATOR_UNAVAILABLE') throw error;
+    return null;
+  }
 }
 
 async function _rememberFile(outputDir, attachmentId, target, origin) {
@@ -293,12 +307,12 @@ async function _rememberFile(outputDir, attachmentId, target, origin) {
 }
 
 /** Download one signed Hub attachment into cwd/outputs and return its file row. */
-async function materialize(artifact, identity, cwd, fetchImpl = global.fetch, abortSignal) {
+async function materialize(artifact, identity, cwd, fetchImpl = global.fetch, abortSignal, guard) {
   const key = path.resolve(String(cwd || ''), 'outputs');
   const previous = outputQueues.get(key) || Promise.resolve();
   const running = previous.catch(() => {}).then(() => {
     abortSignal?.throwIfAborted();
-    return _materialize(artifact, identity, cwd, fetchImpl, abortSignal);
+    return _materialize(artifact, identity, cwd, fetchImpl, abortSignal, guard);
   });
   outputQueues.set(key, running);
   try { return await running; }
@@ -311,13 +325,14 @@ async function materialize(artifact, identity, cwd, fetchImpl = global.fetch, ab
   finally { if (outputQueues.get(key) === running) outputQueues.delete(key); }
 }
 
-async function _materialize(artifact, identity, cwd, fetchImpl, abortSignal) {
-  if (!artifact || !['video', 'image'].includes(String(artifact.kind || '').toLowerCase())) {
+async function _materialize(rawArtifact, identity, cwd, fetchImpl, abortSignal, guard) {
+  if (!rawArtifact || !['video', 'image'].includes(String(rawArtifact.kind || '').toLowerCase())) {
     throw new Error('视频结果格式无效');
   }
+  const artifact = { ...rawArtifact, mimeType: _normalizeMimeType(rawArtifact.mimeType) };
   const maxBytes = artifact.kind === 'image' ? IMAGE_MAX_BYTES : MAX_BYTES;
   let url = _attachmentUrl(artifact.url, identity && identity.hub);
-  if (!String(artifact.mimeType || '').startsWith(artifact.kind + '/')) throw new Error('媒体类型与结果不一致');
+  if (!artifact.mimeType.startsWith(artifact.kind + '/')) throw new Error('媒体类型与结果不一致');
   const parsedUrl = new URL(url);
   const pathMatch = parsedUrl.pathname.match(/(?:^|\/)attachments\/([A-Za-z0-9-]{8,64})$/);
   if (!pathMatch || (artifact.attachmentId && pathMatch[1] !== String(artifact.attachmentId))) {
@@ -325,9 +340,13 @@ async function _materialize(artifact, identity, cwd, fetchImpl, abortSignal) {
   }
   if (typeof fetchImpl !== 'function') throw new Error('当前运行环境不支持视频下载');
   const outputDir = path.resolve(String(cwd || ''), 'outputs');
+  const indexFile = path.join(outputDir, INDEX_NAME);
+  guard?.(indexFile);
   await fs.promises.mkdir(outputDir, { recursive: true });
-  const existing = await _indexedFile(outputDir, artifact, parsedUrl.origin);
+  guard?.(indexFile);
+  const existing = await _indexedFile(outputDir, artifact, parsedUrl.origin, abortSignal, guard);
   if (existing) {
+    guard?.(existing.path);
     existing.relative = path.relative(String(cwd), existing.path).split(path.sep).join('/');
     return existing;
   }
@@ -354,20 +373,23 @@ async function _materialize(artifact, identity, cwd, fetchImpl, abortSignal) {
   if (advertised > maxBytes) {
     throw new Error(`媒体文件超过 ${Math.floor(maxBytes / (1024 * 1024))}MB 限制`);
   }
-  const responseType = String(response.headers && response.headers.get
-    ? response.headers.get('content-type') : '').split(';', 1)[0].trim().toLowerCase();
-  const expectedType = String(artifact.mimeType || '').split(';', 1)[0].trim().toLowerCase();
+  const responseType = _normalizeMimeType(response.headers?.get?.('content-type'));
+  const expectedType = artifact.mimeType;
   if (!VIDEO_EXTENSIONS.has(expectedType) || responseType !== expectedType) {
     throw new Error('视频下载响应的文件类型不一致');
   }
   const temp = `${target}.part-${process.pid}-${Date.now()}`;
   try {
+    guard?.(temp);
     const size = await _writeResponse(response, temp, expectedType, maxBytes);
     if ((Number(artifact.size) > 0 && size !== Number(artifact.size)) ||
         (advertised > 0 && size !== advertised)) {
       throw new Error('视频下载不完整，请重新获取成果');
     }
+    if (artifact.kind === 'image') await generatedImage.validate({ file: temp, expectedType, signal });
+    guard?.(temp); guard?.(target);
     await fs.promises.rename(temp, target);
+    guard?.(indexFile);
     await _rememberFile(outputDir, artifact.attachmentId, target, parsedUrl.origin).catch(() => {});
     return {
       path: target,
@@ -381,12 +403,12 @@ async function _materialize(artifact, identity, cwd, fetchImpl, abortSignal) {
       mimeType: expectedType,
     };
   } catch (error) {
-    try { await fs.promises.unlink(temp); } catch (_) { /* best effort */ }
+    try { guard?.(temp); await fs.promises.unlink(temp); } catch (_) { /* best effort */ }
     throw error;
   }
 }
 
-async function recover(identity, conversationId, cwd, fetchImpl = global.fetch) {
+async function recover(identity, conversationId, cwd, fetchImpl = global.fetch, guard) {
   const base = String(identity && identity.hub || '').trim().replace(/\/+$/, '');
   const ref = String(conversationId || '').trim();
   if (!base || !identity || (!identity.session && !identity.secret) || !ref || typeof fetchImpl !== 'function') {
@@ -405,7 +427,7 @@ async function recover(identity, conversationId, cwd, fetchImpl = global.fetch) 
   const files = [];
   const errors = [];
   for (const artifact of (Array.isArray(payload && payload.items) ? payload.items : []).slice(0, 10)) {
-    try { files.push(await materialize(artifact, identity, cwd, fetchImpl)); }
+    try { files.push(await materialize(artifact, identity, cwd, fetchImpl, undefined, guard)); }
     catch (error) { errors.push(String(error && error.message || error).slice(0, 300)); }
   }
   return { files, errors };

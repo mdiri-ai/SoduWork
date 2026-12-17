@@ -1,11 +1,11 @@
-import { translateText as tx, localeMap, getLocale } from '../i18n.js'
+import { translateText as tx, localeMap } from '../i18n.js'
 export const INSTALLATION_LABEL = localeMap(() => ({
   available: '员工可按需安装',
   installed_by_default: '范围内成员默认安装',
   not_available: '不开放个人安装',
 }))
 
-function sourceState(version) {
+export function sourceState(version) {
   const signature = ((version || {}).provenance || {}).signatureState
   if (['platform', 'verified'].includes(signature)) {
     return {

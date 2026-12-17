@@ -7,6 +7,7 @@ import sys
 import time
 import uuid
 from opencode_peer_outcome import NativeOutcome
+from opencode_peer_session import create_session, require_session
 
 for stream in (sys.stdin, sys.stdout, sys.stderr):
     stream.reconfigure(encoding="utf-8", errors="replace")
@@ -24,7 +25,8 @@ def work(prompt):
     first_prompt = json.loads(history.read_text(encoding="utf-8").splitlines()[0])["prompt"] if history.exists() else prompt
     if 'CLOUD_ACCEPTANCE_TEST' in first_prompt:
         # Synthetic reviewer: exercise real report discovery and transport, not model quality.
-        material = json.loads(prompt.split('固定版本材料：\n', 1)[1].split('\n验收人补充说明：', 1)[0])
+        # Decode the material object without consuming later reviewer guidance.
+        material, _ = json.JSONDecoder().raw_decode(prompt.split('固定版本材料：\n', 1)[1].lstrip())
         name = re.search(r'acceptance-report-[a-f0-9]{24}\.json', prompt).group()
         assert material['artifact']['manifest']['text'] == 'Isolated review output'
         report = {'verdict': 'approve', 'summary': 'Synthetic reviewer read the fixed text',
@@ -39,7 +41,8 @@ def work(prompt):
         assert Path("input.txt").read_text(encoding="utf-8") == "portable input", os.getcwd()
     with Path(".cache/prompts.jsonl").open("a", encoding="utf-8") as output:
         output.write(json.dumps({"prompt": prompt, "pid": os.getpid(), "agent": agent,
-                                 "sid": sid, "resumed": resumed}, ensure_ascii=False) + "\n")
+                                 "sid": sid, "resumed": resumed, "acp": "--acp-fixture" in sys.argv},
+                                ensure_ascii=False) + "\n")
     while Path("hold-process").exists():
         time.sleep(.02)
     if "WAIT_FOR_DISCONNECT" in prompt:
@@ -52,7 +55,7 @@ agent = sys.argv[1]
 sid = "fixture-" + uuid.uuid4().hex
 resumed = False
 thought = "Inspect restored workspace before delivering."
-if agent in {"codex-harness", "qwen", "opencode", "dsh"}:
+if "--acp-fixture" in sys.argv:
     native_outcome = NativeOutcome()
     for raw in sys.stdin:
         message = json.loads(raw)
@@ -60,9 +63,13 @@ if agent in {"codex-harness", "qwen", "opencode", "dsh"}:
         if method == "initialize":
             result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}}}
         elif method == "session/new":
+            if agent == "opencode":
+                create_session(os.environ, sid, params["cwd"])
             result = {"sessionId": sid}
         elif method in {"session/load", "session/resume"}:
             sid, resumed = params["sessionId"], True
+            if agent == "opencode":
+                require_session(os.environ, sid, params["cwd"])
             result = {}
         elif method == "session/prompt":
             native_outcome.begin(sid)
@@ -89,15 +96,6 @@ else:
         elif "--session-id" in sys.argv:
             flag = "--session-id"
             sid = sys.argv[sys.argv.index(flag) + 1]
-        elif "--soduwork-session" in sys.argv:
-            # Generic ACP profiles keep the provider session behind the bridge.
-            # The fixture bypasses that bridge, so use its opaque session marker
-            # to exercise initial and resumed turns without an installed Agent.
-            marker = sys.argv[sys.argv.index("--soduwork-session") + 1]
-            sid = marker or sid
-            resumed = bool(marker)
-        else:
-            sid = sid
     elif "resume" in sys.argv:
         sid, resumed = sys.argv[sys.argv.index("resume") + 1], True
     text = work(sys.stdin.read())

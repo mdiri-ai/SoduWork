@@ -11,43 +11,51 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
-from ..agent_catalog import AGENTS
-from . import (agent_execution_options, agent_naming, ai_exec, conversation_handoffs,
-               execution_capabilities, inbox, model_catalog, plugin_installations,
-               plugin_service, task_access, task_assignment, work_catalog)
+from ..agent_catalog import AGENTS, LOCAL_DIALOGUE_ONLY
+from . import (
+    agent_execution_options,
+    agent_naming,
+    ai_exec,
+    conversation_handoffs,
+    execution_capabilities,
+    inbox,
+    model_catalog,
+    plugin_installations,
+    plugin_service,
+    task_access,
+    task_assignment,
+    work_catalog,
+)
+from .business_records import business_visible
 
 _CLI_ORDER = {key: row.get("order", 999) for key, row in AGENTS.items()}
 _CLI_LABELS = {key: row["displayName"] for key, row in AGENTS.items()}
 
 
 async def _visible_repos(
-    session: AsyncSession, client: models.Client
+    session: AsyncSession, client: models.Client, retained_repo_id: str = ""
 ) -> tuple[models.User | None, list[dict]]:
     me, scope = await inbox._me_scope(session, client)
-    query = select(models.Project).where(models.Project.status == "active")
-    query = query.where(or_(
-        models.Project.org_id.in_(scope), models.Project.org_id.is_(None)
-    )) if scope else query.where(models.Project.org_id.is_(None))
-    projects = {
-        row.id: row for row in
-        (await session.execute(query)).scalars().all()
-    }
-    if not projects:
-        return me, []
-    rows = list((await session.execute(select(models.Repo).where(
-        models.Repo.project_id.in_(list(projects))
-    ).order_by(models.Repo.created_at))).scalars().all())
+    visible = business_visible(models.Project) & business_visible(models.Repo)
+    if retained_repo_id:
+        # An existing task keeps its assigned repository if the catalog later archives it.
+        visible = or_(visible, models.Repo.id == retained_repo_id)
+    query = select(models.Repo, models.Project.name).join(models.Project, models.Project.id == models.Repo.project_id)
+    query = query.where(models.Project.status == "active", visible,
+        or_(models.Project.org_id.in_(scope or ()), models.Project.org_id.is_(None)),
+        or_(models.Repo.org_id.in_(scope or ()), models.Repo.org_id.is_(None)))
+    rows = (await session.execute(query.order_by(models.Repo.created_at))).all()
     return me, [{
         "id": row.id,
         "projectId": row.project_id,
-        "projectName": projects[row.project_id].name,
+        "projectName": project_name,
         "name": row.name,
         "kind": row.kind,
         "gitUrl": row.git_url,
         "branch": row.default_branch,
         "localDir": row.local_dir,
         "note": row.note,
-    } for row in rows]
+    } for row, project_name in rows]
 
 
 async def installed_workflows(
@@ -115,7 +123,7 @@ def substrate_options(agents: list[dict], required: list[str], current_client_id
             continue
         cli = agent_naming.cli_key(
             str(agent.get("cli") or agent.get("cliName") or ""))
-        if not cli:
+        if not cli or cli in LOCAL_DIALOGUE_ONLY:
             continue
         seat = agent_naming.desk_key(
             machine=str(agent.get("machineKey") or ""), cli=cli,
@@ -283,7 +291,7 @@ async def build(
         })
         request["repoId"] = str(request.get("repoId") or task.repo_id or "")
 
-    me, repos = await _visible_repos(session, client)
+    me, repos = await _visible_repos(session, client, task.repo_id if task else "")
     locked_project = str(task.project_id or "") if task is not None else ""
     if locked_project:
         repos = [item for item in repos if item["projectId"] == locked_project]
@@ -334,14 +342,12 @@ async def build(
     # Stale process caches would hide newly configured executors during creation or retry.
     ctx = ai_exec.with_client_runner_scope(await ai_exec.load(session, force=True), client.id)
     roster = await asyncio.to_thread(ai_exec.list_assignees_sync, ctx)
-    # The normal employee scope intentionally exposes only the current
-    # device.  For a task created on mobile/Web, add the same-account remote
-    # targets authorized by the handoff directory.  This is a display-only
-    # merge; dispatch still revalidates the concrete assignee and runner at the
-    # final boundary, so a stale target cannot silently fall back locally.
+    # Add the external targets authorized for this device. A separate desktop
+    # on the same account may accept conversation handoffs, but cannot be
+    # selected for this device's requirement.
     remote_targets = []
     try:
-        remote_targets = await conversation_handoffs.targets(session, client)
+        remote_targets = await conversation_handoffs.targets(session, client, device_bound=True, require_content=False)
     except Exception:
         # A transient directory problem must not hide healthy local choices.
         remote_targets = []

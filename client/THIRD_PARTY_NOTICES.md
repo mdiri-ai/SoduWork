@@ -48,6 +48,13 @@ their upstream license files in the packaged `resources/ssh2` directory.
 - Version: 1.17.0
 - License: MIT (ssh2/asn1/safer-buffer); BSD-3-Clause (bcrypt-pbkdf); Unlicense (tweetnacl).
 
+## Undici
+
+Desktop authentication uses Undici 7.30.1 to establish HTTPS connections.
+The packaged `resources/node_modules/undici` directory includes its MIT license.
+
+- Project: https://github.com/nodejs/undici
+
 ## PyInstaller (Runner executable)
 
 The desktop installers for Windows, macOS and Linux include a standalone Runner
@@ -71,11 +78,11 @@ directory.
 
 ## Pi runtime and bundled dependencies
 
-Pi SDK 1.4.0 is MIT licensed, Copyright (c) 2025 Mario Zechner. Its original license is
+Pi SDK 1.10.0 is MIT licensed, Copyright (c) 2026 Earendil Inc. Its original license is
 included in resources/third-party/licenses/pi-LICENSE.txt. Version and pinned
-upstream provenance are in resources/third-party/manifest.json. SoduWork applies
-an extension-factory cache patch through scripts/patch-pi-extension-cache.cjs;
-this is a local modification, not an upstream Pi release.
+upstream provenance are in resources/third-party/manifest.json. SoduWork modifies
+the extension factory cache in scripts/patch-pi-extension-cache.cjs and adds
+per-turn retry limits and delays in scripts/patch-pi-retry-schedule.cjs.
 
 The build stages the complete locked production tree under resources/pi/node_modules,
 including hoisted and nested packages, without copying development dependencies.

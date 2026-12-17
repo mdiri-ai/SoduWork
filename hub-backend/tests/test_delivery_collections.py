@@ -17,7 +17,7 @@ import zipfile
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -29,7 +29,7 @@ from app.db import Base, get_session
 from app.deps import current_client
 from app.library_models import LibraryFolder, LibraryItem
 from app.models import Attachment, Client, Task, TaskEvent
-from app.services import cloud_deliveries, delivery_collections as svc, delivery_manifest, library_storage, storage
+from app.services import cloud_deliveries, delivery_bundle, delivery_collections as svc, delivery_manifest, library_storage, storage
 from test_unified_requirements import _schema_template
 
 
@@ -47,6 +47,14 @@ def archive_bytes(files, *, compression=zipfile.ZIP_STORED):
 
 
 class DeliveryStructureTests(unittest.TestCase):
+    def test_svg_probe_tolerates_split_surrogate_but_rejects_corrupt_utf16(self):
+        text = '<svg>' + "x" * 4089 + "\U0001f600" + '</svg>'
+        data = codecs.BOM_UTF16_LE + text.encode("utf-16-le")
+        result = delivery_manifest.validate_bytes("vector.svg", data)
+        self.assertEqual(result["state"], "passed", result)
+        broken = codecs.BOM_UTF16_LE + "<svg>".encode("utf-16-le") + b"\x00"
+        self.assertEqual(delivery_manifest.validate_bytes("vector.svg", broken)["state"], "failed")
+
     def test_delivery_display_title_normalizes_controls_without_changing_manifest_data(self):
         self.assertEqual(svc.display_title("  周报\r\n\t\x00版本  "), "周报 版本")
         self.assertEqual(svc.display_title("\x1f\x7f"), "本轮成果")
@@ -71,6 +79,34 @@ class DeliveryStructureTests(unittest.TestCase):
                 result = delivery_manifest.validate_bytes("report.html", data)
                 self.assertEqual(result["state"], "failed", result)
                 self.assertTrue(result["reason"])
+
+
+class DeliveryBundleBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_merged_budget_counts_duplicate_contents_once(self):
+        contents = [("results/a.txt", b"a" * 4096), ("results/b.txt", b"b" * 4096)]
+        archive = archive_bytes(contents, compression=zipfile.ZIP_DEFLATED)
+        extra = ("results/c.txt", b"c" * 4096)
+        with tempfile.TemporaryDirectory(prefix="soduwork-bundle-budget-") as folder, \
+                patch.object(storage, "_LOCAL_DIR", folder), \
+                patch.object(storage, "backend_name", return_value="local"):
+            rows = []
+            for index, (name, data) in enumerate([("完整产出-results.zip", archive), contents[1], extra]):
+                key = f"bundle-budget-{index}"
+                backend = storage.put(key, data, "application/octet-stream")
+                rows.append(Attachment(id=str(index), filename=name, size=len(data),
+                    storage_key=key, backend=backend, content_type="application/octet-stream"))
+            limits = svc.ValidationLimits(max_bytes=16384, max_files=3, max_unpacked=12288)
+            result = await delivery_bundle.collect(rows, primary_ids=["1"], limits=limits)
+            with zipfile.ZipFile(io.BytesIO(result["bytes"])) as merged:
+                self.assertEqual(merged.namelist(), [name for name, _ in contents] + [extra[0]])
+                self.assertEqual({name: merged.read(name) for name in merged.namelist()}, dict(contents + [extra]))
+            self.assertEqual(sum(item["size"] for item in result["files"]), 12288)
+            self.assertEqual(result["files"][1]["role"], "primary")
+            for changes in ({"max_unpacked": 12287}, {"max_files": 2}):
+                with self.subTest(changes=changes), self.assertRaises(HTTPException) as caught:
+                    await delivery_bundle.collect(rows, limits=svc.ValidationLimits(
+                        **{**limits.__dict__, **changes}))
+                self.assertEqual(caught.exception.status_code, 413)
 
 
 class DeliveryCollectionsTestCase(unittest.IsolatedAsyncioTestCase):
@@ -128,6 +164,31 @@ class DeliveryCollectionsTestCase(unittest.IsolatedAsyncioTestCase):
             files={"file": ("payload.bin", data, "application/octet-stream")}, **kwargs)
 
 class DeliveryCollectionsTests(DeliveryCollectionsTestCase):
+    async def test_decomposed_paths_keep_archive_references_and_original_bytes(self):
+        folder, asset = 'cafe\u0301', 'the\u0301me.css'
+        name = folder + '/index.html'
+        html = ('<html><link href="' + asset + '"><body>Ready</body></html>').encode()
+        files = [(name, html), (folder + '/' + asset, b'body{color:red}')]
+        data = archive_bytes(files)
+        manifest = self.manifest(files=[entry(n, b, 'primary' if n == name else 'supporting') for n, b in files],
+                                 entryPath=name, kind='bundle')
+        made = await self.upload(manifest, data)
+        self.assertEqual(made.status_code, 200, made.text)
+        delivery_id = made.json()['delivery']['id']
+        downloaded = await self.http.get(f'/api/v1/deliveries/{delivery_id}/download')
+        self.assertEqual(downloaded.content, data)
+        for n, b in files:
+            response = await self.http.get(f'/api/v1/deliveries/{delivery_id}/files/{n}')
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.content, b)
+
+    async def test_unicode_equivalent_delivery_paths_are_rejected_as_collisions(self):
+        files = [('caf\u00e9.md', b'# First'), ('cafe\u0301.md', b'# Other')]
+        manifest = self.manifest(files=[entry(n, b) for n, b in files], entryPath=files[0][0], kind='bundle')
+        response = await self.upload(manifest, archive_bytes(files))
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn('重复', response.json()['detail'])
+
     async def test_utf16_html_is_saved_and_downloaded_without_changing_original_bytes(self):
         text = '<!doctype html><html><body><h1>工作汇报</h1></body></html>'
         for encoding, marker in (("utf-16-le", codecs.BOM_UTF16_LE),
@@ -141,6 +202,25 @@ class DeliveryCollectionsTests(DeliveryCollectionsTestCase):
                 delivery_id = made.json()["delivery"]["id"]
                 download = await self.http.get(f"/api/v1/deliveries/{delivery_id}/download")
                 self.assertEqual(download.content, data)
+
+    async def test_svg_delivery_preserves_bytes_and_never_opens_inline_with_raster_mime(self):
+        text = '<svg xmlns="http://www.w3.org/2000/svg"><text>图形</text></svg>'
+        for encoding, data, mime in (
+            ("utf-8", text.encode(), "image/png"),
+            ("utf-16-le", codecs.BOM_UTF16_LE + text.encode("utf-16-le"), "image/svg+xml"),
+            ("utf-16-be", codecs.BOM_UTF16_BE + text.encode("utf-16-be"), "image/svg+xml"),
+        ):
+            with self.subTest(encoding=encoding):
+                manifest = self.manifest(files=[entry("bird.SVG", data, mime=mime)],
+                                         entryPath="bird.SVG", revision=encoding)
+                made = await self.upload(manifest, data)
+                self.assertEqual(made.status_code, 200, made.text)
+                delivery_id = made.json()["delivery"]["id"]
+                response = await self.http.get(f"/api/v1/deliveries/{delivery_id}/files/bird.SVG?preview=true")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.content, data)
+                self.assertTrue(response.headers["content-disposition"].startswith("attachment;"))
+                self.assertIn("sandbox", response.headers["content-security-policy"])
 
     async def test_invalid_html_keeps_structure_reason_and_does_not_save_a_delivery(self):
         data = b"private non-HTML content"
@@ -400,6 +480,58 @@ class DeliveryCollectionsTests(DeliveryCollectionsTestCase):
             self.assertEqual((await session.get(ExecutionSession, "execution")).state, "done")
             self.assertIsNone(await session.get(ConversationHandoff, "handoff"))
 
+    async def test_reviewed_requirement_files_are_downloadable_before_library_save(self):
+        from app.api import attachments, tasks
+        from app.models import User
+        from app.services import release_control
+
+        self.app.include_router(attachments.router)
+        self.app.include_router(tasks.router)
+        await self.seed_cloud([("report.md", b"# Accepted report", "output"),
+                               ("input.txt", b"private context", "input")])
+        async with self.sessions() as session:
+            await session.delete(await session.get(ConversationHandoff, "handoff"))
+            task = await session.get(Task, "cloud-task")
+            task.origin, task.kind, task.status = "local", "requirement", "doing"
+            session.add_all([User(id="alice", username="alice"),
+                             TaskEvent(task_id=task.id, kind="ai.artifacts",
+                                       detail={"ref": "runner-ref", "round": 1})])
+            version, _ = await release_control.ensure_current_output(session, task, source_ref="runner-ref")
+            await session.commit()
+            version_id = version.id
+
+        path = "/api/v1/deliveries/from-task/cloud-task"
+        phone = {"X-Device": "phone"}
+        self.assertEqual((await self.http.get(path, headers=phone)).json()["state"], "pending")
+        reviewed = await self.http.post("/api/v1/tasks/cloud-task/review", json={"decision": "approve"})
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        self.assertEqual(reviewed.json()["status"], "done")
+        result = (await self.http.get(path, headers=phone)).json()
+        self.assertEqual((result["state"], result["artifactVersionId"]), ("delivered", version_id))
+        self.assertEqual((result["round"], result["executionRef"]), (1, "runner-ref"))
+        self.assertEqual([f["filename"] for f in result["files"]], ["report.md"])
+        self.assertEqual((await self.http.get(result["artifactUrl"], headers=phone)).content, b"# Accepted report")
+        with patch.object(storage, "open_stream", side_effect=FileNotFoundError):
+            self.assertEqual((await self.http.get(result["artifactUrl"], headers=phone)).status_code, 404)
+        self.assertEqual((await self.http.get(path, headers={"X-User": "bob"})).status_code, 404)
+        self.assertEqual((await self.http.get("/api/v1/deliveries")).json()["items"], [])
+
+        async with self.sessions() as session:
+            execution = await session.get(ExecutionSession, "execution")
+            execution.metadata_ = {**execution.metadata_, "round": 2}
+            await session.commit()
+        newer = (await self.http.get(path)).json()
+        self.assertEqual((newer["state"], newer["round"]), ("pending", 2))
+        self.assertFalse(newer["artifactUrl"])
+        async with self.sessions() as session:
+            execution = await session.get(ExecutionSession, "execution")
+            execution.metadata_ = {**execution.metadata_, "round": 1}
+            await session.commit()
+        self.assertTrue(result["retryable"])
+        saved = (await self.http.post(path, headers=phone)).json()
+        self.assertEqual(saved["state"], "synced")
+        self.assertEqual((await self.http.get(path)).json()["delivery"]["id"], saved["delivery"]["id"])
+
     async def test_cloud_failure_retries_and_no_partial_success(self):
         await self.seed_cloud([("index.html", b"<html>result</html>", "output"),
                                ("assets/style.css", b"body{}", "output")])
@@ -645,6 +777,8 @@ class DeliveryCollectionsTests(DeliveryCollectionsTestCase):
                         files={"file": ("delivery.zip", package, "application/zip")})
                     self.assertEqual(upload.status_code, 200, upload.text)
                     delivery_id = upload.json()["delivery"]["id"]
+                # Receiving the body can precede FastAPI releasing its request session.
+                await asyncio.wait_for(asyncio.gather(*server.server_state.tasks), 5)
                 await self.engine.dispose()
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as phone_http:
                     listed = await phone_http.get("/api/v1/deliveries", headers={"Authorization": tokens["phone"]})

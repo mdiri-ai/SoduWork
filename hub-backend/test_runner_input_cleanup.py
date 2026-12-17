@@ -1,6 +1,8 @@
 """Runner upload cleanup uses private directories and never launches an Agent."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import os
 import tempfile
 import threading
@@ -12,7 +14,7 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["CLUSTER_REDIS_URL"] = ""
 
 import runner_main
-from app.services import ai_local, dispatch_identity, local_base
+from app.services import ai_local, dispatch_identity, local_base, personal_plugin_runtime
 
 
 class RunnerInputCleanupTests(unittest.IsolatedAsyncioTestCase):
@@ -132,6 +134,55 @@ class RunnerInputCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["dispatch", "cleanup"])
         self.assertFalse(upload.exists())
         self.assertEqual(self.machine._dispatching_refs, set())
+
+    async def test_dispatch_materializes_personal_plugin_resources_before_agent_start(self):
+        resource = dict(path="templates/report.md", kind="template", encoding="utf8", content="# Report")
+        plugin = dict(key="report-template", resources=[resource])
+        self.machine.http_base = self.machine.client_id = self.machine.secret = ""
+        message = self.message("", admitted=True)
+        message["ctx"] = {"personalPlugin": {"key": plugin["key"]}}
+        with patch.object(personal_plugin_runtime, "load_plugin", return_value=plugin), \
+             patch.object(ai_local, "dispatch_sync", return_value={"ok": True}) as dispatch:
+            result = await self.machine._job(message)
+        self.assertTrue(result["ok"])
+        ctx = dispatch.call_args.args[4]
+        ref = dispatch_identity.execution_ref(message["dispatchId"])
+        cache_scope = hashlib.sha256(ref.encode()).hexdigest()
+        plugin_cache = self.root / "plugin-resource-cache" / cache_scope / plugin["key"]
+        template, = plugin_cache.glob("*/templates/report.md")
+        self.assertEqual(template.read_text(encoding="utf-8"), resource["content"])
+        self.assertIn(resource["path"], ctx["personalPluginContext"])
+
+    async def test_slow_input_reads_do_not_block_private_control_ping(self):
+        loop = asyncio.get_running_loop()
+        for reader in ("_read_packet", "_read_local_files"):
+            with self.subTest(reader=reader):
+                entered, release, expired = asyncio.Event(), threading.Event(), threading.Event()
+
+                def read(*_args):
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(3):
+                        expired.set()
+                    return []
+
+                message = self.message("", admitted=True)
+                if reader == "_read_local_files":
+                    message.update(_localParent=True, localFiles=[{"path": "fixture-input"}])
+                with patch.dict(ai_local._RUNS, {}, clear=True), \
+                     patch.object(runner_main, reader, side_effect=read), \
+                     patch.object(ai_local, "dispatch_sync", return_value={"ok": True, "issueId": "fixture-ref"}):
+                    dispatch = asyncio.create_task(self.machine._job(message))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        ping = await self.machine._local_rpc_dispatch({"op": "runtime.ping"})
+                        self.assertTrue(ping["ok"])
+                        self.assertFalse(expired.is_set(), "input reading blocked the event loop")
+                        self.assertFalse(dispatch.done())
+                    finally:
+                        release.set()
+                        result = await dispatch
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(self.machine._dispatching_refs, set())
 
     async def test_preflight_failure_still_deduplicates_cleanup_and_releases_fence(self):
         upload = self.upload("a" * 32)

@@ -47,7 +47,7 @@ def clean_weekdays(raw) -> list[int]:
     for value in values:
         try:
             number = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if 1 <= number <= 7:
             result.add(number)
@@ -60,7 +60,7 @@ def clean_month_days(raw) -> list[int]:
     for value in values:
         try:
             number = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if 1 <= number <= 31:
             result.add(number)
@@ -75,6 +75,23 @@ def schedule_dates(s) -> tuple[date | None, date | None]:
     if start_date and end_date and start_date > end_date:
         raise ValueError("开始日期不能晚于结束日期")
     return start_date, end_date
+
+
+def retry_within_dates(s, pending: datetime | None, now: datetime | None = None) -> bool:
+    """A retry must belong to the date range and still be allowed when dispatched."""
+    if pending is None:
+        return False
+    if getattr(s, "every", "") not in ("hourly", "daily", "weekly", "monthly"):
+        return True
+    start, end = schedule_dates(s)
+    if start is None and end is None:
+        return True
+    from .schedules import schedule_zone
+    zone = schedule_zone(s)
+    instants = (pending, now) if now is not None else (pending,)
+    return all((start is None or utc(instant).astimezone(zone).date() >= start)
+               and (end is None or utc(instant).astimezone(zone).date() <= end)
+               for instant in instants)
 
 
 def validate(s) -> None:
@@ -206,7 +223,7 @@ def execution_snapshot(s) -> tuple:
     version = ((str(getattr(s, "personal_plugin_version_policy", "") or "latest"),
                 str(getattr(s, "personal_plugin_version", "") or ""),
                 str(getattr(s, "personal_plugin_checksum", "") or "")) if personal else ())
-    return (str(getattr(s, "assignee_id", "") or ""),
+    return (str(getattr(s, "assignee_id", "") or ""), str(getattr(s, "target_desktop_id", "") or ""),
             str(getattr(s, "model_name", "") or ""),
             str(getattr(s, "model_source", "") or "managed"),
             str(getattr(s, "plugin_binding_id", "") or ""),
@@ -268,6 +285,66 @@ def matches(s, run) -> bool:
     return current["every"] != "weekly" or len(current["weekdays"]) <= 1
 
 
+def missed_window(instant: datetime, admitted: datetime) -> bool:
+    """Allow one complete polling cycle plus short scheduling jitter."""
+    from ..config import get_settings
+    gap = max(60, int(getattr(get_settings(), "delivery_sweep_seconds", 120)))
+    return (utc(admitted) - utc(instant)).total_seconds() > gap + 30
+
+
+def record_skip(plan, run, scheduled_at, code):
+    """Consume this slot without going through failure, notification or retry."""
+    instant = utc(scheduled_at or run.started_at)
+    run.finished_at = datetime.now(timezone.utc)
+    run.error = ""
+    run.receipt = {**dict(run.receipt or {}), "skipReason": code,
+                   "scheduledAt": instant.isoformat(), "conversationTitle": ""}
+    if plan is None or not matches(plan, run):
+        return
+    if plan.last_run_at is None or utc(plan.last_run_at) < instant:
+        # As for a withdrawn occurrence, this is the scheduler cursor.
+        plan.last_run_at = instant
+        plan.last_error = ""
+    plan.retry_count, plan.next_retry_at = 0, None
+    if plan.every == "once":
+        plan.once_fired, plan.enabled = True, False
+
+
+def consume_withdrawn_occurrence(plan, run):
+    """Advance only the timer or retry that owned this cancelled receipt."""
+    if not matches(plan, run):
+        return
+    if run.trigger == "retry" and plan.next_retry_at and (run.receipt or {}).get("triggerOrigin") != "manual":
+        from .schedules import trigger_identity
+        if trigger_identity(plan, "retry") == run.idempotency_key:
+            plan.retry_count, plan.next_retry_at = 0, None
+            if plan.every == "once" and plan.once_fired:
+                plan.enabled = False
+    if run.trigger != "timer":
+        return
+    if plan.every == "once":
+        plan.once_fired, plan.enabled = True, False
+    if plan.last_run_at is None or utc(plan.last_run_at) < utc(run.started_at):
+        plan.last_run_at = run.started_at
+
+
+def withhold_dispatch(plan, run, *, reinstalled=False):
+    """Keep a paused appointment resumable until handoff or explicit retirement."""
+    if run.state == "starting":
+        receipt = dict(run.receipt or {})
+        if run.task_id or run.workflow_run_id or receipt.get("executionMode"):
+            return
+        if (not reinstalled and plan is not None and plan.every == "once" and matches(plan, run)
+                and (run.trigger != "timer" or not plan.once_fired)):
+            run.receipt = {**receipt, "phase": "paused_before_dispatch"}
+            return
+        run.state, run.finished_at = "cancelled", datetime.now(timezone.utc)
+        run.error = ("原客户端已卸载，本次定时触发已取消" if reinstalled else
+                     "计划已暂停或预约已变更，本次定时触发已取消")
+    if plan is not None and run.state == "cancelled":
+        consume_withdrawn_occurrence(plan, run)
+
+
 def settle(s, run, out: dict, *, outcome_of=None) -> dict:
     if outcome_of is None:
         from .schedule_run_contracts import apply_outcome as outcome_of
@@ -284,6 +361,9 @@ def settle(s, run, out: dict, *, outcome_of=None) -> dict:
     if getattr(s, "every", "") == "once" and run.trigger == "timer" and not bool(getattr(s, "once_fired", False)):
         s.retry_count, s.next_retry_at = 0, None  # Manual failures never consume the timer's retry budget.
     retry = outcome_of(s, out)
+    if getattr(s, "next_retry_at", None) is not None and not retry_within_dates(s, s.next_retry_at):
+        s.retry_count, s.next_retry_at = 0, None
+        retry = {"retrying": False}
     if getattr(s, "every", "") != "once":
         return retry
     if run.trigger == "timer":

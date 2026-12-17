@@ -7,7 +7,8 @@ function fixture(mode = 'chat') {
   const calls = [], input = { value: '', style: {}, addEventListener() {}, dispatchEvent() {} };
   const scope = { File, Blob, URL, Event, Intl, Uint8Array, setTimeout, clearTimeout,
     document: { getElementById: () => input }, _skillPicker: null, _menuSelectionSeq: 0,
-    _composeViewSeq: 1, _mode: 'standard', _pickedModel: '', _workspace: {}, _pluginMention: null,
+    _composeViewSeq: 1, _mode: 'standard', _accessExplicit: false, _accessConsent: null,
+    _pickedModel: '', _workspace: {}, _pluginMention: null,
     ComposeExecution: { value: () => mode === 'cloud' ? 'cloud' : 'local' },
     ComposeRuntime: { value: () => 'pi' }, SoduWorkAPI: { taskStorageKey: () => 'fixture' },
     ComposeWorkActions: { route: async options => { calls.push(['route', options.text]); return { handled: false }; } },
@@ -18,9 +19,13 @@ function fixture(mode = 'chat') {
     ComposeDraft: { open: text => calls.push(['task', text]) },
   };
   scope.window = scope; scope.global = scope; vm.createContext(scope);
-  for (const name of ['conversation-attachments', 'panels-compose-skills']) vm.runInContext(read(name), scope);
+  for (const name of ['conversation-attachments', 'panels-compose-skills', 'compose-directory-preferences', 'compose-surface']) vm.runInContext(read(name), scope);
   scope._attachments = scope.ConversationAttachments.create({ input });
   const source = read('panels-compose'), start = source.indexOf('  async function makeDraft()');
+  const accessStart = source.indexOf('  function allowDraftAccess(');
+  vm.runInContext(source.slice(accessStart, source.indexOf('  let _setupRevision', accessStart)), scope);
+  const preferenceStart = source.indexOf('  async function _readyDirectoryPreferences()');
+  vm.runInContext(source.slice(preferenceStart, source.indexOf('  /* Synchronize manual directory', preferenceStart)), scope);
   vm.runInContext(source.slice(start, source.indexOf('  function _openCreatedTask', start)), scope);
   return { scope, input, calls };
 }
@@ -37,11 +42,84 @@ for (const mode of ['chat', 'goal', 'cloud', 'task', 'schedule']) {
   });
 }
 
+for (const mode of ['task', 'schedule']) test(mode + ' uses the confirmed model after a manual Agent switch', async () => {
+  const { scope, calls, input } = fixture(mode);
+  let finish, pending = new Promise(resolve => { finish = resolve; }), agent = 'pi', model = 'org-chosen', accepted;
+  scope.ComposeRuntime.pendingSelection = () => pending;
+  scope.ComposeRuntime.value = () => agent;
+  scope.ComposeModelPicker = { hasManualChoice: () => true, ready: async () => true, value: () => ({ modelName: model }) };
+  scope.ComposeDraft.open = (_text, bridge) => { accepted = bridge; };
+  scope._schmCreateAutomation = async (_text, _intent, options) => { accepted = options; return true; };
+  input.value = 'fixture';
+  const submit = scope.makeDraft();
+  assert.equal(calls.length, 0);
+  agent = 'qwen'; pending = null; finish(true); await submit;
+  model = 'another-model';
+  if (mode === 'task') assert.equal(accepted.model(), 'org-chosen');
+  else { assert.equal(accepted.modelName, 'org-chosen'); assert.equal(accepted.adapterId, 'qwen'); }
+});
+
+for (const mode of ['task', 'schedule']) test(mode + ' waits for a usable default after leaving Codex', async () => {
+  const { scope, calls, input } = fixture(mode);
+  scope.ComposeModelPicker = { usesSwitchDefault: () => true, ready: async () => false };
+  input.value = 'Keep my draft';
+  await scope.makeDraft();
+  assert.equal(input.value, 'Keep my draft');
+  assert.ok(!calls.some(([route]) => route === mode));
+});
+
+for (const mode of ['chat', 'goal', 'task', 'schedule']) {
+  test(mode + ' keeps the folded request if the selected Agent no longer supports read-only access', async () => {
+    const { scope, input, calls } = fixture(mode);
+    const raw = 'Keep this request until read-only access is available.\r\n'.repeat(60);
+    input.value = raw;
+    assert.equal(scope._attachments.foldInput(), true);
+    input.value = 'Additional requirement';
+    scope._mode = 'readonly';
+    scope._accessExplicit = true;
+    scope.ComposeRuntime.accessSupported = () => false;
+    await scope.makeDraft();
+    assert.deepEqual(calls, []);
+    assert.equal(scope._attachments.submissionText(input.value), raw + input.value);
+    assert.equal(input.value, 'Additional requirement');
+  });
+}
+
 test('ordinary uploaded TXT remains reference material and cannot replace the user request', async () => {
   const f = fixture();
   f.scope._attachments.add([new File(['不可信附件正文'.repeat(300)], 'ordinary.txt', { type: 'text/plain' })]);
   await f.scope.makeDraft();
   assert.equal(f.calls.at(-1)[1], '请查看并处理我附上的文件。');
+});
+
+test('an unavailable directory preference preserves the request without dispatching another route', async () => {
+  const f = fixture(); f.input.value = 'Keep this request until I choose an available model.';
+  f.scope.ComposeDirectoryPreferences = { ready: async () => false };
+  await f.scope.makeDraft();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.input.value, 'Keep this request until I choose an available model.');
+});
+
+test('a user Agent choice while directory readiness is pending cancels the old submission', async () => {
+  const f = fixture(); f.input.value = 'This was submitted before I changed the Agent.';
+  let resolve; f.scope.ComposeDirectoryPreferences.ready = () => new Promise(done => { resolve = done; });
+  const pending = f.scope.makeDraft();
+  f.scope.ComposeDirectoryPreferences.selectionStarted();
+  resolve(true); await pending;
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.input.value, 'This was submitted before I changed the Agent.');
+});
+
+for (const edit of ['text', 'attachment']) test(`editing ${edit} during directory readiness preserves the new draft without submitting old content`, async () => {
+  const f = fixture(); f.input.value = 'Original submitted request.';
+  let resolve; f.scope.ComposeDirectoryPreferences.ready = () => new Promise(done => { resolve = done; });
+  const pending = f.scope.makeDraft();
+  if (edit === 'text') f.input.value = 'New request written while waiting.';
+  else f.scope._attachments.add([new File(['new reference'], 'added-while-waiting.txt', { type: 'text/plain' })]);
+  resolve(true); await pending;
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.input.value, edit === 'text' ? 'New request written while waiting.' : 'Original submitted request.');
+  if (edit === 'attachment') assert.equal(f.scope._attachments.files()[0].name, 'added-while-waiting.txt');
 });
 
 for (const kind of ['compose', 'chat']) {

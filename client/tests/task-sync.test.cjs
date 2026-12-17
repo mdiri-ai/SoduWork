@@ -64,6 +64,45 @@ test('创建载荷只包含客户端可写字段', () => {
   assert.equal(payload.artifactUrl, undefined);
 });
 
+test('historical PUT payloads preserve full title, source and Unicode characters', () => {
+  const title = '旧'.repeat(199) + '😀' + 'tail';
+  const source = '来源😀'.repeat(50);
+  const payload = sync.taskPayload({ title, source });
+  assert.equal(payload.title, title);
+  assert.equal(payload.source, source);
+  assert.deepEqual(sync.reconcileOperation({ kind: 'put' }, null, payload).data, payload);
+});
+
+test('only a length-only blocked PUT receives one compatible replay', () => {
+  const operation = { id: 'legacy', kind: 'put', token: 'original', restore: true,
+    data: { title: '😀'.repeat(201), source: '旧'.repeat(121) }, sentAt: 12,
+    blocked: 'String should have at most 200 characters；String should have at most 120 characters' };
+  const recovered = sync.recoverTaskTextOperation(operation);
+  assert.equal(recovered.token, operation.token);
+  assert.equal(recovered.restore, true);
+  assert.deepEqual(recovered.data, operation.data);
+  assert.equal(recovered.sentAt, undefined);
+  assert.equal(recovered.blocked, undefined);
+  assert.equal(recovered.textCompatibilityRetried, true);
+  assert.equal(operation.sentAt, 12, 'the saved operation is not mutated');
+  assert.equal(sync.recoverTaskTextOperation({ ...recovered, blocked: operation.blocked }), null);
+});
+
+test('compatibility replay never resumes unrelated refusals or counts emoji as two characters', () => {
+  const operation = { id: 'legacy', kind: 'put', data: { source: '旧'.repeat(121) },
+    blocked: 'String should have at most 120 characters' };
+  assert.ok(sync.recoverTaskTextOperation({ ...operation, blockedStatus: 422 }));
+  for (const change of [
+    ...[400, 401, 403, 409, 500].map(blockedStatus => ({ blockedStatus })),
+    { kind: 'patch' }, { kind: 'delete' }, { data: { source: '😀'.repeat(120) } },
+    { blocked: 'HTTP 422: invalid request' },
+    { blocked: operation.blocked + '；Field required' },
+    { blocked: operation.blocked + '；List should have at most 50 items after validation, not 51' },
+    { blocked: '需求创建尚未确认，请在原表单中重试' },
+    { blocked: 'String should have at most 200 characters' },
+  ]) assert.equal(sync.recoverTaskTextOperation({ ...operation, ...change }), null, JSON.stringify(change));
+});
+
 test('未发送的创建与后续修改合并为一次幂等 PUT', () => {
   const merged = sync.mergeOperation(
     { id: 't1', kind: 'put', data: { title: '旧', status: 'todo' } },
@@ -105,6 +144,61 @@ test('显式删除只影响指定任务', () => {
     [{ id: 'a', kind: 'delete' }]
   );
   assert.deepEqual(rows.map((x) => x.id), ['b']);
+});
+
+test('repeated patches and replacement PUTs retain row order without sharing nested input', () => {
+  const server = [{ id: 'a', title: 'A', tags: ['original'] }, { id: 'b', title: 'B' }];
+  const operations = [
+    { id: 'b', kind: 'patch', data: { title: 'First', tags: ['changed'] } },
+    { id: 'a', kind: 'put', data: { title: 'Replaced', progress: [{ text: 'Saved' }] } },
+    { id: 'b', kind: 'patch', data: { title: 'Final' } },
+  ];
+  const rows = sync.applyOperations(server, operations);
+  assert.deepEqual(rows, [
+    { id: 'a', origin: 'local', title: 'Replaced', tags: ['original'], progress: [{ text: 'Saved' }] },
+    { id: 'b', title: 'Final', tags: ['changed'] },
+  ]);
+  rows[0].tags.push('result only');
+  rows[0].progress[0].text = 'Result only';
+  rows[1].tags.push('result only');
+  assert.deepEqual(server[0].tags, ['original']);
+  assert.equal(operations[1].data.progress[0].text, 'Saved');
+  assert.deepEqual(operations[0].data.tags, ['changed']);
+});
+
+test('interleaved inserts, deletions and restoration keep later patches bound to the right row', () => {
+  const rows = sync.applyOperations(
+    [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }, { id: 'c', title: 'C' }],
+    [
+      { id: 'b', kind: 'patch', data: { title: 'Changed B' } },
+      { id: 'new', kind: 'put', data: { title: 'New' } },
+      { id: 'c', kind: 'patch', data: { title: 'Changed C' } },
+      { id: 'a', kind: 'delete' },
+      { id: 'a', kind: 'patch', data: { title: 'Must stay deleted' } },
+      { id: 'b', kind: 'delete' },
+      { id: 'b', kind: 'put', data: { title: 'Restored B' } },
+      { id: 'new', kind: 'patch', data: { status: 'doing' } },
+    ]);
+  assert.deepEqual(rows, [
+    { id: 'b', origin: 'local', title: 'Restored B' },
+    { id: 'new', origin: 'local', title: 'New', status: 'doing' },
+    { id: 'c', title: 'Changed C' },
+  ]);
+});
+
+test('an identity-changing payload refreshes the index for subsequent operations', () => {
+  const rows = sync.applyOperations([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }], [
+    { id: 'a', kind: 'patch', data: { id: 'renamed' } },
+    { id: 'renamed', kind: 'put', data: { id: 'replacement', title: 'Replaced' } },
+    { id: 'replacement', kind: 'patch', data: { status: 'doing' } },
+    { id: 'a', kind: 'patch', data: { title: 'No longer present' } },
+    { id: 'missing', kind: 'patch', data: { title: 'Not a creation' } },
+    { id: 'b', kind: 'unknown', data: { title: 'Ignored' } },
+  ]);
+  assert.deepEqual(rows, [
+    { id: 'replacement', origin: 'local', title: 'Replaced', status: 'doing' },
+    { id: 'b', title: 'B' },
+  ]);
 });
 
 test('queued patch is rebuilt when a field is changed back', () => {

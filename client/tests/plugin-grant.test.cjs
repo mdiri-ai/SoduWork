@@ -9,6 +9,19 @@ const personal = require('../main/personal-plugins');
 const grant = require('../main/pi-session/plugin-grant');
 const platformService = require('../main/platform-connections/index.cjs');
 
+test('built-in creators resolve from the local catalog without any business grants', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-grants-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const opts = { app: { getPath: () => root }, identityOf: () => assert.fail('no Hub grant expected') };
+  for (const pluginId of [personal.BUILDER_ID, personal.SKILL_STUDIO_ID, personal.MCP_STUDIO_ID]) {
+    const resolved = await grant.resolve({ ...opts, pluginIds: [pluginId] });
+    assert.equal(resolved.grant, null);
+    assert.deepEqual(resolved.items.map(item => item.pluginId), [pluginId]);
+    await assert.rejects(grant.resolve({ ...opts, pluginIds: [pluginId, 'remote:business'] }), /不能同时/);
+    await assert.rejects(grant.resolve({ ...opts, pluginIds: [pluginId], appContext: {} }), /不能同时/);
+  }
+});
+
 test('application preflight rejects missing declarations and unsigned connector names before creating a grant', async () => {
   const f = fixture();
   try {
@@ -164,7 +177,7 @@ test('installed account renewal retries a plugin grant only for its original acc
   const localAuth = require('../main/device-auth'), requestAuth = require('../main/device-auth-request');
   localAuth.install({ app: f.app, ipcMain: { handle() {} },
     safeStorage: require('./helpers/device-safe-storage-fixture.cjs').createSafeStorage() });
-  t.after(() => requestAuth.setIdentityRefresher(null));
+  t.after(() => { requestAuth.setIdentityRefresher(null); requestAuth.setRequestAdmission(null); });
   let account = 'alice', enrollments = 0;
   t.mock.method(global, 'fetch', async (url, options) => {
     assert.ok(url.endsWith('/clients/enroll'), 'only the installed account resolver renews the session');

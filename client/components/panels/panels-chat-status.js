@@ -12,31 +12,60 @@
     return i18n.translateText(value);
   }
 
-  function modelDiagnostic(value) {
+  function canSendHistoryDraft(snapshot) {
+    if (!snapshot || snapshot.openBlocked || snapshot.historyRecovery?.bodyMissing) return false;
+    const reason = snapshot.historyRecovery?.reasonCode;
+    if (snapshot.cloudHandoff) return reason === 'HISTORY_CACHED_TASK_COPY' && snapshot.cloudHandoff.workflow === true &&
+      snapshot.cloudHandoff.workflowRecovery?.canRetry !== true;
+    return snapshot.localReplica === true && snapshot.execution?.canContinueOnDevice !== true &&
+      ['HISTORY_UNRESOLVED_TOOLS', 'HISTORY_CACHED_TASK_COPY'].includes(reason);
+  }
+
+  function canReopenHistory(snapshot) {
+    return snapshot?.localReplica === true && !snapshot.openBlocked && !snapshot.cloudHandoff &&
+      snapshot.historyRecovery?.reasonCode === 'HISTORY_INCOMPLETE' && !snapshot.historyRecovery.bodyMissing &&
+      snapshot.execution?.readOnly === true && snapshot.execution.canContinueOnDevice === false;
+  }
+
+  function modelDiagnostic(value, inline = false) {
     const source = String(value || '');
-    const http = source.match(/^(.*)（HTTP ([45]\d{2})）$/);
+    const http = source.match(/^(.*)（HTTP ([45]\d{2})）( \[soduwork-trace:[a-f0-9]{32}\])?$/);
     const detail = http ? http[1] : source;
     // Only our finite, sanitized model diagnostics have this catalog prefix.
     // Unknown provider text must not be translated as an ordinary UI label.
-    const key = 'model.detail.' + detail, translated = tx(key);
-    if (translated === key) return source;
+    const key = 'model.detail.' + detail;
+    const translated = global.SoduWorkI18n?.t?.(key, '');
+    if (!translated || translated === key) return source;
+    if (inline && !http) return translated.replace(/[.。]$/, '');
     return http ? tx('{reason}（HTTP {status}）').replace('{reason}', () => translated)
-      .replace('{status}', () => http[2]) : translated;
+      .replace('{status}', () => http[2]) + (http[3] || '') : translated;
   }
 
   function notice(value) {
     const source = String(value || '');
     const locale = global.SoduWorkI18n?.getLocale?.() || 'zh-CN';
     if (locale === 'zh-CN') return source;
+    const diagnostic = modelDiagnostic(source);
+    if (diagnostic !== source) return diagnostic;
     // Localize system-owned status envelopes only; model replies and user names stay untouched.
     const interrupted = source.match(/^模型服务在回答过程中中断了这一轮(?:（([\s\S]*)）)?。(?:已自动重试 (\d+) 次。)?已有内容和工具结果已保留，(可恢复这一轮继续|请检查模型服务或配置后再继续)。$/);
-    if (interrupted && locale === 'en-US') return [
-      interrupted[1] ? tx('模型服务在回答过程中中断了这一轮（{reason}）。')
-        .replace('{reason}', () => modelDiagnostic(interrupted[1])) : tx('模型服务在回答过程中中断了这一轮。'),
-      interrupted[2] ? tx('已自动重试 {count} 次。').replace('{count}', () => interrupted[2]) : '',
-      tx('已有内容和工具结果已保留，' + interrupted[3] + '。'),
-    ].filter(Boolean).join(' ');
-    const wrapped = source.match(/^(这一轮没发出去|打不开对话|开不了对话|需求执行失败)（([\s\S]*)）$/);
+    if (interrupted) {
+      const [, reason, count, action] = interrupted;
+      const summary = reason ? tx('模型服务在回答过程中中断了这一轮（{reason}）。')
+        .replace('{reason}', () => modelDiagnostic(reason, true)) : tx('模型服务在回答过程中中断了这一轮。');
+      let retry = '';
+      if (count === '1') retry = tx('已自动重试 1 次。');
+      else if (count) retry = tx('已自动重试 {count} 次。').replace('{count}', () => count);
+      return [summary, retry, tx('已有内容和工具结果已保留，' + action + '。')].filter(Boolean).join(' ');
+    }
+    const paused = source.match(/^上一项「([\s\S]+)」尚未完成，请处理后继续队列$/);
+    if (paused) {
+      // The title can contain punctuation or replacement tokens. Only translate the surrounding text.
+      if (paused[1].startsWith('附件 ')) return tx('上一项「附件 {file}」尚未完成，请处理后继续队列')
+        .replace('{file}', () => paused[1].slice('附件 '.length));
+      return tx('上一项「{item}」尚未完成，请处理后继续队列').replace('{item}', () => paused[1]);
+    }
+    const wrapped = source.match(/^(这一轮没发出去|这一轮没跑成|打不开对话|开不了对话|需求执行失败)（([\s\S]*)）$/);
     if (wrapped) return tx(wrapped[1] + '（{reason}）').replace('{reason}', () => notice(wrapped[2]));
     const patterns = [
       ['当前会话没有授权', '请新建会话并开启对应能力后再使用这个插件', true],
@@ -105,10 +134,25 @@
     return tx(LONG_WORK_COPY[(stable + phase) % LONG_WORK_COPY.length]);
   }
 
-  function work(snapshot, pending, ref) {
+  function work(snapshot, pending, ref, firstStage) {
+    if (!ref && firstStage === 'checking') return tx('正在读取执行选项…');
+    if (!ref && pending && firstStage === 'saving') return tx('正在保存…');
+    if (!ref && pending && firstStage === 'opening') return tx('正在准备对话');
     const snap = snapshot || {};
     const execution = snap.execution || {};
     if (!pending && waiting(snap)) return notice(snap.statusText || execution.controlled?.reason || '等待输入');
+    if (snap.status === 'queued') {
+      const position = Math.max(0, Number(execution.queuePosition || 0));
+      const reported = String(snap.statusText || '').trim();
+      // Preserve reported queue diagnostics ahead of stale output or an
+      // optimistic draft. Only the standard position label is reconstructed.
+      if (reported && !(position > 0 && /^排队中(?:\s*·\s*(?:第|前面)\s*\d+\s*项)?$/.test(reported)))
+        return notice(reported);
+      return tx('排队中') + (position > 0 ? ' · ' + tx('第 {count} 项').replace('{count}', () => String(position)) : '');
+    }
+    if (!pending && waitingForStart(snap)) return Number(execution.startupWaitSince) > 0 &&
+      Date.now() - Number(execution.startupWaitSince) >= 90000
+      ? tx('执行环境启动时间较长，可停止后检查底座状态') : tx('等待启动');
     const harness = execution.harness || {};
     if (snap.modelRetry && snap.modelRetry.active) {
       const remaining = Math.ceil((Number(snap.modelRetry.retryAt) - Date.now()) / 1000);
@@ -171,6 +215,28 @@
       snapshot?.pendingPermissions?.length || snapshot?.execution?.waitingPermission);
   }
 
+  function waitingForStart(snapshot) {
+    return snapshot?.status === 'queued' || snapshot?.execution?.waitingForStart === true;
+  }
+
+  function activeCompletion(snapshot) {
+    const execution = snapshot?.execution;
+    const queue = execution?.turnQueue;
+    if (!queue?.activeQueueId) return null;
+    const receipt = queue.tasks?.find(task => task.queueId === queue.activeQueueId && task.status === 'completed');
+    if (receipt) return Number(receipt.at) || 0;
+    if (execution.timingTurn === queue.activeQueueId && execution.controlled?.status === 'completed')
+      return Number(execution.terminalAt) || 0;
+    return null;
+  }
+
+  function canStopGeneration(snapshot) {
+    const execution = snapshot?.execution || {};
+    return activeCompletion(snapshot) === null &&
+      (['streaming', 'queued'].includes(snapshot?.status) || execution.running === true || execution.waitingForStart === true ||
+        ['executing', 'implementing', 'reviewing', 'repairing'].includes(execution.quality?.phase));
+  }
+
   function runtimeBusy(snapshot, pending, pendingSentAt) {
     const snap = snapshot || {};
     // An occupied queue is not evidence of model execution while it waits.
@@ -180,6 +246,9 @@
     const queue = execution.turnQueue || {};
     const terminalAt = Number(execution.terminalAt || 0);
     const sentAt = Number(pendingSentAt || 0);
+    const completedAt = activeCompletion(snap);
+    // The finished turn can still own the queue while its output is saved.
+    if (completedAt !== null) return Boolean(pending && completedAt > 0 && sentAt > completedAt);
     const pendingAfterTerminal = Boolean(pending && terminalAt > 0 &&
       Number.isFinite(sentAt) && sentAt >= terminalAt);
     const queuedAfterTerminal = Number(execution.queued || 0) > 0;
@@ -382,6 +451,22 @@
     }
     function elapsedMs() {
       const current = state();
+      const execution = current.snap?.execution || {};
+      if (!current.pending && execution.configured && current.snap?.taskGoal &&
+          Number.isFinite(execution.elapsedMs)) {
+        // Goal budgets accumulate across native turns. A new process start
+        // must not replace the elapsed time acknowledged for earlier turns.
+        const since = Number(execution.elapsedObservedAt || 0);
+        return Math.max(0, execution.elapsedMs) + (execution.running && since > 0
+          ? Math.max(0, Date.now() - since) : 0);
+      }
+      if (!current.pending && typeof execution.executionStartedAt === 'number') {
+        if (execution.executionStartedAt <= 0) return 0;
+        // Runner admission time is not model execution time. An authoritative
+        // start replaces the optimistic submit clock, including after restore.
+        return execution.running ? Math.max(0, Date.now() - execution.executionStartedAt)
+          : Math.max(0, Number(execution.elapsedMs) || 0);
+      }
       if (!current.pending && waiting(current.snap)) return snapshotElapsedMs();
       const completed = completedElapsedMs(current);
       if (current.snap?.execution?.cloud && !current.pending && snapshotElapsedMs() === null) return null;
@@ -408,7 +493,7 @@
       const base = String(baseText == null
         ? (typeof current.workStatus === 'function' ? current.workStatus() : work(current.snap, current.pending, current.ref))
         : baseText).trim();
-      if (!current.pending && waiting(current.snap)) return base;
+      if (current.snap?.status === 'queued' || !current.pending && (waiting(current.snap) || waitingForStart(current.snap))) return base;
       if (Number(elapsed || 0) < 12000) return base;
       const slot = Math.floor((Number(elapsed || 0) - 12000) / 14000);
       const promo = tx(promos[slot % promos.length]);
@@ -423,9 +508,17 @@
       copy.textContent = displayText(elapsedMs());
       copy.classList.remove('swap');
     }
-    function metricsHtml(busy) {
+    function metricsHtml(busy, savedRecoveryEnded = false) {
+      const current = state();
+      if (current.snap?.status === 'queued' || !current.pending && waitingForStart(current.snap)) {
+        const label = current.snap.status === 'queued' ? '排队中' : '等待启动';
+        return '<div data-chat-node="turn-metrics" class="nturn-metrics" aria-label="' + escape(tx('当前工作统计')) + '">' +
+          '<span class="nstatus-metric"><span data-thinking-label>' + tx(label) + '</span> ' +
+          '<b data-thinking-elapsed>' + elapsedText(queueElapsedMs(current)) + '</b></span></div>';
+      }
       const tokens = tokenInfo();
-      const label = busy ? '处理中' : '已处理';
+      const failed = savedRecoveryEnded || ['failed', 'unreachable', 'no-output', 'incomplete'].includes(current.snap?.status);
+      const label = busy ? '处理中' : failed ? '执行失败' : '已处理';
       return '<div data-chat-node="turn-metrics" class="nturn-metrics" aria-label="' + escape(tx('当前工作统计')) + '">' +
         '<span class="nstatus-metric"><span data-thinking-label>' + tx(label) + '</span> ' +
         '<b data-thinking-elapsed>' + elapsedText(elapsedMs()) + '</b></span><span class="nstatus-divider">·</span>' +
@@ -434,8 +527,37 @@
         '<b data-thinking-tokens>' + (tokens.known || tokens.initial ? tokenText(tokens.value) : '—') +
         '</b><em>tokens</em></span></div>';
     }
+    function queueElapsedMs(current) {
+      const execution = current.snap?.execution || {};
+      if (current.snap?.status !== 'queued' && Number(execution.startupWaitSince) > 0)
+        return Math.max(0, Date.now() - Number(execution.startupWaitSince));
+      if (Number(execution.submittedAt) > 0) return Math.max(0, Date.now() - Number(execution.submittedAt));
+      return typeof execution.queueWaitMs === 'number' ? Math.max(0, execution.queueWaitMs) : null;
+    }
     function statusHtml(busy) {
       const current = state();
+      const notices = [];
+      const reasonCode = current.snap?.historyRecovery?.reasonCode;
+      const reopen = current.ref && current.sessionId && canReopenHistory(current.snap);
+      const newChatLabel = current.snap?.localReplica && (reasonCode === 'HISTORY_TOO_LARGE' ? '新建对话' :
+        reasonCode === 'NATIVE_SEGMENT_UNAVAILABLE' ? '在新对话中继续' : '');
+      // After a failed open the error panel already provides the reason and retry.
+      const failedOpen = !current.ref && ['HISTORY_INCOMPLETE', 'HISTORY_CONCURRENT_UPDATE'].includes(reasonCode);
+      if (!failedOpen && !canSendHistoryDraft(current.snap) &&
+          (current.snap?.historyRecovery?.bodyMissing ||
+          current.snap?.historyRecovery?.incomplete || reasonCode === 'HISTORY_RETIRED_TOOL_RECEIPT' ||
+          current.snap?.localReplica && !current.snap.execution?.canContinueOnDevice))
+        notices.push(current.snap.historyRecovery?.reason || '这条历史当前仅可查看');
+      if (!busy && (current.snap?.artifactCaptureWarning || current.snap?.artifactBackupIncomplete))
+        notices.push(current.snap.artifactCaptureWarning || '部分成果尚未保存到会话档案，请保留原工作目录');
+      if (notices.length) {
+        let action = '';
+        if (newChatLabel) action = '<button type="button" data-new-chat-from-history>' + escape(tx(newChatLabel)) + '</button>';
+        else if (reopen) action = '<button type="button" data-session-retry>' + escape(tx('重新打开会话')) + '</button>';
+        return '<div data-chat-node="runtime-status" class="nstatus show"><span class="nstatus-copy' +
+          (newChatLabel || reopen || reasonCode === 'HISTORY_UNCONFIRMED_USER_TAIL' ? ' nstatus-history-reason' : '') + '">' +
+          notices.map(note => escape(tx(note))).join('<br>') + '</span>' + action + '</div>';
+      }
       if (!current.pending && waiting(current.snap)) return '<div data-chat-node="runtime-status" class="nstatus show">' +
         '<span class="nstatus-copy">' + escape(work(current.snap, '', current.ref)) + '</span></div>';
       return '<div data-chat-node="runtime-status" class="nstatus' + (busy ? ' show' : '') + '">' +
@@ -461,7 +583,8 @@
       const status = doc && doc.querySelector('#nchatList [data-chat-node="runtime-status"]');
       if (!thinkingStartedAt) return;
       const metrics = doc && doc.querySelector('#nchatList [data-chat-node="turn-metrics"]');
-      const elapsed = elapsedMs();
+      const elapsed = current.snap?.status === 'queued' || !current.pending && waitingForStart(current.snap)
+        ? queueElapsedMs(current) : elapsedMs();
       const elapsedNode = metrics?.querySelector('[data-thinking-elapsed]');
       const tokenNode = metrics?.querySelector('[data-thinking-tokens]');
       const tokens = tokenInfo();
@@ -470,7 +593,7 @@
       if (elapsedNode) elapsedNode.textContent = elapsedText(elapsed);
       if (tokenNode) tokenNode.textContent = tokens.known || tokens.initial ? tokenText(tokens.value) : '—';
       const statusCopy = status?.querySelector('.nstatus-copy');
-      if (statusCopy && !((current.snap && current.snap.execution) || {}).stalled) {
+      if (statusCopy && (!((current.snap && current.snap.execution) || {}).stalled || waitingForStart(current.snap))) {
         statusCopy.textContent = displayText(elapsed);
       }
     }
@@ -522,7 +645,7 @@
     function refreshSlowStatus() {
       const current = state();
       const execution = (current.snap && current.snap.execution) || {};
-      if (!execution.stalled) return;
+      if (!execution.stalled || waitingForStart(current.snap)) return;
       const slot = Math.floor(Date.now() / 14000);
       if (slot === slowStatusSlot) return;
       slowStatusSlot = slot;
@@ -537,7 +660,7 @@
       copy.classList.add('swap');
     }
     function syncSlowStatusTicker(active) {
-      if (!active) { stopSlowStatusTicker(); return; }
+      if (!active || waitingForStart(state().snap)) { stopSlowStatusTicker(); return; }
       if (slowStatusTimer) return;
       slowStatusSlot = Math.floor(Date.now() / 14000);
       slowStatusTimer = setInterval(refreshSlowStatus, 1200);
@@ -554,7 +677,8 @@
     };
   }
 
-  const api = { notice, longWork, rotating, work, runtimeBusy, createThinking, outputTokens: usageValue, estimateOutput };
+  const api = { notice, longWork, rotating, work, runtimeBusy, canStopGeneration, canSendHistoryDraft, canReopenHistory, createThinking,
+    outputTokens: usageValue, estimateOutput };
   global.ChatStatus = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

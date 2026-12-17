@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_handoff_target_diagnostics import TargetDiagnosticsTests as _Base
+from handoff_test_support import HandoffFixture
 from app import db, models
 from app.automation_models import ExecutionEvent, ExecutionSession, RunnerNode
 from app.services import ai_local, execution_sessions, im_execution, local_base, local_ctx, local_stream, turn_correlation
@@ -44,6 +44,15 @@ class RuntimeCorrelationTests(unittest.TestCase):
         self.assertEqual((ends[0]["round"], ends[0]["admissionKey"], ends[0]["turnState"]), (2,"comment:mobile-turn","done"))
         self.assertEqual(archived[-1]["admissionKey"], "comment:desktop-turn")
         self.assertEqual(archived[-1]["round"], 3)
+
+    def test_only_a_local_dispatch_can_record_a_bounded_desktop_submission(self):
+        context = {"conversationSubmissionId": "first-runner-test"}
+        self.assertEqual(turn_correlation.desktop_submission({"_eventDestination": "local"}, context),
+                         {"submissionId": "first-runner-test"})
+        self.assertEqual(turn_correlation.desktop_submission({"_eventDestination": "hub"}, context), {})
+        for invalid in [None, "", "one\ntwo", "x" * 65, 42]:
+            self.assertEqual(turn_correlation.desktop_submission(
+                {"_eventDestination": "local"}, {"conversationSubmissionId": invalid}), {})
 
     def test_heartbeat_pagination_keeps_old_turn_identity_and_late_terminal_marker(self):
         for i in range(305):
@@ -111,9 +120,7 @@ class RuntimeCorrelationTests(unittest.TestCase):
         self.assertEqual(local_base._read_events(self.ref)[-1]["admissionStartSeq"], 0)
 
 
-class HubCorrelationTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = _Base.asyncSetUp
-    asyncTearDown = _Base.asyncTearDown
+class HubCorrelationTests(HandoffFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_native_answers_keep_full_text_through_heartbeat_and_im_reply(self):
         shapes = {

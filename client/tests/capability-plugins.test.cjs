@@ -241,7 +241,9 @@ test('插件、连接器和基础能力使用紧凑、响应式、低干扰目�
   assert.match(pluginJs, /toneClass/);
   assert.match(pluginCss, /max-width:1280px/);
   assert.match(pluginCss, /\.cap-plugin-quality/);
-  assert.match(catalogCss, /\.cap-toolbar-inner/);
+  const hubCss = read('components/panels/capability-hub.css');
+  assert.match(hubCss, /\.cap-toolbar-inner/);
+  assert.match(hubCss, /--cap-primary:\s*var\(--accent\)/);
   assert.match(catalogCss, /\.cap-tab-market \.cap-category-filters/,
     '市场筛选条必须使用与其他标签页相同的阅读宽度');
   assert.match(catalogCss, /\.cap-tab-market \.cap-market-list/,
@@ -266,7 +268,8 @@ test('插件、连接器和基础能力使用紧凑、响应式、低干扰目�
 test('员工技能目录只展示当前可用或可立即同步的工作方法', () => {
   const shell = read('components/panels/panels-capabilities.js');
   const css = read('components/panels/panels-capabilities.css');
-  assert.match(shell, /filter\(skillSelectable\)\.filter\(matches\)/);
+  assert.match(shell, /const available = .*\.filter\(skillSelectable\)/);
+  assert.match(shell, /const visible = available\.filter\([^;]*matches\(item\)/);
   assert.doesNotMatch(shell, /blocked\.map\(skillCard\)|暂不可用|classList\.contains\('blocked'\)/);
   assert.doesNotMatch(css, /cap-blocked-section|cap-blocked-head|cap-blocked-body/);
 });
@@ -330,7 +333,7 @@ test('task handoff only shows approved, runnable methods and current-device agen
   assert.match(picker, /_fwpBind\(tid, box, null, _fwdOptions\)/);
   assert.match(picker, /id="fwdPluginSelect"/);
   assert.match(picker, /id="fwdAgentSelect"/);
-  assert.match(picker, /默认不用插件，可选择内置或已安装的插件/);
+  assert.match(picker, /默认不用插件，可选择内置、个人或已安装的企业插件/);
   assert.doesNotMatch(picker, /暂无可选插件，可以直接交给 Agent 执行/);
   assert.match(picker, /const ready = _fwpReady\(plugin, _fwdOptions\)/);
   assert.match(picker, /_fwdPickerOption\(plugin\.bindingId, _fwdLocalizedLabel\(parts\), selectedId, !ready, parts\)/);
@@ -474,10 +477,10 @@ test('共享弹窗切换到发布回执前清理详情、版本和制作器布�
   const start = source.indexOf('  function openModal(title, sub, body, foot)');
   const end = source.indexOf('  function closeModal()', start);
   assert.ok(start > 0 && end > start);
-  const stale = new Set(['cap-plugin-detail-modal', 'cap-plugin-maker-modal', 'cap-plugin-version-modal']);
+  const stale = new Set(['cap-plugin-detail-modal', 'cap-plugin-maker-modal', 'cap-plugin-version-modal', 'cap-hub-drawer']);
   const node = { classList: { remove(...names) { names.forEach(x => stale.delete(x)); } } };
   const fields = {};
-  const layer = { hidden: true, querySelector(selector) {
+  const layer = { hidden: true, classList: node.classList, querySelector(selector) {
     if (selector === '.cap-modal') return node;
     return fields[selector] || (fields[selector] = {});
   } };

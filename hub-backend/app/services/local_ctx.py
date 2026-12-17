@@ -9,10 +9,22 @@ import time
 import uuid
 from pathlib import Path
 
-from .local_base import (_COMPACT_AT, _CTX_WINDOW_DEFAULT, _LOCK, _MEM_LINES, _PROFILES,
-                         _RUNS, _WIN, _append_events)
-from .local_base import _env_for, _opencode_bin
-from .local_base import _save_meta, _store_dir
+from .local_base import (
+    _COMPACT_AT,
+    _CTX_WINDOW_DEFAULT,
+    _LOCK,
+    _PROFILES,
+    _RUNS,
+    _WIN,
+    _append_events,
+    _env_for,
+    _opencode_bin,
+    _save_meta,
+    _store_dir,
+    history_write_error,
+)
+from .opencode_runtime_config import OpenCodeEnvironmentError
+from .opencode_session_migration import OpenCodeSessionMigrationError
 
 log = logging.getLogger("uvicorn.error")
 
@@ -31,10 +43,11 @@ def _oc_compact(run: dict) -> bool:
     """Compact OpenCode's persisted session through a temporary server's summarize API. Avoid the
     unsupported compact command path.
     """
-    from .local_stream import _kill_pid_tree
     import urllib.error
     import urllib.request
     from urllib.parse import quote
+
+    from .local_stream import _kill_pid_tree
     exe = _opencode_bin()
     sid = run.get("cliSid")
     if not (exe and sid):
@@ -44,6 +57,10 @@ def _oc_compact(run: dict) -> bool:
     env = _env_for(_PROFILES["opencode"], run.get("cfg") or {})
     srv = None
     try:
+        from .opencode_session_migration import migrate_session
+        migrate_session(env, sid, run["ws"], exe)
+        if run.get("stopping"):
+            return False
         srv = subprocess.Popen([exe, "serve", "--port", str(port), "--hostname", "127.0.0.1"],
                                cwd=run["ws"], env=env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL,
@@ -67,6 +84,8 @@ def _oc_compact(run: dict) -> bool:
             headers={"Content-Type": "application/json"}, method="POST")
         with opener.open(req, timeout=120) as r:
             return r.status == 200
+    except (OpenCodeSessionMigrationError, OpenCodeEnvironmentError):
+        raise
     except Exception as e:  # noqa: BLE001
         log.warning("压缩上下文失败 %s: %s", (run.get("cliSid") or "")[:12], type(e).__name__)
         return False
@@ -85,58 +104,73 @@ def _note(ref: str, text: str, kind: str = "sys") -> None:
         if run is None:
             return
         seq = int(run.get("seq") or 0) + 1
-        run["seq"] = seq
         it = {"seq": seq, "kind": kind, "tool": "", "text": text,
               "at": _now_iso(), "seg": run.get("segment", 1)}
         from . import turn_correlation
         turn_correlation.stamp(run, it)
-        run["lines"] = (run.get("lines") or []) + [it]
-        del run["lines"][:-_MEM_LINES]
-    _append_events(ref, [it])
+        _append_events(ref, [it])
 
 
-def _cancelled(ref: str) -> bool:
+def _same_execution(ref: str, run: dict, worker) -> bool:
+    """Check a captured preparation owner while the run lock is held."""
+    return _RUNS.get(ref) is run and run.get("_workerIdentity") is worker
+
+
+def _cancelled(ref: str, expected_run: dict | None = None, worker=None) -> bool:
     with _LOCK:
+        if expected_run is not None and not _same_execution(ref, expected_run, worker):
+            return True
         run = _RUNS.get(ref)
         return not run or bool(run.get("stopping")) or run.get("state") == "stopped"
 
 
-def _settle_cancel(ref: str) -> bool:
-    if not _cancelled(ref):
-        return False
+def _settle_cancel(ref: str, expected_run: dict | None = None, worker=None) -> bool:
     with _LOCK:
+        # A retired preparation ends without settling or persisting its successor.
+        if expected_run is not None and not _same_execution(ref, expected_run, worker):
+            return True
         run = _RUNS.get(ref)
+        if run and not run.get("stopping") and run.get("state") != "stopped":
+            return False
         if run:
             run.update(state="stopped", stopping=False, ended=time.time(),
                        contextCompacting=False, error="你把它叫停了", cfg={})
-    _save_meta(ref)
+            _save_meta(ref)
     return True
 
 
-def _try_compact(ref: str, why: str) -> bool:
+def _try_compact(ref: str, why: str, expected_run: dict | None = None, worker=None) -> bool:
     with _LOCK:
+        if expected_run is not None and not _same_execution(ref, expected_run, worker):
+            return False
         run = _RUNS.get(ref)
         prof = _PROFILES.get((run or {}).get("cli") or "")
         if not run or not prof or not prof.get("compact") or run.get("stopping"):
             return False
+        worker = run.get("_workerIdentity")
         run["contextCompacting"] = True
-    _note(ref, f"上下文{why}，正在自动压缩…")
+        _note(ref, f"上下文{why}，正在自动压缩…")
     ok = False
     try:
         ok = bool(prof["compact"](run))
+    except (OpenCodeSessionMigrationError, OpenCodeEnvironmentError):
+        raise
     except Exception as e:
         log.warning("压缩失败 %s: %s", ref[:8], type(e).__name__)
     finally:
         with _LOCK:
-            run["contextCompacting"] = False
-    if ok and not _cancelled(ref):
-        with _LOCK:
+            if _same_execution(ref, run, worker):
+                run["contextCompacting"] = False
+    with _LOCK:
+        if not _same_execution(ref, run, worker):
+            return False
+        if ok and not _cancelled(ref, run, worker):
             run["compacted"] = int(run.get("compacted") or 0) + 1
             # Watermark is unknown until the next measured step; do not present
             # the previous full context as the post-compaction measurement.
             run["tokens"] = {}
-        _note(ref, "上下文已压缩，继续当前工作。")
-    _save_meta(ref)
+            _note(ref, "上下文已压缩，继续当前工作。")
+        _save_meta(ref)
     return ok
 
 
@@ -195,7 +229,9 @@ def _relay(ref: str, prompt: str) -> bool:
         if run.get("stopping") or _goal_recovery_blocked(run):
             return False
         old_sid = run.get("cliSid") or (ref if prof.get("own_session") else "")
-        run.setdefault("contextSegments", []).append({"sid": old_sid, "segment": run.get("segment", 1)})
+        if run.get("contextSegments") is None:
+            run["contextSegments"] = []
+        run["contextSegments"].append({"sid": old_sid, "segment": run.get("segment", 1)})
         run["segment"] = int(run.get("segment") or 1) + 1
         native_sid = str(uuid.uuid4())
         run["cliSid"] = native_sid if prof.get("own_session") else ""
@@ -227,6 +263,8 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
         run = _RUNS.get(ref)
         if not run:
             return {"ok": False, "error": "这个本地会话已经不在了"}
+        if error := history_write_error(run):
+            return {"ok": False, "error": error}
         if run.get('_hostCleanup'):
             return {"ok": False, "error": "The previous execution host is still stopping"}
         if recovery and (run.get("_accessTransition") or {}).get("cancelled"):
@@ -263,6 +301,14 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
             skill_read_scope.for_run(scoped, fresh, recovery=recovery)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
+        # The original capability gate owns terminal access across credential
+        # scrubbing and restarts; a new skill selection never creates a grant.
+        if "requiredCapabilities" not in fresh and run.get("terminalCapability") is True:
+            fresh["requiredCapabilities"] = ["terminal"]
+            cfg = fresh
+        if run.get("cli") == "pi":
+            fresh["skillPaths"] = [row["path"] for row in scoped.get("skillSelection") or []]
+            cfg = fresh
         old_policy = run.get("accessPolicy")
         from . import codex_account_acp
         if issue := codex_account_acp.legacy_policy_issue(run, fresh.get("accessPolicy", old_policy)):
@@ -273,7 +319,10 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
             return {"ok": False, "code": "ACCESS_REAUTHORIZATION_REQUIRED",
                     "error": "Please confirm the access policy before resuming this session"}
         try:
-            policy = access_policy.prepare(run["cli"], fresh.get("accessPolicy", old_policy), run["ws"])
+            from .runner_event_scope import is_local
+            policy = access_policy.prepare_turn(
+                run["cli"], fresh.get("accessPolicy", old_policy), run["ws"], mode=run.get("mode"),
+                local_dialogue=is_local(run, ref) and run.get("conversationMode") == "adaptive")
         except access_policy.PolicyError as exc:
             return {"ok": False, "code": exc.code, "error": str(exc)}
         if policy:
@@ -299,6 +348,8 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
             fresh["_soduwork_agent_mode"] = run["mode"]
             cfg = fresh
         if cfg:
+            if "requiredCapabilities" in cfg:
+                run["terminalCapability"] = "terminal" in (cfg["requiredCapabilities"] or [])
             run["cfg"] = _merge_runtime_cfg(run.get("cfg"), cfg)
             win, known = _window_for(run["cfg"])
             if known or (cfg.get("llm") or {}).get("model"):
@@ -347,20 +398,23 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
         for key in ("failureKind", "failurePath", "gitDelivery"):
             run.pop(key, None)
         run.setdefault("firstStarted", run["started"])
+        worker = run.get("_workerIdentity")
     exe = prof and prof["bin"]()
     if not exe:
         with _LOCK:
+            if _settle_cancel(ref, run, worker):
+                return {"ok": True, "stopped": True}
             run.update(state="failed", error="CLI 不见了")
-        _save_meta(ref)
+            _save_meta(ref)
         return {"ok": False, "error": "CLI 不见了"}
     try:
         from .local_base import ctx_pct
         near_full = run.get("ctxWindowKnown") and ctx_pct(run) >= _COMPACT_AT * 100
         if not recovery and near_full:
-            if not _try_compact(ref, "接近上限") and not _cancelled(ref):
+            if not _try_compact(ref, "接近上限", run, worker) and not _cancelled(ref, run, worker):
                 if _relay(ref, text):
                     return {"ok": True}
-        if _settle_cancel(ref):
+        if _settle_cancel(ref, run, worker):
             return {"ok": True, "stopped": True}
         start = run.pop("_executionStart", None)
         if start:
@@ -381,9 +435,13 @@ def prepare_resume(ref: str, text: str, cfg: dict | None, *, recovery: bool = Fa
         return {"ok": True}
     except Exception as error:
         with _LOCK:
-            run.update(state="failed", error="上下文恢复失败：" + type(error).__name__)
-        _save_meta(ref)
-        return {"ok": False, "error": run["error"]}
+            if _settle_cancel(ref, run, worker):
+                return {"ok": True, "stopped": True}
+            message = (str(error) if isinstance(error, (OpenCodeSessionMigrationError, OpenCodeEnvironmentError))
+                       else "上下文恢复失败：" + type(error).__name__)
+            run.update(state="failed", error=message)
+            _save_meta(ref)
+        return {"ok": False, "error": message}
 
 
 def _goal_recovery_blocked(run: dict) -> bool:
@@ -404,17 +462,24 @@ def _recover_overflow(ref: str) -> bool:
         tried = int(run.get("overflowTried") or 0)
         run["overflowTried"] = tried + 1
         prompt = run.get("contextRequest", run.get("lastPrompt", ""))
+        worker = run.get("_workerIdentity")
     if tried >= 2:
         _note(ref, "本轮自动压缩仍未能满足模型限制。历史已保留，可以调整模型或继续发送新消息。")
         return False
     try:
-        if tried == 0 and _try_compact(ref, "已满"):
-            if _settle_cancel(ref):
+        if tried == 0 and _try_compact(ref, "已满", run, worker):
+            if _settle_cancel(ref, run, worker):
                 return True
             return bool(prepare_resume(ref, prompt, None, recovery=True).get("ok"))
-        if _settle_cancel(ref):
+        if _settle_cancel(ref, run, worker):
             return True
         return _relay(ref, prompt)
+    except (OpenCodeSessionMigrationError, OpenCodeEnvironmentError) as error:
+        with _LOCK:
+            if _settle_cancel(ref, run, worker):
+                return True
+            _note(ref, str(error))
+        return False
     except Exception as error:
         log.warning("上下文恢复失败 %s: %s", ref[:8], type(error).__name__)
         return False

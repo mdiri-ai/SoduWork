@@ -22,7 +22,7 @@ async function mountRuntime(t) {
   t.mock.method(globalThis, 'clearInterval', (timer) => timers.delete(timer))
   const props = {
     providers: [], models: [],
-    catalogActions: React.createElement('button', { 'data-catalog-action': true }, '组织默认调用'),
+    catalogActions: React.createElement('button', { 'data-catalog-action': true }, '接一个服务'),
   }
   const dependencies = {
     '../api.js': { api: { modelRuntime() {
@@ -77,6 +77,55 @@ function assertDisclosure(page, expanded, expectedId) {
   return body.props.id
 }
 const toggle = (page) => page.act(() => byClass(page, 'model-runtime-services-head').props.onClick())
+
+test('overview starts compact while catalog actions and truthful live counts remain visible', async t => {
+  const page = await mountRuntime(t)
+  page.render({ ...page.props, catalogCounts: { providers: 11, models: 1 }, catalogSummary: React.createElement('section', null, '目录配置') })
+  const button = () => byClass(page, 'model-runtime-overview-toggle')
+  const body = () => byClass(page, 'model-runtime-overview-body')
+  assert.equal(button().props['aria-expanded'], false)
+  assert.equal(body().props.hidden, true)
+  assert.equal(button().props['aria-controls'], body().props.id)
+  assert.equal(contains(body(), byClass(page, 'model-runtime-actions')), false)
+  assert.equal(contains(body(), byClass(page, 'model-runtime-quick-stats')), false)
+  assert.match(textOf(byClass(page, 'model-runtime-quick-stats')), /服务总数11模型总数1正在生成—排队等待—/)
+  page.requests[0].resolve(runtimeData())
+  await page.flush()
+  assert.match(textOf(byClass(page, 'model-runtime-quick-stats')), /正在生成2排队等待1/)
+  page.act(() => button().props.onClick())
+  const id = body().props.id
+  assert.equal(body().props.hidden, false)
+  assert.equal(button().props['aria-expanded'], true)
+  const polling = page.poll()
+  page.requests[1].resolve(runtimeData(7))
+  await polling; await page.flush()
+  assert.equal(body().props.id, id)
+  assert.equal(body().props.hidden, false)
+  assert.match(textOf(byClass(page, 'model-runtime-quick-stats')), /正在生成7/)
+  page.act(() => button().props.onClick())
+  assert.equal(body().props.hidden, true)
+  assert.equal(capacityButton(page).props.disabled, false)
+})
+
+test('collapsed overview keeps failures and retry visible without hiding stale-data warnings', async t => {
+  const page = await mountRuntime(t)
+  page.requests[0].resolve(runtimeData())
+  await page.flush()
+  const polling = page.poll()
+  page.requests[1].reject(new Error('fixture refresh failed'))
+  await polling; await page.flush()
+  const body = byClass(page, 'model-runtime-overview-body')
+  assert.equal(body.props.hidden, true)
+  const alert = byClass(page, 'model-runtime-state')
+  assert.equal(contains(body, alert), false)
+  assert.match(textOf(alert), /刷新失败/)
+  assert.match(textOf(byClass(page, 'model-runtime-quick-stats')), /正在生成2/)
+  retry(page)
+  page.requests[2].resolve(runtimeData(3))
+  await page.flush()
+  assert.equal(byClass(page, 'model-runtime-state'), undefined)
+  assert.equal(byClass(page, 'model-runtime-overview-body').props.hidden, true)
+})
 
 function descendants(value, predicate) {
   if (Array.isArray(value)) return value.flatMap(child => descendants(child, predicate))
@@ -199,6 +248,7 @@ test('refresh failures keep clearly marked prior values and retry updates them w
   assert.deepEqual(cardValues(page, 'model-load-card'), ['2', '1'])
   const alert = byClass(page, 'model-runtime-state')
   assert.ok(textOf(alert).includes('刷新失败，以下显示上次成功读取的数据。'))
+  assert.match(textOf(byClass(page, 'model-runtime-services-body')), /service-1 \/ model-1/)
   assert.equal(capacityButton(page).props.disabled, true, 'stale policy cannot open for editing')
   retry(page)
   await page.poll()
@@ -208,6 +258,57 @@ test('refresh failures keep clearly marked prior values and retry updates them w
   assert.equal(byClass(page, 'model-runtime-state'), undefined)
   assert.equal(cardValues(page, 'model-load-card')[0], '7')
   assertDisclosure(page, true, id)
+})
+
+test('concurrency settings distinguish a blank queue from zero and locate invalid overrides before saving', async t => {
+  const saves = []
+  const policy = {
+    globalConcurrent: 16, providerConcurrent: 8, keyConcurrent: 4, modelConcurrent: 4, userConcurrent: 2,
+    queueSize: 20, userQueueSize: 4, queueTimeout: 30, requestTimeout: 600, readTimeout: 120, connectTimeout: 10,
+    providers: {}, models: { one: 1 },
+  }
+  const page = await createComponentHarness(new URL('../src/screens/ModelRuntime.jsx', import.meta.url), {
+    privateExports: ['CapacityForm'], exportName: 'CapacityForm',
+    props: {
+      initial: { policy, revision: 4 }, providers: [{ id: 'service', name: 'Service' }],
+      models: [{ id: 'one', name: 'One' }, { id: 'two', name: 'Two' }], onClose() {}, onSaved() {},
+    },
+    dependencies: {
+      '../api.js': { api: { saveModelRuntime: async payload => saves.push(payload) } },
+      '../ui.jsx': { Icon: 'Icon', Modal: 'Modal', SelectMenu: 'SelectMenu', toast() {} },
+      './model-runtime.css': {},
+    },
+  })
+  t.after(() => page.unmount())
+  const field = label => page.nodes(node => node.type === 'input' &&
+    (node.props['aria-label'] === label || node.props.name === label))[0]
+  const change = (node, value) => page.act(() => node.props.onChange({ target: { value } }))
+  const save = async () => {
+    const foot = page.nodes(node => node.type === 'Modal')[0].props.foot
+    page.act(page.nodes(node => node.type === 'button' && node.props.children === '保存', foot)[0].props.onClick)
+    await page.flush()
+  }
+  const queue = () => page.nodes(node => node.type === 'input' && node.props.min === 0)[0]
+  change(queue(), '')
+  assert.equal(queue().props.value, '')
+  await save()
+  assert.equal(saves.length, 0)
+  assert.equal(queue().props['aria-invalid'], true)
+  change(queue(), '0')
+  change(field('服务并发上限'), '4097')
+  await save()
+  assert.equal(saves.length, 0)
+  assert.equal(field('服务并发上限').props['aria-invalid'], true)
+  change(field('服务并发上限'), '4')
+  change(field('模型并发上限'), '2.5')
+  change(page.nodes(node => node.type === 'SelectMenu')[1], 'two')
+  await save()
+  assert.equal(saves.length, 0)
+  assert.equal(page.nodes(node => node.type === 'SelectMenu')[1].props.value, 'one')
+  assert.equal(field('模型并发上限').props['aria-invalid'], true)
+  change(field('模型并发上限'), '')
+  await save()
+  assert.deepEqual(saves, [{ policy: { ...policy, queueSize: 0, providers: { service: 4 }, models: {} }, expectedRevision: 4 }])
 })
 
 test('load limits and hourly outcomes have independent numbers; absent wait samples are unavailable', async (t) => {

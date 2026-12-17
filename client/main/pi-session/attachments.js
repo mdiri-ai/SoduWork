@@ -1,5 +1,5 @@
 /*
- * Stage conversation attachments in the workspace and expose them through agent context.
+ * Stage conversation attachments in session-owned storage and expose them through agent context.
  * Normalize trusted file-picker paths and clipboard bytes with shared limits and safe
  * names.
  */
@@ -7,17 +7,20 @@
 
 const fs = require('fs/promises');
 const path = require('path');
+const os = require('node:os');
+const secretFile = require('../../core/connector-secret-file');
+const { isSvgAttachment } = require('../conversation/svg-source.cjs');
 
 const MAX_FILES = 20;
 const MAX_BYTES = 256 * 1024 * 1024;
 const IMAGE_BYTES = 20 * 1024 * 1024;
 const IMAGE_TYPES = Object.freeze({
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml',
 });
 const IMAGE_ANALYSIS_TYPES = Object.freeze({
   ...IMAGE_TYPES,
-  '.avif': 'image/avif', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
+  '.avif': 'image/avif', '.bmp': 'image/bmp',
   '.tif': 'image/tiff', '.tiff': 'image/tiff', '.heic': 'image/heic',
   '.heif': 'image/heif', '.ico': 'image/x-icon', '.jxl': 'image/jxl',
   '.jp2': 'image/jp2', '.j2k': 'image/jp2', '.raw': 'image/x-raw',
@@ -27,10 +30,12 @@ const IMAGE_ANALYSIS_TYPES = Object.freeze({
 });
 
 function analysisImageMime(file) {
-  const declared = String(file?.mimeType || '').toLowerCase().split(';')[0].trim()
+  // The shared material reader supplies SVG as XML even on vision models.
+  if (file?.kind === 'dir' || isSvgAttachment(file)) return '';
+  const declared = String(file?.mimeType || file?.type || file?.contentType || '').toLowerCase().split(';')[0].trim()
     .replace(/^image\/(?:jpg|pjpeg)$/, 'image/jpeg');
   if (/^image\/[a-z0-9][a-z0-9.+-]*$/i.test(declared)) return declared;
-  return IMAGE_ANALYSIS_TYPES[path.extname(file?.path || '').toLowerCase()] || '';
+  return IMAGE_ANALYSIS_TYPES[path.extname(file?.path || file?.name || '').toLowerCase()] || '';
 }
 
 function safeName(value) {
@@ -82,19 +87,52 @@ function inside(root, target) {
   return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-async function available(dir, name) {
+async function writeInput(dir, name, write) {
   const ext = path.extname(name);
   const stem = name.slice(0, name.length - ext.length);
   for (let index = 0; index < 1000; index++) {
     const candidate = path.join(dir, index ? `${stem}-${index + 1}${ext}` : name);
-    try { await fs.access(candidate); } catch (error) { return candidate; }
+    try { await write(candidate); return candidate; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   throw new Error('附件重名过多');
+}
+
+// A renamed template must not become a conversation input. Check a bounded
+// prefix before staging, including for native picker paths and clipboard bytes.
+async function hasCredentialFile(items) {
+  if (!Array.isArray(items)) return false;
+  for (const item of items.slice(0, MAX_FILES)) {
+    if ([item?.name, item?.filename, item?.path].some(secretFile.named)) return true;
+    const data = item?.data;
+    if (data != null) {
+      // Typed arrays may be hundreds of megabytes. Inspect their view without
+      // duplicating the entire payload during both admission and staging.
+      const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : data instanceof ArrayBuffer ? data : bytesFromTransport(data);
+      if (secretFile.marked(bytes)) return true;
+    }
+    const source = String(item?.path || '').trim();
+    if (!source) continue;
+    let file;
+    try {
+      const actual = await fs.realpath(source);
+      if (secretFile.named(actual)) return true;
+      if (!(await fs.stat(actual)).isFile()) continue;
+      file = await fs.open(actual, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+      const head = Buffer.alloc(1024);
+      const { bytesRead } = await file.read(head, 0, head.length, 0);
+      if (secretFile.marked(head.subarray(0, bytesRead))) return true;
+    } catch { /* The existing attachment pipeline reports inaccessible files. */ }
+    finally { await file?.close(); }
+  }
+  return false;
 }
 
 async function stage(cwd, rawItems, options) {
   const release = require('../work-preview-app-attachments.cjs').protect(rawItems);
   try {
+    if (rawItems?.length && await hasCredentialFile(rawItems)) throw Error(secretFile.warning);
     const result = await stageFiles(cwd, rawItems, options);
     if (Array.isArray(rawItems) && rawItems.some(item => String(item?.sourceRef || '').startsWith('app-input:')) && result.files.length !== rawItems.length)
       throw Error('应用附件未完整复制，请重新选择后发送');
@@ -110,7 +148,15 @@ async function stageFiles(cwd, rawItems, options) {
   const warnings = [];
   const files = [];
   let bytes = 0;
-  let inputDir = '';
+  let inputDir = stagingDir;
+  async function inputDirectory() {
+    if (inputDir) {
+      options?.verifyDirectory?.();
+      await fs.mkdir(inputDir, { recursive: true, mode: 0o700 });
+      options?.verifyDirectory?.();
+    } else inputDir = await fs.mkdtemp(path.join(os.tmpdir(), 'soduwork-inputs-'));
+    return inputDir;
+  }
   if (Array.isArray(rawItems) && rawItems.length > MAX_FILES) warnings.push(`最多接收 ${MAX_FILES} 个附件，其余已忽略`);
 
   for (const item of items) {
@@ -119,16 +165,20 @@ async function stageFiles(cwd, rawItems, options) {
     const data = bytesFromTransport(rawData);
     if (!source && !data) { warnings.push('有一个附件没有可用内容'); continue; }
     try {
+      const svg = isSvgAttachment(item);
+      const mimeType = svg ? 'image/svg+xml' : String(item.type || item.mimeType || item.contentType || '');
+      const name = safeName(item.name || (data ? '粘贴附件' : source));
+      // A pasted SVG may have only a MIME type. Give the private copy an
+      // extension so a path-only preview can still choose the safe SVG decoder.
+      const stagedName = svg && !/\.svg$/i.test(name) ? name.slice(0, 176) + '.svg' : name;
       if (data) {
         if (bytes + data.byteLength > MAX_BYTES) { warnings.push('附件总大小超过 256 MB，超出的文件已忽略'); break; }
         bytes += data.byteLength;
-        inputDir = inputDir || stagingDir || path.join(cwd, '.soduwork-inputs');
-        await fs.mkdir(inputDir, { recursive: true });
-        const target = await available(inputDir, safeName(item.name || '粘贴附件'));
-        await fs.writeFile(target, data);
+        const target = await writeInput(await inputDirectory(), stagedName,
+          file => fs.writeFile(file, data, { flag: 'wx', mode: 0o600 }));
         files.push({ name: safeName(item.name || target), path: target,
           relative: inside(cwd, target) ? path.relative(cwd, target).replace(/\\/g, '/') : target,
-          size: data.byteLength, mimeType: String(item.type || item.mimeType || item.contentType || ''),
+          size: data.byteLength, mimeType,
           ...(item.attachmentId ? {attachmentId: String(item.attachmentId)} : {}),
           ...(item.role ? {role: String(item.role)} : {}),
           ...(item.sourceRef ? {sourceRef: String(item.sourceRef)} : {}),
@@ -157,15 +207,13 @@ async function stageFiles(cwd, rawItems, options) {
        * that file. Directories remain references because copying an entire tree
        * is unbounded and is handled by the explicit folder-input contract.
        */
-      inputDir = inputDir || stagingDir || path.join(cwd, '.soduwork-inputs');
-      await fs.mkdir(inputDir, { recursive: true });
-      const target = await available(inputDir, safeName(item.name || source));
-      await fs.copyFile(source, target);
+      const target = await writeInput(await inputDirectory(), stagedName,
+        file => fs.copyFile(source, file, fs.constants.COPYFILE_EXCL));
       files.push({
         name: safeName(item.name || target), path: target,
         relative: inside(cwd, target) ? path.relative(cwd, target).replace(/\\/g, '/') : target,
         size: stat.size,
-        mimeType: String((item && (item.type || item.mimeType || item.contentType)) || ''),
+        mimeType,
         ...(item.attachmentId ? {attachmentId: String(item.attachmentId)} : {}),
         ...(item.role ? {role: String(item.role)} : {}),
         ...(item.sourceRef ? {sourceRef: String(item.sourceRef)} : {}),
@@ -178,13 +226,17 @@ async function stageFiles(cwd, rawItems, options) {
   return { files, warnings, bytes };
 }
 
-function prompt(files) {
+function prompt(files, { turnScoped = false } = {}) {
   if (!files || !files.length) return '';
+  // Pi includes the accepted paths in each user turn. A rejected image can
+  // be removed before retry, so do not pin its path in the system prompt.
+  const useTurnPaths = turnScoped && files.some(analysisImageMime) && !files.some(file => file.attachmentId);
   const rows = files.map((file) => `- ${file.name}${file.kind === 'dir' ? '（文件夹）' : ''}` +
     (file.attachmentId ? `（附件 ID: ${file.attachmentId}）` : '') + `：${file.relative}`).join('\n');
   const hasDir = files.some((file) => file.kind === 'dir');
   return [
-    '用户在开始本次会话时提供了以下输入附件，后面是可直接读取的路径：', rows,
+    ...(useTurnPaths ? ['以用户消息中实际提交的附件清单和路径为准。']
+      : ['用户在开始本次会话时提供了以下输入附件，后面是可直接读取的路径：', rows]),
     '需要时直接读取这些路径。普通文件已复制为本轮上传输入的工作副本，只能读取；不要覆盖、重命名或删除输入文件。',
     '如需编辑、转换或生成结果，请在当前会话工作目录创建新的输出文件，并保留输入副本。',
     hasDir ? '标注为文件夹的条目是只读路径引用，可以直接列目录、读取其中的文件；不要在原目录中创建或修改文件。' : '',
@@ -194,9 +246,8 @@ function prompt(files) {
 async function images(files) {
   const out = [];
   for (const file of (files || []).slice(0, MAX_FILES)) {
-    if (file.kind === 'dir') continue;
     const mimeType = analysisImageMime(file);
-    if (!/^image\/[a-z0-9][a-z0-9.+-]*$/i.test(mimeType) || Number(file.size || 0) > IMAGE_BYTES) continue;
+    if (!mimeType || Number(file.size || 0) > IMAGE_BYTES) continue;
     const stat = await fs.stat(file.path);
     if (!stat.isFile() || stat.size > IMAGE_BYTES) continue;
     const data = await fs.readFile(file.path);
@@ -206,15 +257,44 @@ async function images(files) {
   return out;
 }
 
-async function readImage(target) {
-  const file = path.resolve(String(target || ''));
-  const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()] || '';
-  if (!mimeType) throw new Error('当前附件不是可预览的图片');
-  const stat = await fs.stat(file);
-  if (!stat.isFile()) throw new Error('图片附件已经不在了');
-  if (stat.size > IMAGE_BYTES) throw new Error('图片超过 20 MB，无法在对话中预览');
-  return { file, mimeType, size: stat.size, data: await fs.readFile(file) };
+async function openInput(target, acceptsSize = () => true) {
+  const { stamp, same } = require('../conversation/runtime-artifacts.cjs');
+  const changed = () => Error('附件文件已变化，请重新添加原文件');
+  const original = await fs.lstat(target, { bigint: true });
+  const size = Number(original.size);
+  if (!original.isFile() || original.nlink !== 1n || size > MAX_BYTES || !acceptsSize(size)) throw changed();
+  const expected = stamp(original);
+  const verify = async () => {
+    const current = await fs.lstat(target, { bigint: true });
+    if (!same(stamp(current), expected) || current.nlink !== 1n || await fs.realpath(target) !== target) throw changed();
+  };
+  const file = await fs.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    if (!same(stamp(await file.stat({ bigint: true })), expected)) throw changed();
+    await verify();
+    return { file, stat: { size }, verify };
+  } catch (error) { await file.close(); throw error; }
 }
 
-module.exports = { stage, prompt, images, readImage, safeName, inside, bytesFromTransport,
+async function readImage(target, acceptsSize) {
+  const file = acceptsSize ? target : await fs.realpath(path.resolve(String(target || '')));
+  const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()] || '';
+  if (!mimeType) throw new Error('当前附件不是可预览的图片');
+  const input = await openInput(file, acceptsSize);
+  try {
+    const size = input.stat.size;
+    if (size > IMAGE_BYTES) throw new Error('图片超过 20 MB，无法在对话中预览');
+    const data = await require('node:stream/consumers').buffer(input.file.createReadStream({ start: 0, end: size }));
+    await input.verify();
+    if (data.length !== size) throw Error('附件已变化，请重新打开');
+    if (mimeType === 'image/svg+xml') {
+      const png = await require('../svg-preview.cjs').renderSvg(data);
+      await input.verify();
+      return { file, mimeType: png.mimeType, size, sourceSha256: png.sourceSha256, data: Buffer.from(png.data, 'base64') };
+    }
+    return { file, mimeType, size, data };
+  } finally { await input.file.close(); }
+}
+
+module.exports = { stage, prompt, images, analysisImageMime, readImage, openInput, safeName, inside, bytesFromTransport, hasCredentialFile,
   MAX_FILES, MAX_BYTES, IMAGE_BYTES };

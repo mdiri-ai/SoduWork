@@ -16,6 +16,24 @@ function fixture(t) {
 }
 test.after(()=>cache.close());
 
+test('a malformed UI container gets an actionable example and is rechecked from disk', async t => {
+  const f = fixture(t);
+  const builder = require('../main/plugin-builder-plugin.cjs');
+  const app = { ...body, template: 'app', resources: [{ path: 'ui/index.html', kind: 'ui', encoding: 'utf8', content: '<p>Ready</p>' }] };
+  let repairs = 0;
+  const turn = await gate.begin({ handle: f.handle, repair: async prompt => {
+    repairs++;
+    assert.match(prompt, /ui\.contributions 必须是界面入口数组/);
+    assert.ok(prompt.includes(builder.packagedUiExample));
+    f.write({ ...app, ...JSON.parse(builder.packagedUiExample) });
+    return { ok: true };
+  } });
+  f.write({ ...app, ui: { contributions: 'ui/index.html' } });
+  assert.equal((await turn.finish({ ok: true })).ok, true);
+  assert.equal(repairs, 1);
+  assert.equal(gate.records(f.handle)[0].state, 'ready');
+});
+
 test('packaged Skill validation retains the host runtime entry when a profile is supplied', () => {
   const script = String.raw`
     const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),Module=require('node:module');
@@ -74,6 +92,38 @@ test('unchanged invalid old draft is not repaired by an unrelated turn',async t=
   const turn=await gate.begin({handle:f.handle,repair:async()=>{calls++;}});
   assert.equal((await turn.finish({ok:true})).ok,true);assert.equal(calls,0);
 });
+test('a generated draft still requires the original validation permissions', async t => {
+  const f = fixture(t);
+  const preflight = t.mock.fn();
+  const repair = t.mock.fn();
+  let revision = 1;
+  const turn = await gate.begin({handle: f.handle, validationAllowed: () => revision === 1, preflight, repair});
+  assert.equal(turn.canStart(), true);
+  f.write();
+  revision++;
+
+  const result = await turn.finish({ok: true});
+  assert.equal(result.cancelled, true);
+  assert.equal(preflight.mock.callCount(), 0);
+  assert.equal(repair.mock.callCount(), 0);
+  assert.deepEqual(gate.records(f.handle), []);
+});
+
+test('an empty final scan cannot complete after a stop or change of owner', async t => {
+  for (const cause of ['stop', 'owner']) {
+    const f = fixture(t);
+    let stopped = false;
+    const turn = await gate.begin({handle: f.handle, cancelled: () => stopped});
+    f.handle.outputSnapshotAsync = async () => {
+      if (cause === 'stop') stopped = true;
+      else f.handle.deliveryOwner = {account: 'other'};
+      return f.handle.outputSnapshot();
+    };
+    const result = await turn.finish({ok: true});
+    assert.equal(result.cancelled, true, cause);
+  }
+});
+
 test('two failed repairs block completion and retain privacy-safe diagnostics',async t=>{
   const f=fixture(t);let calls=0;
   const turn=await gate.begin({handle:f.handle,repair:async()=>{calls++;return {ok:true};}});
@@ -83,6 +133,83 @@ test('two failed repairs block completion and retain privacy-safe diagnostics',a
   const record=gate.records(f.handle)[0];assert.equal(record.state,'invalid');
   assert.equal(record.diagnostic.file,candidates.DRAFT_NAME);
   assert.doesNotMatch(JSON.stringify(record),/secret-value|plugin-static-gate-/);
+});
+test('repair runtime rejection reaches the queue receipt without replacing static draft diagnostics',async t=>{
+  const {createTurnQueue}=require('../main/pi-session/turn-queue');
+  const f=fixture(t),observed=[];let repairs=0;
+  const queue=createTurnQueue();
+  const item=queue.add({text:'Generate plugin',options:{afterTurn:(state,result)=>observed.push({state,result})}});
+  const reason='模型请求被拒绝（HTTP 403）';
+  const snapshot={status:'unreachable',completion:{reason:'error',error:reason,retryable:false}};
+  const result=await queue.run(queue.take(),async()=>{
+    const turn=await gate.begin({handle:f.handle,repair:async()=>{
+      repairs++;return {ok:false,reason,retrySafe:false,snapshot};
+    }});
+    fs.writeFileSync(f.file,'{invalid');
+    return turn.finish({ok:true,modelRecoveryGoal:true});
+  });
+  assert.equal(result.ok,false);assert.equal(result.failureKind,'plugin-repair');
+  assert.equal(result.reason,reason);assert.equal(result.snapshot,snapshot);
+  assert.equal(result.modelRecoveryGoal,true);assert.equal(result.retrySafe,false);
+  assert.equal(repairs,1);assert.equal(fs.readFileSync(f.file,'utf8'),'{invalid');
+  assert.equal(observed[0].state,'failed');assert.equal(observed[0].result.reason,reason);
+  assert.equal(queue.state().failure.reason,reason);
+  assert.equal(queue.active(),null);assert.equal(await item.completion,result);
+  const record=gate.records(f.handle)[0];
+  assert.equal(record.state,'invalid');assert.doesNotMatch(record.diagnostic.message,/HTTP 403|repair did not complete/);
+});
+test('repair exceptions publish only classified safe diagnostics and stop after one attempt',async t=>{
+  for(const error of [Error('403 <html>https://fixture.invalid/private?token=synthetic-secret</html>'),
+    Error('unclassified synthetic-secret')]) {
+    const f=fixture(t);let calls=0;
+    const turn=await gate.begin({handle:f.handle,repair:async()=>{calls++;throw error;}});
+    fs.writeFileSync(f.file,'{invalid');const result=await turn.finish({ok:true});
+    assert.equal(result.failureKind,'plugin-repair');assert.equal(result.ok,false);
+    assert.equal(calls,1);assert.equal(result.retrySafe,false);
+    assert.doesNotMatch(JSON.stringify(result),/synthetic-secret|fixture.invalid|html/);
+    assert.equal(result.reason,error.message.startsWith('403')?'模型请求被拒绝（HTTP 403）':'Plugin repair failed');
+  }
+});
+test('repair retains Runner failure metadata and native cancellation, pause and recovery receipts',async t=>{
+  const failures=[
+    {ok:false,failureKind:'model-auth',reason:'Expired model ticket',retrySafe:true,requiresModelChange:true},
+    {ok:true,cancelled:true,manualStop:true},
+    {ok:true,paused:true,reason:'Waiting for approval'},
+    {ok:true,recovering:true,reason:'Native recovery pending'},
+    {ok:false,paused:true,reason:'Native failure while paused',retrySafe:false},
+  ];
+  for(const native of failures) {
+    const f=fixture(t);let calls=0;
+    const snapshot={status:native.ok?'waiting-user':'unreachable'};
+    const turn=await gate.begin({handle:f.handle,repair:async()=>{calls++;return {...native,snapshot};}});
+    fs.writeFileSync(f.file,'{invalid');const result=await turn.finish({ok:true,modelRecoveryGoal:false});
+    assert.deepEqual(result,{ok:true,modelRecoveryGoal:false,...native,snapshot});
+    assert.equal(calls,1);assert.equal(gate.records(f.handle)[0].state,'invalid');
+  }
+});
+test('changed ownership still fences a late runtime repair failure',async t=>{
+  const f=fixture(t);
+  const turn=await gate.begin({handle:f.handle,repair:async()=>{
+    f.handle.deliveryOwner={account:'replacement'};
+    return {ok:false,reason:'Previous account runtime error',snapshot:{status:'unreachable'}};
+  }});
+  fs.writeFileSync(f.file,'{invalid');const result=await turn.finish({ok:true});
+  assert.equal(result.cancelled,true);assert.equal(result.manualStop,true);
+  assert.equal(result.reason,undefined);assert.deepEqual(gate.records(f.handle),[]);
+});
+test('a stopped repair preserves a confirmed pause only while its permission revision remains current',async t=>{
+  for(const changedPolicy of [false,true]) {
+    const f=fixture(t);let stopped=false,revision=1;
+    const turn=await gate.begin({handle:f.handle,cancelled:()=>stopped,
+      pauseConfirmed:()=>revision===1,repair:async()=>{
+        stopped=true;if(changedPolicy)revision++;
+        return {ok:true,paused:true,snapshot:{status:'aborted'}};
+      }});
+    fs.writeFileSync(f.file,'{invalid');const result=await turn.finish({ok:true});
+    assert.equal(result.ok,true);
+    assert.equal(result.paused,changedPolicy ? undefined : true);
+    assert.equal(result.cancelled,changedPolicy ? true : undefined);
+  }
 });
 test('cancellation during preflight stops repair and never publishes ready',async t=>{
   const f=fixture(t);let cancelled=false,calls=0;
@@ -478,4 +605,55 @@ test('discovery isolates an unreadable old draft and respects the aggregate reso
   assert.equal(bytes, require('../main/plugin-resources').MAX_BYTES);
   locked = true;
   assert.equal(candidates.collect(f.cwd, f.handle.outputSnapshot())[0].unavailable, true);
+});
+
+test('a final save during the draft read is rediscovered and checked without model repair', async t => {
+  const f = fixture(t);
+  const resource = path.join(f.cwd, 'ui', 'index.html');
+  fs.mkdirSync(path.dirname(resource));
+  fs.writeFileSync(resource, '<p>Initial</p>');
+  const draft = { ...body, resources: [{ path: 'ui/index.html', kind: 'ui' }] };
+  const seen = [];
+  let repairs = 0;
+  const turn = await gate.begin({
+    handle: f.handle,
+    preflight: async current => {
+      seen.push(Buffer.from(current.resources[0].content, 'base64').toString());
+      return { ok: true };
+    },
+    repair: async () => { repairs++; return { ok: true }; },
+  });
+  f.write(draft);
+  const request = cache.request;
+  let saved = false;
+  t.mock.method(cache, 'request', input => {
+    if (!saved && input.action === 'draft-check') {
+      saved = true;
+      fs.writeFileSync(resource, '<p>Complete</p>');
+    }
+    return request(input);
+  });
+  const result = await turn.finish({ ok: true });
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(seen, ['<p>Complete</p>']);
+  assert.equal(repairs, 0);
+  const [receipt] = gate.records(f.handle);
+  assert.equal(receipt.state, 'ready');
+  assert.equal(receipt.revision, candidates.describe(f.cwd, { path: f.file }).pluginRevision);
+});
+
+test('ongoing external writes leave a pending receipt without replaying the model', async t => {
+  const f = fixture(t);
+  let checks = 0, repairs = 0;
+  const turn = await gate.begin({
+    handle: f.handle,
+    preflight: async () => { f.write({ ...body, name: 'Save ' + ++checks }); return { ok: true }; },
+    repair: async () => { repairs++; return { ok: true }; },
+  });
+  f.write();
+  const result = await turn.finish({ ok: true });
+  assert.equal(result.ok, false);
+  assert.ok(checks > 1 && checks < 10);
+  assert.equal(gate.records(f.handle)[0].state, 'pending');
+  assert.equal(repairs, 0);
 });

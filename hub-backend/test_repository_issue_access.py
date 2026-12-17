@@ -14,6 +14,7 @@ os.environ.setdefault("ADMIN_PASS", "repository-issue-isolated-test-password")
 from sqlalchemy import create_engine, delete, event, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app import models, automation_models
+from app import conversation_handoff_models  # noqa: F401  Register archive owners for task deletion.
 from app.db import Base
 from app.repository_issue_models import RepositoryIssueLink, RepositoryIssueMember, RepositoryIssueSync
 from app.services import repository_issue_access as access, task_requirements, task_access, inbox
@@ -321,6 +322,23 @@ class RepositoryIssueAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_github_clarifying_issue_claim_becomes_ready_without_starting(self):
         await self._assert_collection_claim_becomes_ready("clarifying", "github")
+
+    async def test_claim_existing_github_issue_connects_new_project_mapping(self):
+        async with self.sessions() as session:
+            catalog = await session.get(automation_models.ScmRepository, "catalog")
+            catalog.provider = "github"
+            task = await session.get(models.Task, "issue")
+            task.origin = "github_issue"
+            task.triage_stage = "intake"
+            session.add(models.Project(id="linked-project", name="Linked project", org_id="org"))
+            session.add(models.Repo(id="linked-repo", project_id="linked-project", org_id="org",
+                source_repository_id=catalog.id, default_branch=catalog.default_branch))
+            await session.commit()
+
+            result = await inbox.claim(session, self.clients["member"], task.id)
+            self.assertTrue(result["ok"])
+            self.assertEqual((task.project_id, task.repo_id, task.triage_stage),
+                             ("linked-project", "linked-repo", "ready"))
 
     async def test_github_company_scope_includes_sibling_department_without_repository_mapping(self):
         async with self.sessions() as session:

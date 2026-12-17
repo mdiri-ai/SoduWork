@@ -24,6 +24,7 @@ os.environ["AUTH_SECRET"] = "device-security-smoke-secret-with-enough-entropy"
 os.environ["ADMIN_PASS"] = secrets.token_urlsafe(24)
 os.environ["CLUSTER_REDIS_URL"] = ""
 os.environ["SODUWORK_ENV"] = "development"
+os.environ.pop("CORS_ORIGINS", None)
 os.environ["DEVICE_AUTH_COMPAT"] = "false" if STRICT else "true"
 
 import httpx  # noqa: E402
@@ -113,13 +114,18 @@ async def api_contract() -> None:
     enroll_headers = {"X-Device-Key": device_key}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://soduwork.test") as client:
-        cors = await client.options(
-            "/api/v1/config",
-            headers={"Origin": "null", "Access-Control-Request-Method": "GET",
-                     "Access-Control-Request-Headers": "authorization"},
-        )
-        ok(cors.status_code == 200 and cors.headers.get("access-control-allow-origin") == "*",
-           "file-origin Electron renderer cannot reach the Hub with webSecurity enabled")
+        headers = {"Access-Control-Request-Method": "GET",
+                   "Access-Control-Request-Headers": "authorization"}
+        for origin in ("null", "http://localhost:5173", "http://127.0.0.1:5173"):
+            cors = await client.options("/api/v1/config", headers={**headers, "Origin": origin})
+            ok(cors.status_code == 200 and cors.headers.get("access-control-allow-origin") == origin,
+               f"Hub rejected configured development origin {origin}")
+            ok("access-control-allow-credentials" not in cors.headers,
+               "Hub exposed CORS credentials on a development origin")
+        cors = await client.options("/api/v1/config",
+                                    headers={**headers, "Origin": "https://unlisted.example.invalid"})
+        ok(cors.status_code == 400 and "access-control-allow-origin" not in cors.headers,
+           "Hub accepts requests from an unlisted origin by default")
         first = await client.post(
             "/api/v1/clients/enroll", headers=enroll_headers,
             json={"device": device_id, "name": "Security workstation", "platform": "test"},
@@ -131,6 +137,13 @@ async def api_contract() -> None:
         ok("secret" not in body and "secretHash" not in body,
            "enrollment response disclosed a long-lived credential")
 
+        ok("pairingToken" not in body, "ordinary enrollment returned an administrative proof")
+        async with SessionLocal() as session:
+            ok(await session.get(models.Client, device_id) is None, "anonymous bootstrap reserved a device ID")
+        pairing = await client.post("/api/v1/clients/enroll?pairing=true", headers=enroll_headers,
+                                    json={"device": device_id, "platform": "test"})
+        ticket = pairing.json()["pairingToken"]
+
         unproven = await client.post(
             "/api/v1/clients/enroll", headers={"X-Device-Key": "u" * 48},
             json={"device": "assigned-without-proof", "name": "Old assigned row"},
@@ -138,6 +151,10 @@ async def api_contract() -> None:
         ok(unproven.status_code == 200 and unproven.json().get("activationRequired") is True
            and not unproven.json().get("session"),
            "an assigned row without an existing credential bypassed activation")
+        async with SessionLocal() as session:
+            reserved = await session.get(models.Client, "assigned-without-proof")
+            ok(not reserved.secret_hash and reserved.user_ref == "security-admin",
+               "anonymous bootstrap modified a reserved device")
         inactive_owner = await client.post(
             "/api/v1/clients/enroll", headers={"X-Device-Key": "i" * 48},
             json={"device": "inactive-owner-device", "name": "Inactive owner device"},
@@ -165,15 +182,38 @@ async def api_contract() -> None:
             "/api/v1/clients/register",
             headers={"X-Soduwork-Secret": device_key}, json={"device": device_id},
         )
-        ok(old_register.status_code == 404 if STRICT else old_register.status_code == 200,
+        ok(old_register.status_code == (404 if STRICT else 403),
            "legacy registration behavior does not match the migration stage")
 
-        assigned = await client.post(
-            f"/api/v1/admin/clients/{device_id}/assign",
-            headers=admin_headers, json={"userId": "security-admin"},
-        )
+        for route in ("assign", "activate"):
+            missing_proof = await client.post(f"/api/v1/admin/clients/assigned-without-proof/{route}",
+                                              headers=admin_headers, json={"userId": "security-admin"})
+            ok(missing_proof.status_code == 403, "administrative activation requires physical-device proof")
+        reserved_pair = await client.post("/api/v1/clients/enroll?pairing=true",
+                                          headers={"X-Device-Key": "u" * 48},
+                                          json={"device": "assigned-without-proof", "platform": "win32/x64"})
+        reserved_claim = {"userId": "security-admin", "pairingToken": reserved_pair.json()["pairingToken"]}
+        wrong_device = await client.post("/api/v1/admin/clients/assigned-without-proof/assign",
+                                         headers=admin_headers, json={**reserved_claim, "pairingToken": ticket})
+        ok(wrong_device.status_code == 403, "assignment accepted proof for a different device")
+        reserved_approval = await client.post("/api/v1/admin/clients/assigned-without-proof/assign",
+                                              headers=admin_headers, json=reserved_claim)
+        ok(reserved_approval.status_code == 200, "authorized pairing of a reserved device failed")
+        async with SessionLocal() as session:
+            reserved = await session.get(models.Client, "assigned-without-proof")
+            ok(reserved.auth_state == "active" and reserved.platform == "win32/x64"
+               and device_auth.secret_matches(reserved, "u" * 48), "reserved device binding did not persist")
+        reset = await client.post("/api/v1/admin/clients/assigned-without-proof/reset-enrollment",
+                                  headers=admin_headers)
+        stale = await client.post("/api/v1/admin/clients/assigned-without-proof/activate",
+                                  headers=admin_headers, json=reserved_claim)
+        ok(reset.status_code == 200 and stale.status_code == 409, "reset did not invalidate pairing proof")
+        assignment = {"userId": "security-admin", "pairingToken": ticket}
+        assigned = await client.post("/api/v1/admin/clients/pair", headers=admin_headers, json=assignment)
         ok(assigned.status_code == 200 and assigned.json().get("authState") == "active",
-           "owner assignment did not atomically activate the enrolled device: " + assigned.text)
+           "authorized pairing did not activate the enrolled device")
+        replay = await client.post("/api/v1/admin/clients/pair", headers=admin_headers, json=assignment)
+        ok(replay.status_code == 409, "consumed pairing proof was accepted again")
 
         second = await client.post(
             "/api/v1/clients/enroll", headers=enroll_headers,
@@ -250,7 +290,12 @@ async def api_contract() -> None:
                 filename="safe.png", content_type="image/png", size=5,
                 storage_key="security/safe.png", backend="local",
             )
-            session.add_all([task, attachment, active_content, raster])
+            mislabeled_svg = models.Attachment(
+                id="attachment-security-4", task_id="task-security-1",
+                filename="mislabeled.SVG", content_type="image/png", size=5,
+                storage_key="security/mislabeled.SVG", backend="local",
+            )
+            session.add_all([task, attachment, active_content, raster, mislabeled_svg])
             await session.commit()
 
         listed = await client.get(
@@ -293,7 +338,7 @@ async def api_contract() -> None:
         ok(mcp_wrong.status_code == 401, "AI proxy ticket was accepted by MCP")
 
         original_open_stream = storage.open_stream
-        storage.open_stream = lambda _key, _backend: BytesIO(b"proof")  # type: ignore[assignment]
+        storage.open_stream = lambda key, backend: BytesIO(b"<svg>" if key.lower().endswith(".svg") else b"proof")
         try:
             stable = await client.get("/api/v1/attachments/attachment-security-1")
             ok(stable.status_code == 401,
@@ -314,6 +359,14 @@ async def api_contract() -> None:
             png = await client.get(resource_access.attachment_url("attachment-security-3"))
             ok(svg.headers.get("content-disposition", "").startswith("attachment;"),
                "active SVG content was allowed to render inline on the Hub origin")
+            for aid in ("attachment-security-2", "attachment-security-4"):
+                preview = await client.get(resource_access.attachment_url(aid) + "&mode=preview")
+                ok(preview.status_code == 200 and preview.content == b"<svg>" and
+                   not by_id[aid]["isImage"] and
+                   preview.headers["content-disposition"].startswith("attachment;") and
+                   preview.headers["content-security-policy"] == "sandbox; default-src 'none'" and
+                   preview.headers["x-content-type-options"] == "nosniff",
+                   "signed SVG preview must preserve bytes without inline navigation")
             ok(png.headers.get("content-disposition", "").startswith("inline;"),
                "safe raster image was not available for inline evidence preview")
             token = urlsplit(signed_url).query.removeprefix("ticket=")

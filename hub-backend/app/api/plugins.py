@@ -7,23 +7,47 @@ import json
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import select
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import automation_models as am
 from ..db import get_session
-from ..deps import require_any_perm, require_perm
-from ..models import Task, User
-from ..services import (audit, plugin_audience, plugin_evaluations,
-                        plugin_governance, plugin_marketplace, plugin_mcp_gateway,
-                        plugin_lifecycle_notifications,
-                        plugin_packages, plugin_rollout, plugin_service, plugin_signatures,
-                        plugin_starter, rbac,
-                        workflow_control, workflow_engine)
+from ..deps import has_perm, require_any_perm, require_perm
+from ..models import Project, Task, User
+from ..services import (
+    audit,
+    file_io,
+    plugin_audience,
+    plugin_cover_images,
+    plugin_evaluations,
+    plugin_governance,
+    plugin_lifecycle_notifications,
+    plugin_marketplace,
+    plugin_mcp_gateway,
+    plugin_packages,
+    plugin_rollout,
+    plugin_service,
+    plugin_signatures,
+    plugin_starter,
+    rbac,
+    workflow_control,
+    workflow_engine,
+)
 from .scope import task_or_404, visible_clients
 
 router = APIRouter(prefix="/api/v1/admin/plugins", tags=["plugins"])
 run_router = APIRouter(prefix="/api/v1/admin", tags=["plugin-runs"])
+
+
+class PluginVersionTrustRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    trusted: bool = Field(validation_alias=AliasChoices("trusted", "enabled"),
+                          description="Trust decision. The admin console sends this as enabled.")
+    reason: str | None = Field(default=None, validation_alias=AliasChoices("reason", "note"),
+                               description="Review reason. The admin console sends this as note.")
+    confirmWithoutEvaluation: bool = False
 
 
 def _conflict(error: ValueError) -> HTTPException:
@@ -49,7 +73,7 @@ async def plugins(
     user: User = Depends(require_any_perm("plugin.manage", "plugin.run")),
     session: AsyncSession = Depends(get_session),
 ):
-    return {"items": await plugin_service.list_plugins(session, await _scope(session, user))}
+    return {"items": await plugin_service.management_catalog(session, await _scope(session, user))}
 
 @router.get("/governance")
 async def plugin_governance_overview(
@@ -114,10 +138,7 @@ async def bulk_import_plugins(
     for file in files:
         filename = str(file.filename or "plugin.zip")[:180]
         try:
-            data = await file.read(10 * 1024 * 1024 + 1)
-            if len(data) > 10 * 1024 * 1024:
-                raise ValueError("Plugin package exceeds 10 MB")
-            parsed = plugin_packages.parse(data)
+            parsed = await file_io.run(plugin_packages.parse, file.file)
             proof = await plugin_signatures.inspect(session, parsed, user.org_id)
             plugin_signatures.assert_importable(proof)
             open_source = dict(parsed["manifest"].get("openSource") or {})
@@ -125,8 +146,8 @@ async def bulk_import_plugins(
                 raise ValueError(
                     "No verifiable permissive license. Confirm enterprise import rights")
             out = await plugin_service.install(
-                session, data, user, user.org_id,
-                source_channel="external-batch",
+                session, file.file, user, user.org_id,
+                source_channel="external-batch", parsed_package=parsed,
                 source_name=source_label + " / " + filename)
             plugin = out["plugin"]
             results.append({
@@ -138,8 +159,12 @@ async def bulk_import_plugins(
                                ("enterprise-rights-confirmed" if rightsConfirmed else "")),
             })
         except (ValueError, RuntimeError) as exc:
-            results.append({"filename": filename, "ok": False,
-                            "error": str(exc)[:500]})
+            await session.rollback()
+            await session.refresh(user)
+            result = {"filename": filename, "ok": False, "error": str(exc)[:500]}
+            if isinstance(exc, plugin_service.PackageStorageError):
+                result["errorMessage"] = {"key": "plugin.import.storage_failed", "fallback": str(exc)}
+            results.append(result)
     imported = sum(1 for item in results if item["ok"])
     await audit.log(
         session, user, "plugin.bulk_import", "plugin_catalog", "external",
@@ -174,9 +199,8 @@ async def preflight_plugin(
     session: AsyncSession = Depends(get_session),
 ):
     """Inspect an upload without persisting a plugin or creating a version."""
-    data = await file.read(10 * 1024 * 1024 + 1)
     try:
-        parsed = plugin_packages.parse(data)
+        parsed = await file_io.run(plugin_packages.parse, file.file)
         proof = await plugin_signatures.inspect(session, parsed, user.org_id)
         plugin_signatures.assert_importable(proof)
         return plugin_packages.public_summary(parsed, proof)
@@ -190,7 +214,9 @@ async def plugin_detail(
     user: User = Depends(require_any_perm("plugin.manage", "plugin.run")),
     session: AsyncSession = Depends(get_session),
 ):
-    return await plugin_service.plugin_api(session, await _plugin(session, user, plugin_id), True)
+    plugin = await _plugin(session, user, plugin_id)
+    manage = has_perm(user, "plugin.manage") and (plugin.org_id is not None or user.is_super)
+    return await plugin_service.plugin_api(session, plugin, True, manage_recommendations=manage)
 
 
 @router.get("/{plugin_id}/rollout")
@@ -246,6 +272,35 @@ async def apply_plugin_rollout(
     return result
 
 
+async def _managed_plugin(session: AsyncSession, user: User, plugin_id: str) -> am.Plugin:
+    plugin = await _plugin(session, user, plugin_id)
+    if plugin.org_id is None and not user.is_super:
+        raise HTTPException(status_code=403, detail="系统级插件只能由超级管理员配置目录策略")
+    return plugin
+
+
+@router.post("/{plugin_id}/cover-preview")
+async def preview_plugin_cover(
+    plugin_id: str,
+    body: dict = Body(default_factory=dict),
+    user: User = Depends(require_perm("plugin.manage")),
+    session: AsyncSession = Depends(get_session),
+):
+    await _managed_plugin(session, user, plugin_id)
+    try:
+        preview = await plugin_cover_images.prepare(
+            cover_upload=body.get("coverUpload", ""), cover_url=body.get("coverUrl", ""))
+        if body.get("coverUrl"):
+            preview["coverDigest"] = plugin_cover_images.digest(preview["coverImage"])
+        return preview
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _cover_state(row: am.PluginCatalogPolicy | None):
+    return (row.featured, row.cover_url, row.cover_image) if row else (False, "", None)
+
+
 @router.patch("/{plugin_id}/catalog-policy")
 async def update_catalog_policy(
     plugin_id: str,
@@ -258,41 +313,43 @@ async def update_catalog_policy(
     Optional ``composeRecommended`` and ``sidebarRecommended`` update their
     independent placements in the same transaction. Missing keys stay untouched.
     """
-    plugin = await _plugin(session, user, plugin_id)
-    if plugin.org_id is None and not user.is_super:
-        raise HTTPException(status_code=403, detail="系统级插件只能由超级管理员配置目录策略")
-    await plugin_lifecycle_notifications.lock_plugin(session, plugin)
-    before = plugin_marketplace.public_policy(
-        await session.get(am.PluginCatalogPolicy, plugin_id, populate_existing=True))
-    before_compose = await plugin_marketplace.app_recommended_on(session, plugin_id)
-    before_sidebar = await plugin_marketplace.app_recommended_on(session, plugin_id, "sidebar")
-    for key in ("composeRecommended", "sidebarRecommended"):
+    plugin = await _managed_plugin(session, user, plugin_id)
+    for key in ("featured", "composeRecommended", "sidebarRecommended"):
         if key in body and not isinstance(body[key], bool):
             raise HTTPException(422, f"{key} 必须是布尔值")
-    if body.get("featured", before["featured"]) is True:
-        from ..services import plugin_covers, plugin_catalog
-        versions = list((await session.execute(select(am.PluginVersion).where(
-            am.PluginVersion.plugin_id == plugin_id,
-            am.PluginVersion.enabled.is_(True),
-            am.PluginVersion.trust_state == "approved",
-        ))).scalars())
-        versions.sort(key=plugin_catalog._version_key, reverse=True)
-        try:
-            declared = (versions[0].manifest or {}).get("coverUrl") if versions else ''
-            cover = plugin_covers.normalize(body.get("coverUrl", before.get("coverUrl")) or declared)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if not cover:
-            raise HTTPException(422, "推荐前请填写封面地址，或在应用配置中声明 coverUrl")
-        body = {**body, "coverUrl": cover}
+    current = await plugin_marketplace.get(session, plugin_id)
+    observed = _cover_state(current)
+    try:
+        change = await plugin_marketplace.prepare_policy_cover(session, plugin_id, body, current)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    await plugin_lifecycle_notifications.lock_plugin(session, plugin)
+    current = await session.get(am.PluginCatalogPolicy, plugin_id, populate_existing=True)
+    if (change is not None or "coverUrl" in body or body.get("featured")) and observed != _cover_state(current):
+        raise HTTPException(409, "推荐封面已发生变化，请刷新后重试")
+    before = plugin_marketplace.public_policy(current)
+    targets = await plugin_marketplace.recommendation_targets(session, [plugin_id])
+    target = targets.get(plugin_id, {})
+    # An approval can be revoked while a declared image is being downloaded.
+    if (change and change[0] and not body.get("coverUrl") and not (current and current.cover_url)
+            and change[0] != target.get("recommendationCoverUrl")):
+        raise HTTPException(409, "推荐封面已发生变化，请刷新后重试")
+    is_app = target.get("recommendationKind") == "app"
+    if not is_app and (body.get("composeRecommended") or body.get("sidebarRecommended")):
+        raise HTTPException(422, "普通插件仅支持插件市场轮播推荐")
+    before_compose = is_app and await plugin_marketplace.app_recommended_on(session, plugin_id)
+    before_sidebar = is_app and await plugin_marketplace.app_recommended_on(session, plugin_id, "sidebar")
+    if change is not None:
+        body = {**body, "coverUrl": change[0]}
     try:
         row = await plugin_marketplace.upsert(
             session, plugin_id, body, str(user.id), commit=False)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if change is not None:
+        row.cover_image = change[1]
     if "composeRecommended" in body:
-        if not isinstance(body["composeRecommended"], bool):
-            raise HTTPException(422, "composeRecommended 必须是布尔值")
         await plugin_marketplace.sync_app_recommendation(
             session, plugin_id, plugin.org_id,
             body["composeRecommended"], str(user.id), commit=False)
@@ -311,8 +368,8 @@ async def update_catalog_policy(
             notices = await plugin_lifecycle_notifications.create(
                 session, plugin, user, "unpublished")
     after = plugin_marketplace.public_policy(row)
-    after_compose = await plugin_marketplace.app_recommended_on(session, plugin_id)
-    after_sidebar = await plugin_marketplace.app_recommended_on(session, plugin_id, "sidebar")
+    after_compose = is_app and await plugin_marketplace.app_recommended_on(session, plugin_id)
+    after_sidebar = is_app and await plugin_marketplace.app_recommended_on(session, plugin_id, "sidebar")
     audit.add(
         session, user, "plugin.catalog_policy", "plugin", plugin.id, plugin.name,
         {"before": before, "after": after,
@@ -323,7 +380,8 @@ async def update_catalog_policy(
          "taskBindingsUnaffected": True})
     await session.commit()
     await plugin_lifecycle_notifications.publish(session, notices)
-    return {**after, "composeRecommended": after_compose, "sidebarRecommended": after_sidebar}
+    return {**plugin_marketplace.public_policy(row, include_cover=True),
+            "composeRecommended": after_compose, "sidebarRecommended": after_sidebar}
 
 
 @router.get("/{plugin_id}/recommendation")
@@ -334,6 +392,9 @@ async def get_plugin_recommendation(
 ):
     """Echo current application placements for the recommendation dialog."""
     plugin = await _plugin(session, user, plugin_id)
+    targets = await plugin_marketplace.recommendation_targets(session, [plugin.id])
+    if targets.get(plugin.id, {}).get("recommendationKind") != "app":
+        return {"composeRecommended": False, "sidebarRecommended": False}
     return {"composeRecommended": await plugin_marketplace.app_recommended_on(session, plugin.id),
             "sidebarRecommended": await plugin_marketplace.app_recommended_on(session, plugin.id, "sidebar")}
 
@@ -388,10 +449,9 @@ async def import_plugin(
     user: User = Depends(require_perm("plugin.manage")),
     session: AsyncSession = Depends(get_session),
 ):
-    data = await file.read(10 * 1024 * 1024 + 1)
     try:
         out = await plugin_service.install(
-            session, data, user, user.org_id,
+            session, file.file, user, user.org_id,
             source_channel="admin-import", source_name=file.filename or "")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -453,7 +513,7 @@ async def trust_version_publisher_candidate(
 @router.post("/versions/{version_id}/trust")
 async def trust_version(
     version_id: str,
-    body: dict = Body(default_factory=dict),
+    body: PluginVersionTrustRequest,
     user: User = Depends(require_perm("plugin.manage")),
     session: AsyncSession = Depends(get_session),
 ):
@@ -465,12 +525,12 @@ async def trust_version(
         raise HTTPException(status_code=403, detail="系统级插件只能由超级管理员审批")
     await plugin_lifecycle_notifications.lock_plugin(session, plugin)
     await session.refresh(version)
-    enabled = bool(body.get("enabled"))
+    enabled = body.trusted
     previous_state = str(version.trust_state or "quarantined")
     was_enabled = bool(version.enabled)
     decision = ("approve" if enabled else
                 "reject" if previous_state == "quarantined" else "revoke")
-    note = str(body.get("note") or "").strip()[:1200]
+    note = (body.reason or "").strip()[:1200]
     if not note and decision == "reject":
         note = "管理员退回修改"
     elif not note and decision == "revoke":
@@ -482,11 +542,15 @@ async def trust_version(
             session, version, str(user.id))
         gate = await plugin_evaluations.publication_gate(
             session, version,
-            confirm_without_evaluation=bool(body.get("confirmWithoutEvaluation")))
+            confirm_without_evaluation=body.confirmWithoutEvaluation)
         if not gate["ok"]:
+            blockers = list(gate.get("blockers") or [])
+            if not blockers and gate.get("state") == "ready":
+                blockers = ["%s：等待发布评审" % (c.get("name") or c.get("key") or "用例")
+                            for c in gate.get("cases") or [] if not c.get("ok")]
             raise HTTPException(
                 status_code=409,
-                detail="发布评测尚未通过：" + "；".join(gate.get("blockers") or []))
+                detail="发布评测尚未通过：" + "；".join(blockers))
         # Evaluation helpers may commit their own results. Reacquire the
         # transition lock after those prerequisites, before trust/history change.
         await plugin_lifecycle_notifications.lock_plugin(session, plugin)
@@ -498,8 +562,11 @@ async def trust_version(
             "advisory": dict(
                 (version.capability_report or {}).get("qualitySummary") or {}),
         }
-    await plugin_service.approve_version(
-        session, version, enabled, user.display_name or user.username, commit=False)
+    try:
+        await plugin_service.approve_version(
+            session, version, enabled, user.display_name or user.username, commit=False)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     notices = []
     if not enabled and previous_state == "approved" and was_enabled:
         notices = await plugin_lifecycle_notifications.create(
@@ -685,6 +752,21 @@ async def create_binding(
             "readiness": await _binding_readiness(session, row)}
 
 
+async def _scoped_binding_owner(session: AsyncSession, binding: am.PluginBinding,
+                                scope: set[str] | None) -> str | None:
+    if scope is None:
+        return None
+    owner = binding.org_id
+    if binding.project_id:
+        project = await session.get(Project, binding.project_id, with_for_update={"read": True})
+        if project is not None and project.org_id is not None:
+            owner = project.org_id
+    # Stale rows can name two organizations. Both must be in scope before repairing them.
+    if owner not in scope or (binding.org_id is not None and binding.org_id not in scope):
+        raise HTTPException(status_code=403, detail="这个绑定不在你的组织范围内")
+    return owner
+
+
 @router.patch("/bindings/{binding_id}")
 async def update_binding(
     binding_id: str,
@@ -692,17 +774,19 @@ async def update_binding(
     user: User = Depends(require_perm("plugin.manage")),
     session: AsyncSession = Depends(get_session),
 ):
-    binding = await session.get(am.PluginBinding, binding_id)
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Reserve the writer before reading ownership.
+        await session.execute(update(am.PluginBinding).where(False).values(org_id=am.PluginBinding.org_id))
+    binding = await session.get(am.PluginBinding, binding_id, with_for_update=True)
     if binding is None:
         raise HTTPException(status_code=404, detail="插件绑定不存在")
     plugin = await _plugin(session, user, binding.plugin_id)
     scope = await _scope(session, user)
-    if scope is not None and binding.org_id is not None and binding.org_id not in scope:
-        raise HTTPException(status_code=403, detail="这个绑定不在你的组织范围内")
+    owner = await _scoped_binding_owner(session, binding, scope)
     before = {"enabled": binding.enabled, "versionId": binding.version_id,
               "projectId": binding.project_id}
     try:
-        row = await plugin_service.save_binding(session, plugin, body, binding)
+        row = await plugin_service.save_binding(session, plugin, body, binding, managed_org_id=owner)
     except ValueError as e:
         raise _conflict(e) from e
     await audit.log(session, user, "plugin.binding_update", "plugin_binding", row.id,
@@ -730,18 +814,19 @@ async def _binding_readiness(session: AsyncSession, binding: am.PluginBinding) -
 @run_router.get("/plugin-runs")
 async def runs(
     taskId: str = "",
+    pluginId: str = "",
     user: User = Depends(require_any_perm("plugin.manage", "plugin.run")),
     session: AsyncSession = Depends(get_session),
 ):
     if taskId:
         await task_or_404(session, user, taskId)
-        return {"items": await workflow_engine.list_runs(session, taskId)}
+        return {"items": await workflow_engine.list_runs(session, taskId, plugin_id=pluginId)}
     visible = await visible_clients(session, user)
     if visible is None:
-        return {"items": await workflow_engine.list_runs(session)}
+        return {"items": await workflow_engine.list_runs(session, plugin_id=pluginId)}
     task_ids = set((await session.execute(select(Task.id).where(
         Task.owner_client_id.in_(visible or {"__none__"})))).scalars().all())
-    return {"items": await workflow_engine.list_runs(session, task_ids=task_ids)}
+    return {"items": await workflow_engine.list_runs(session, task_ids=task_ids, plugin_id=pluginId)}
 
 
 @run_router.get("/plugin-runs/{run_id}")
@@ -753,8 +838,46 @@ async def run_detail(
     run = await session.get(am.WorkflowRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="插件运行不存在")
-    await task_or_404(session, user, run.task_id)
-    return await workflow_engine.run_api(session, run)
+    task = await task_or_404(session, user, run.task_id)
+    detail = await workflow_engine.run_api(session, run)
+    if has_perm(user, "plugin.run"):
+        await _add_retry_models(session, run, task, detail)
+    return detail
+
+
+async def _add_retry_models(session, run, task, detail):
+    from ..services import agent_execution_options, llm, model_catalog, task_assignment
+    nodes = [node for node in detail["nodes"] if node["type"] in ("ai", "ai_review")
+             and node["diagnosis"].get("actionKey") == "retry-gate"]
+    if not nodes:
+        return
+    version = await session.get(am.PluginVersion, run.plugin_version_id)
+    if not version:
+        return
+    definitions = {node["key"]: node for node in (version.workflow or {}).get("nodes", [])}
+    binding = await session.get(am.PluginBinding, run.binding_id) if run.binding_id else None
+    project = await task_assignment.project_route(session, task.project_id)
+    choices = None
+    inherited_model = ""
+    for node in nodes:
+        key = node["key"]
+        if key not in definitions:
+            continue
+        config = task_assignment.apply_project_agent_default(binding.config if binding else {}, project, key)
+        route = workflow_engine.execution_route(run.context, config, definitions[key].get("config"), key)
+        if route["agentKind"] in agent_execution_options.GATEWAY_MODEL_KINDS:
+            if choices is None:
+                catalog = await model_catalog.choices(session)
+                choices = [name for name in [catalog["default"], *catalog["list"]] if name]
+                shared = await llm.load(session)
+                if llm.enabled(shared):
+                    inherited_model = shared.get("llm_model", "")
+            executor = node["executor"]
+            previous = ((executor.get("resolved") or {}).get("model")
+                        or (executor.get("requested") or {}).get("model")
+                        or route["model"] or inherited_model)
+            previous = model_catalog.canonical_model_name(previous)
+            node["retryModels"] = [name for name in choices if name != previous]
 
 
 @run_router.post("/plugin-runs/{run_id}/cancel")
@@ -820,6 +943,7 @@ async def admin_retry_gate(
             session, run, actor=user.display_name or user.username,
             node_key=str(body.get("nodeKey") or ""),
             execution=dict(body.get("execution") or {}) or None,
+            source_node_id=str(body.get("sourceNodeId") or ""),
             resume_rework=bool(body.get("resumeRework")))
     except ValueError as e:
         raise _conflict(e) from e
@@ -875,13 +999,18 @@ async def start_run(
         source = await session.get(am.WorkflowRun, source_id) if source_id else None
         if source_id and source is None:
             raise ValueError("要续接的历史流程不存在")
-        starter = workflow_engine.start_from_evidence if source else workflow_engine.start
-        extra = ({"source_run": source, "target_key": str(body.get("startAtNode") or "")}
-                 if source else {})
-        run = await starter(
-            session, task, binding, inputs, actor_id=str(user.id),
-            execution=body.get("execution"), instruction=str(body.get("instruction") or ""),
-            repo_id=str(body.get("repoId") or ""), **extra)
+        actor_id = str(user.id)
+        execution, instruction = body.get("execution"), str(body.get("instruction") or "")
+        repo_id = str(body.get("repoId") or "")
+        if source is not None:
+            run = await workflow_engine.start_from_evidence(
+                session, task, binding, inputs, source_run=source,
+                target_key=str(body.get("startAtNode") or ""), actor_id=actor_id,
+                execution=execution, instruction=instruction, repo_id=repo_id)
+        else:
+            run = await workflow_engine.start(
+                session, task, binding, inputs, actor_id=actor_id, execution=execution,
+                instruction=instruction, repo_id=repo_id)
     except ValueError as e:
         raise _conflict(e) from e
     await audit.log(session, user, "plugin.run", "workflow_run", run.id, task.title,

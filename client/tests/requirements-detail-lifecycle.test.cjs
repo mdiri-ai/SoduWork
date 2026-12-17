@@ -46,7 +46,7 @@ function fixture(overrides = {}) {
     focus() {}
     remove() { this.isConnected = false; }
   }
-  const context = {Requirements, TaskSync, document: {activeElement: null, querySelectorAll: () => [],
+  const context = {Requirements, TaskSync, crypto: require('node:crypto').webcrypto, document: {activeElement: null, querySelectorAll: () => [],
     createElement: () => new Node(), body: {appendChild: node => roots.push(node)}},
     addEventListener: (name, fn) => {const previous = events[name]; events[name] = event => {previous?.(event); fn(event);};},
     SoduWorkAPI: {getTask: async id => task(id), listAttachments: async () => [], getTaskEvents: async () => [], getTaskComments: async () => [],
@@ -70,6 +70,46 @@ function fixture(overrides = {}) {
     content: () => active().querySelector('.rq-detail-content')};
 }
 
+test('notification detail loads pending approvals without requiring the board to have opened', async () => {
+ const f=fixture({getTask:async id=>({...task(id),status:'doing',canReview:true})});
+ let loaded=false;
+ f.context.TaskApprovalInbox={refresh:async()=>{loaded=true;}};
+ f.context.RequirementsBoard.context=()=>({approvals:new Map(loaded ? [['a',
+  {id:'review-a',taskId:'a',action:'review',status:'pending'}]] : [])});
+ f.context.TaskTraceApproval={html:rows=>'current-review:'+rows[0].id,bind(){}};
+ await f.api.open('a');
+ assert.equal(loaded,true);
+ assert.match(f.content().innerHTML,/current-review:review-a/);
+});
+
+test('closing a notification drawer while approvals load prevents late resurrection', async () => {
+ const f=fixture(), pending=deferred();
+ f.context.TaskApprovalInbox={refresh:()=>pending.promise};
+ const opening=f.api.open('a');
+ f.api.close(true);
+ pending.resolve();await opening;
+ assert.equal(f.active(),undefined);
+});
+
+test('notification approval read failure remains visible alongside requirement facts', async () => {
+ const f=fixture();
+ f.context.TaskApprovalInbox={refresh:async()=>{throw Error('offline');}};
+ await f.api.open('a');
+ assert.match(f.content().innerHTML,/Requirement a/);
+ assert.match(f.active().querySelector('[data-rq-error]').textContent,/验收状态暂时无法读取/);
+});
+
+test('the existing task-update bridge refreshes a notification drawer without changing its approval id', async () => {
+ let value={...task('a'),status:'doing'};
+ const f=fixture({getTask:async()=>value});
+ await f.api.open('a');
+ value={...value,workRouting:{executionSubmissionMode:'manual',conversationTurn:{state:'completed'}}};
+ f.context.document.querySelector=()=>f.active();
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../components/panels/panels-detail.js'),'utf8'),f.context);
+ await f.context.refreshOpenDetail('a');
+ assert.match(f.content().innerHTML,/待提交验收/);
+});
+
 test('acceptance summary export uses the displayed requirement version and reports native results beside its action', async () => {
   const f = fixture({ getTask: async id => ({ ...task(id), requirementVersion: 4 }) });
   const pending = deferred(), calls = [];
@@ -90,6 +130,18 @@ test('acceptance summary cannot be exported from a requirement-only view', async
   await f.api.open('restricted');
   assert.doesNotMatch(f.content().innerHTML, /data-rq-export-summary/);
   f.click('[data-rq-export-summary]');
+});
+
+test('an assigned review-only reader sees the pending approval without requesting execution materials', async () => {
+  let materialReads = 0;
+  const f = fixture({getTask:async id=>({...task(id),status:'doing',requirementStage:'reviewing',canViewExecution:false,canReview:true}),
+    listAttachments:async()=>{materialReads++;return [];}});
+  f.context.RequirementsBoard.context=()=>({approvals:new Map([['restricted',{id:'gate',action:'review',status:'pending'}]])});
+  f.context.TaskTraceApproval={html:rows=>'Assigned approval '+rows[0].id, bind(){}};
+  await f.api.open('restricted');
+  assert.match(f.content().innerHTML, /Assigned approval gate/);
+  assert.doesNotMatch(f.content().innerHTML, /rq-detail-materials|data-rq-execution|data-rq-export-summary/);
+  assert.equal(materialReads, 0);
 });
 
 test('summary export pins the visible approval and suppresses receipts after a same-task version refresh', async () => {
@@ -229,6 +281,102 @@ test('no-delivery work exposes manual submission in More even with a stale auto 
   assert.match(f.active().querySelector('.rq-detail-footer').innerHTML, /data-rq-submit-review>提交验收/);
 });
 
+test('a completed manual turn shows waiting for submission rather than processing', async () => {
+  const f = fixture({getTask: async id => ({...task(id), status:'doing', requirementStage:'delivering',
+    canSubmitReview:true, workRouting:{executionSubmissionMode:'manual', conversationTurn:{state:'completed'}},
+  })});
+  await f.api.open('manual-completed');
+  assert.match(f.content().innerHTML, /待提交验收/);
+});
+
+test('a stopped or failed native turn shows the terminal receipt and links the executor to the local chat', async () => {
+  for (const [state, issue, label] of [
+    ['cancelled', undefined, '已停止'],
+    ['cancelled', {code:'capture_pending', reason:'Obsolete sync hint'}, '已停止'],
+    ['failed', undefined, '执行失败'],
+    ['failed', {code:'capture_failed', reason:'Inspect the file'}, '交付受阻'],
+  ]) {
+    const value = {...task('interrupted'), status:'doing', ownerClientId:'local', canContinueExecution:true,
+      workRouting:{conversationTurn:{executor:'native',state,deliveryIssue:issue}}};
+    const f = fixture({getTask:async()=>value,clientId:'local'});
+    const opened = [];
+    f.context.openTaskConversation = (...args) => opened.push(args);
+    await f.api.open(value.id);
+    const html = f.content().innerHTML;
+    assert.match(html, new RegExp('rq-delivery-state is-stalled">' + label));
+    assert.match(html, /rq-delivery-actions"><button type="button" data-rq-chat>/);
+    assert.doesNotMatch(html, /data-rq-approval-card|Obsolete sync hint/);
+    assert.doesNotMatch(f.active().querySelector('.rq-detail-footer').innerHTML, /data-rq-chat/);
+    f.click('[data-rq-chat]'); await new Promise(setImmediate);
+    assert.equal(opened[0][0], value.id);
+    assert.equal(opened[0][2].source, 'requirement');
+    assert.equal(opened[0][2].navigation, true);
+  }
+});
+
+test('an interrupted turn cannot replace a later review or expose another device’s recovery link', async () => {
+  const value = {...task('shared'), status:'doing', ownerClientId:'owner', canContinueExecution:true,
+    workRouting:{conversationTurn:{executor:'native',state:'cancelled'}}};
+  const f = fixture({getTask:async()=>value,clientId:'other'});
+  await f.api.open(value.id);
+  assert.match(f.content().innerHTML, /rq-delivery-state is-stalled">已停止/);
+  assert.doesNotMatch(f.content().innerHTML, /data-rq-chat|data-rq-approval-card/);
+  value.requirementStage = 'reviewing'; await f.api.refresh(value.id);
+  assert.match(f.content().innerHTML, /rq-delivery-state is-ready">待验收/);
+  assert.doesNotMatch(f.content().innerHTML, /rq-delivery-state is-stalled/);
+  delete value.requirementStage;
+  value.workRouting.conversationTurn = {executor:'native',state:'running'};
+  await f.api.refresh(value.id);
+  assert.match(f.content().innerHTML, /rq-delivery-state is-active">处理中/);
+});
+
+test('completed delivery shows submission, synchronization or blocked state to every execution viewer', async () => {
+  for (const [mode, issue, expected] of [
+    ['manual', undefined, '待提交验收'],
+    ['auto', undefined, '交付待处理'],
+    ['auto', {code:'sync_pending',reason:'Waiting for server receipt'}, '成果待同步'],
+    ['auto', {code:'invalid_primary',reason:'Primary file failed validation <unsafe>'}, '交付受阻'],
+  ]) {
+    const value = {...task('delivery'), status:'doing', canSubmitReview:false,
+      workRouting:{executionSubmissionMode:mode,conversationTurn:{state:'completed',deliveryIssue:issue}}};
+    const f = fixture({getTask:async()=>value});
+    await f.api.open('delivery');
+    assert.match(f.content().innerHTML, new RegExp('rq-delivery-state [^" ]+">' + expected));
+    assert.doesNotMatch(f.active().querySelector('.rq-detail-footer').innerHTML, /data-rq-submit-review/);
+    if (issue) {
+      assert.match(f.content().innerHTML, new RegExp(issue.reason.replace('<unsafe>', '&lt;unsafe&gt;')));
+      assert.equal(Requirements.blocked(value), issue.code !== 'sync_pending');
+    }
+    assert.equal(Requirements.nextStep(value).text, Requirements.deliveryProgress(value)?.guidance || issue?.reason || expected);
+    value.requirementStage = 'reviewing';
+    await f.api.refresh('delivery');
+    assert.match(f.content().innerHTML, /rq-delivery-state is-ready">待验收/);
+  }
+});
+
+test('unavailable creator blocks acceptance visibly without granting another viewer review', async () => {
+  const value = {...task('review'), status:'doing', requirementStage:'reviewing', canReview:false,
+    workRouting:{conversationTurn:{state:'completed', deliveryIssue:{code:'review_unassigned',reason:'Restore the creator account to continue acceptance'}}}};
+  const f = fixture({getTask:async()=>value});
+  await f.api.open('review');
+  assert.match(f.content().innerHTML, /rq-delivery-state is-stalled">验收受阻/);
+  assert.match(f.content().innerHTML, /Restore the creator account/);
+  assert.match(f.content().innerHTML, /role="status">请恢复需求创建人账号后重试验收/);
+  assert.equal(Requirements.blocked(value), true);
+  assert.doesNotMatch(f.content().innerHTML, /data-rq-approval-card/);
+});
+
+test('an existing review takes precedence over a completed manual receipt before stage refresh', async () => {
+  const value = {...task('review'), status:'doing', canSubmitReview:false, canReview:false,
+    workRouting:{executionSubmissionMode:'manual', conversationTurn:{state:'completed'}}};
+  const f = fixture({getTask:async()=>value});
+  f.context.RequirementsBoard.context = () => ({approvals:new Map([['review',
+    {id:'pending',action:'review',status:'pending',taskId:'review'}]])});
+  await f.api.open('review');
+  assert.match(f.content().innerHTML, /rq-delivery-state is-ready">待验收/);
+  assert.doesNotMatch(f.content().innerHTML, /待提交验收/);
+});
+
 test('contract kind without deliverables still exposes manual completion', async () => {
   const f = fixture({getTask: async id => ({...task(id), status: 'doing',
     canSubmitReview: true,
@@ -244,6 +392,27 @@ function submitReviewClick(f, button = {disabled: false, isConnected: true}) {
   return button;
 }
 
+test('review preflight names the recipient and blocks submission until Hub finds one', async () => {
+  let submits = 0;
+  const row = {...task('unassigned'), status:'doing', canSubmitReview:true,
+    reviewSubmission:{ok:false, candidates:[], reason:'创建人 <Ada> 已停用，请联系管理员。', canAssign:false}};
+  const f = fixture({getTask:async()=>row, submitTaskReview:async()=>{submits++; return {ok:true};}});
+  await f.api.open(row.id);
+  assert.match(f.content().innerHTML, /创建人 &lt;Ada&gt; 已停用/);
+  assert.doesNotMatch(f.content().innerHTML, /data-rq-review-picker/);
+  assert.match(f.active().querySelector('.rq-detail-footer').innerHTML, /data-rq-submit-review[^>]*disabled/);
+  submitReviewClick(f);
+  await new Promise(setImmediate);
+  assert.equal(submits, 0);
+  row.reviewSubmission = {ok:true, candidates:[{userId:'bob', userName:'<Bob>'}], reason:'', canAssign:true};
+  await f.api.refresh(row.id);
+  assert.match(f.content().innerHTML, /&lt;Bob&gt;/);
+  assert.match(f.content().innerHTML, /data-rq-review-picker/);
+  submitReviewClick(f);
+  await new Promise(setImmediate);
+  assert.equal(submits, 1);
+});
+
 for (const already of [false, true]) test(`manual review ${already ? 'retry receipt' : 'success'} closes its drawer before board refresh`, async () => {
   const receipt = deferred(), refreshed = deferred(), submissions = [], reads = [];
   const f = fixture({getTask: async id => { reads.push(id); return {...task(id), status: 'doing', canSubmitReview: true}; },
@@ -255,9 +424,12 @@ for (const already of [false, true]) test(`manual review ${already ? 'retry rece
   submitReviewClick(f, button);
   await new Promise(setImmediate);
   assert.equal(button.disabled, true);
-  assert.deepEqual(submissions, [['submitted', '']]);
+  assert.equal(submissions.length, 1);
+  assert.deepEqual(submissions[0].slice(0, 3), ['submitted', '', task('submitted').requirementVersion]);
+  assert.equal(submissions[0][3](), true);
   receipt.resolve({ok: true, already});
   await new Promise(setImmediate);
+  assert.equal(submissions[0][3](), false);
   assert.equal(f.active(), undefined, 'the successful receipt closes the submitted requirement immediately');
   assert.equal(refreshes, 1);
   assert.ok(f.calls.some(row => row[0] === 'notice' && (already ? /已经在待验收/ : /已提交验收/).test(row[1])));
@@ -388,7 +560,7 @@ test('a pending review on a doing task restores both acceptance modes only for i
     await f.api.open('pending-review');
     const html = f.content().innerHTML;
     if (canReview) {
-      for (const label of ['手动验收','自动验收','在会话中分析','退回修改','确认验收','开始自动验收']) assert.ok(html.includes(label),label);
+      for (const label of ['手动验收','自动验收','在会话中分析','退回修改','确认验收','打开自动验收草稿']) assert.ok(html.includes(label),label);
     } else assert.doesNotMatch(html,/data-tfd-acceptance-mode|data-tfd-acceptance-session/);
   }
 });
@@ -488,6 +660,22 @@ test('material groups preserve filenames and supporting files do not trigger aut
   assert.doesNotMatch(html, /自动压缩包\.zip/);
   for (const id of ['a', 'b', 'c']) assert.ok(html.includes('data-rq-file-id="output-' + id + '"'));
   assert.match(html, /交付物 · 3 份/);
+});
+
+test('a late preview screenshot stays with evidence and cannot displace the delivered files', async () => {
+  const f = fixture({listAttachments: async () => [
+    {id: 'site', filename: 'index.html', role: 'output', sourceRef: 'delivery', evidenceMeta: {round: 1}},
+    {id: 'requested', filename: 'poster.png', role: 'output', sourceRef: 'delivery', evidenceMeta: {round: 1, category: 'primary'}},
+    {id: 'same-batch', filename: 'frame.png', role: 'output', sourceRef: 'delivery', evidenceMeta: {round: 2, kind: 'screen-capture'}},
+    {id: 'late', filename: 'proof.png', role: 'output', sourceRef: 'later', evidenceMeta: {round: 3, kind: 'deploy_screenshot', category: 'primary'}},
+  ]});
+  await f.api.open('screenshot-evidence');
+  const html = f.active().querySelector('#rqAttachments').innerHTML;
+  const evidence = html.match(/data-rq-material-group="evidence"[^]*?<\/details>/)?.[0];
+  const output = html.match(/data-rq-material-group="output"[^]*?<\/details>/)?.[0];
+  assert.match(evidence, /frame\.png/); assert.match(evidence, /proof\.png/);
+  assert.match(output, /index\.html/); assert.match(output, /poster\.png/);
+  assert.doesNotMatch(output, /frame\.png|proof\.png/);
 });
 
 test('history is escaped and read-only; trace opens lazily and unmounts on collapse', async () => {
@@ -1506,4 +1694,15 @@ test('automatic bundle library actions use the same pinned files without deletin
   f.click('[data-rq-bundle-library]',{rqBundleIds:'["old"]'});
   await new Promise(setImmediate);
   assert.equal(saved.length,1);
+});
+
+test('the automatic ZIP download is available without inflating the file count', async () => {
+  const f = fixture({listAttachments: async () => ['a.csv', 'b.md', 'check.py'].map(filename => ({
+    id: filename, filename, role: 'output', sourceRef: 'conversation:current',
+  }))});
+  await f.api.open('file-count');
+  const html = f.active().querySelector('#rqAttachments').innerHTML;
+  assert.match(html, /交付物 · 3 份/);
+  assert.match(html, /data-rq-bundle-download/);
+  assert.match(html, /data-rq-download="check\.py"/);
 });

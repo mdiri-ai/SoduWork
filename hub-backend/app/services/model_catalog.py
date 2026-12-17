@@ -13,22 +13,29 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
-from . import model_config_guard, context_window, model_capabilities
-from .vision_policy import adapter_configured
+from ..agent_catalog import managed_provider
+from . import context_window, model_capabilities, model_config_guard
 from .model_definition_contracts import (
-    MODEL_MODALITIES,
+    IMAGE_ROUTINGS as IMAGE_ROUTINGS,
+)
+from .model_definition_contracts import (
     MEDIA_ENDPOINTS,
-    IMAGE_ROUTINGS,
-    THINKING_MODES,
+    MODEL_MODALITIES,
     THINKING_FORMATS,
     THINKING_LEVELS,
-    normalize_modality,
-    normalize_image_routing,
     _clean_relative_path,
     _clean_thinking_config,
     clean_model_config,
     model_config,
+    normalize_modality,
 )
+from .model_definition_contracts import (
+    THINKING_MODES as THINKING_MODES,
+)
+from .model_definition_contracts import (
+    normalize_image_routing as normalize_image_routing,
+)
+from .vision_policy import adapter_configured
 
 log = logging.getLogger("uvicorn.error")
 
@@ -327,12 +334,15 @@ def _m_api(m) -> dict:
     modality = normalize_modality(getattr(m, "modality", "chat"))
     resolved = context_window.resolve({
         "contextWindow": getattr(m, "ctx_window", 0),
+        "advertisedContextWindow": getattr(m, "advertised_ctx_window", None),
         "modelName": getattr(m, "name", ""),
         "providerId": getattr(m, "provider_id", ""),
     })
     return {"revision": model_config_guard.revision(m), "id": m.id,
             "providerId": m.provider_id, "name": m.name,
             "label": m.label or m.name, "builtin": bool(m.builtin),
+            "configuredContextWindow": getattr(m, "ctx_window", 0) or 0,
+            "advertisedContextWindow": getattr(m, "advertised_ctx_window", None),
             "enabled": bool(m.enabled), "ctxWindow": resolved["contextWindow"],
             "contextWindowKnown": resolved["contextWindowKnown"],
             "contextWindowEstimated": resolved["contextWindowEstimated"],
@@ -358,6 +368,25 @@ def _clear_provider_cache(session, _flush_context):
             session.info.pop(key, None)
 
 
+def _organization_provider(p) -> dict:
+    return {
+        "id": p.id, "name": p.name, "kind": p.kind or "openai-compat",
+        "baseUrl": p.base_url or "", "defaultBaseUrl": p.base_url or "",
+        "builtin": bool(p.builtin), "enabled": bool(p.enabled), "note": p.note or "",
+        "personal": False, "addressOverridden": False, "authMode": "key",
+        "apiKey": p.api_key or "",
+    }
+
+
+async def creation_receipt(session: AsyncSession, provider, model) -> dict:
+    # Flush defaults and target generations while the catalog edit lock is held.
+    await session.flush()
+    row = _m_api(model)
+    await model_capabilities.enrich(session, [row], {provider.id: _organization_provider(provider)})
+    return {"revision": row["revision"], "configRevision": row["configRevision"],
+            "providerRevision": model_config_guard.revision(provider)}
+
+
 async def effective_provider_map(session: AsyncSession, client=None) -> dict[str, dict]:
     """Resolve effective personal services without inheriting organization secrets into personal
     endpoints.
@@ -381,17 +410,8 @@ async def effective_provider_map(session: AsyncSession, client=None) -> dict[str
     org_rows = (await session.execute(select(models.ModelProvider)
                                      .execution_options(populate_existing=True))).scalars().all()
     personal = _personal_provider_rows(client)
-    out: dict[str, dict] = {}
-    for p in org_rows:
-        # Old per-device overrides remain stored for recovery, but a managed
-        # service's endpoint and credential are always administrator-owned.
-        out[p.id] = {
-            "id": p.id, "name": p.name, "kind": p.kind or "openai-compat",
-            "baseUrl": p.base_url or "", "defaultBaseUrl": p.base_url or "",
-            "builtin": bool(p.builtin), "enabled": bool(p.enabled), "note": p.note or "",
-            "personal": False, "addressOverridden": False, "authMode": "key",
-            "apiKey": p.api_key or "",
-        }
+    # A managed service's endpoint and credential are always administrator-owned.
+    out = {p.id: _organization_provider(p) for p in org_rows}
     for row in personal:
         if not row.get("personal"):
             continue
@@ -446,6 +466,44 @@ async def catalog(session: AsyncSession, client=None) -> dict:
     return {"providers": [_p_api(p) for p in ps], "models": rows}
 
 
+def personal_model_rows(rows):
+    """Give same-name personal chat rows distinct picker references, including old JSON rows."""
+    import hashlib
+    from collections import Counter
+
+    rows = [row for row in rows or [] if isinstance(row, dict)
+            and isinstance(row.get("providerId"), str) and isinstance(row.get("name"), str)]
+    groups = Counter((row.get("providerId"), row.get("name")) for row in rows
+                     if normalize_modality(row.get("modality")) == "chat")
+    occurrences: Counter[tuple[str, str, str]] = Counter()
+    occupied = {value for row in rows for value in (row["name"], row.get("selectionName"))
+                if isinstance(value, str)}
+    result = []
+    for row in rows:
+        if "selectionName" in row and not isinstance(row["selectionName"], str):
+            row = {key: value for key, value in row.items() if key != "selectionName"}
+        pair = (row.get("providerId"), row.get("name"))
+        if (groups[pair] > 1 and normalize_modality(row.get("modality")) == "chat"
+                and not row.get("selectionName")):
+            identity = (*pair, str(row.get("label") or row["name"]))
+            # Deterministic for old catalogs on every device. Once saved, the
+            # association survives display-name edits and removal of a sibling.
+            while True:
+                seed = json.dumps([*identity, occurrences[identity]], ensure_ascii=False)
+                occurrences[identity] += 1
+                ref = "personal-row:" + hashlib.sha256(seed.encode()).hexdigest()
+                if ref not in occupied:
+                    break
+            occupied.add(ref)
+            row = {**row, "selectionName": ref}
+        result.append(row)
+    return result
+
+
+def match_choice(row, name):
+    return row["name"] == name or bool(name and row.get("selectionName") == name)
+
+
 async def usable(session: AsyncSession, client=None, modality: str = "chat") -> list[dict]:
     """Return models usable by this client, checking model visibility, enabled provider, endpoint,
     and required credentials. Managed and personal services keep their own credentials;
@@ -471,8 +529,8 @@ async def usable(session: AsyncSession, client=None, modality: str = "chat") -> 
         out.append({**_m_api(m), "providerName": p["name"], "providerKind": p["kind"],
                     "keyFrom": key_from, "own": False})
     # Include personal models absent from the organization catalog.
-    for c in (getattr(client, "models", None) or []) if client is not None else []:
-        if not isinstance(c, dict) or normalize_modality(c.get("modality")) != wanted:
+    for c in personal_model_rows(getattr(client, "models", None)):
+        if not isinstance(c, dict) or normalize_modality(str(c.get("modality") or "")) != wanted:
             continue
         pid, nm = str(c.get("providerId") or ""), str(c.get("name") or "").strip()
         p = ps.get(pid)
@@ -487,7 +545,9 @@ async def usable(session: AsyncSession, client=None, modality: str = "chat") -> 
             "contextWindow": c.get("contextWindow") or c.get("ctxWindow"),
             "modelName": nm, "providerId": pid,
         })
-        out.append({"id": pid + ":" + nm, "providerId": pid, "name": nm,
+        selection = c.get("selectionName")
+        out.append({"id": selection or pid + ":" + nm, "providerId": pid, "name": nm,
+                    **({"selectionName": selection} if selection else {}),
                     "label": str(c.get("label") or nm), "builtin": False, "enabled": True,
                     "ctxWindow": resolved["contextWindow"],
                     "contextWindowKnown": resolved["contextWindowKnown"],
@@ -538,6 +598,7 @@ def probe_sync(base: str, key: str, model: str, kind: str = "openai-compat") -> 
     import ssl
     import urllib.error
     import urllib.request
+
     from . import model_errors
 
     def failure(error):
@@ -545,7 +606,7 @@ def probe_sync(base: str, key: str, model: str, kind: str = "openai-compat") -> 
         body = error.read(16000).decode("utf-8", "replace")
         billing = model_errors.billing_diagnostic(body)
         detail = (model_errors.billing_message(billing) + f"（HTTP {status}）"
-                  if billing else model_errors.public_failure(f"HTTP {status}"))
+                  if billing else model_errors.public_failure(f"HTTP {status} {body}"))
         return {"ok": False, "detail": detail,
                 **(billing or {})}
 
@@ -597,7 +658,7 @@ def probe_sync(base: str, key: str, model: str, kind: str = "openai-compat") -> 
 async def resolve(session: AsyncSession, client, model_name: str = "",
                   modality: str = "chat", *, provider_id: str = "",
                   available: list[dict] | None = None,
-                  providers: dict[str, dict] | None = None) -> dict:
+                  providers: dict[str, dict] | None = None, agent: str = "") -> dict:
     """Resolve the selected model to endpoint, key, and model at dispatch time. Empty selection
     uses the client's default; return empty when resolution fails.
     """
@@ -607,12 +668,13 @@ async def resolve(session: AsyncSession, client, model_name: str = "",
     # both queries in `resolve`, adding avoidable round trips to the remote
     # PostgreSQL database before every model request.
     lst = list(available) if available is not None else await usable(session, client, wanted)
+    lst = agent_model_rows(lst, agent)
     if provider_id:
         lst = [row for row in lst if row["providerId"] == provider_id]
     if not lst:
         return {}
     requested = canonical_model_name(model_name)
-    hit = next((m for m in lst if m["name"] == requested), None) if requested else None
+    hit = next((m for m in lst if match_choice(m, requested)), None) if requested else None
     # Fail when an explicitly selected model is unavailable; never silently substitute the first catalog entry.
     # Otherwise revoked credentials could redirect work to an unintended model and invalidate results and audit records.
     if requested and hit is None:
@@ -621,16 +683,20 @@ async def resolve(session: AsyncSession, client, model_name: str = "",
     p = (providers if providers is not None else await effective_provider_map(session, client)).get(m["providerId"])
     if p is None:
         return {}
+    if agent and managed_provider(agent) and p["kind"] != "openai-compat":
+        return {}
     key, key_from = provider_key(p, client)
     if not (p["baseUrl"] and key):
         return {}
     config = model_config(m.get("config"), wanted)
     resolved_window = context_window.resolve({
         "contextWindow": m.get("ctxWindow"), "modelName": m.get("name"),
+        "contextWindowSource": m.get("contextWindowSource"),
         "providerId": m.get("providerId"),
     })
     from . import model_quota
     return {"base": p["baseUrl"], "key": key, "model": m["name"],
+            **({"selectionName": requested} if requested and m.get("selectionName") == requested else {}),
             "user": str(getattr(client, "user_ref", None) or getattr(client, "id", "") or "internal"),
             "quotaUserId": str(getattr(client, "user_ref", None) or ""),
             "quotaClientId": str(getattr(client, "id", None) or ""),
@@ -649,27 +715,43 @@ async def resolve(session: AsyncSession, client, model_name: str = "",
             "runtimeRevision": m.get("runtimeRevision", "")}
 
 
+def agent_choice(client, cli_key: str, override: str = "") -> tuple[str, str]:
+    """Read legacy names and provider-qualified preferences without changing stored data."""
+    table = getattr(client, "agent_models", None) or {}
+    saved = table.get(str(cli_key or "").strip().lower(), "")
+    raw_name = saved.get("name") if isinstance(saved, dict) else saved
+    name = canonical_model_name(raw_name if isinstance(raw_name, str) else "")
+    provider = str(saved.get("providerId") or "") if isinstance(saved, dict) else ""
+    requested = canonical_model_name(override)
+    return requested or name, provider if not requested or requested == name else ""
+
+
 def agent_model(client, cli_key: str) -> str:
-    """Return the client's model preference for an agent runtime, independent of machine or seat
-    identity, or empty when unspecified.
-    """
-    table = dict(getattr(client, "agent_models", None) or {}) if client is not None else {}
-    return canonical_model_name(table.get(str(cli_key or "").strip().lower(), ""))
+    """Return the public wire model name for a runtime preference."""
+    return agent_choice(client, cli_key)[0]
+
+
+def agent_choice_row(rows, name, provider):
+    return next((row for row in rows if match_choice(row, name)
+                 and (not provider or row.get("providerId") == provider)), None)
+
+
+def agent_model_rows(rows: list[dict], key: str) -> list[dict]:
+    """These ACP adapters implement OpenAI Chat Completions for enterprise models."""
+    if not key or not managed_provider(key):
+        return rows
+    return [row for row in rows if row.get("providerKind") in (None, "", "openai-compat")]
 
 
 async def resolve_for_agent(session: AsyncSession, client, cli_key: str,
                             override: str = "") -> dict:
-    """Behavior and constraints for this operation."""
-    want = canonical_model_name(str(override or "").strip() or agent_model(client, cli_key))
-    if not want:
-        return await resolve(session, client, "")
-    # Check that a stored runtime preference remains usable.
-    # Do not rely on implicit model substitution during resolution.
-    # Keep preference validation and any fallback explicit to the caller.
-    if any(m["name"] == want for m in await usable(session, client)):
-        return await resolve(session, client, want)
-    # If the stored preference becomes unavailable, explain any fallback to the default.
-    got = await resolve(session, client, "")
-    if got:
-        got["fellBackFrom"] = want
-    return got
+    want, provider = agent_choice(client, cli_key, override)
+    available = await usable(session, client)
+    selected = await resolve(session, client, want, provider_id=provider, available=available, agent=cli_key)
+    if selected or not want or provider or managed_provider(cli_key):
+        return selected
+    # Keep the reported fallback for legacy name-only probe/configuration requests.
+    fallback = await resolve(session, client, "", available=available)
+    if fallback:
+        fallback["fellBackFrom"] = want
+    return fallback

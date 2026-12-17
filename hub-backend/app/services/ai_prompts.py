@@ -120,6 +120,9 @@ def check(cfg: dict) -> str:
         return "截图要求只能是 auto / always / never。"
     if c.get("mr") and c["mr"] not in _MR_CHOICES:
         return "「建不建合并请求」只能是 none / create / required。"
+    extra = c.get("extra")
+    if extra is not None and not isinstance(extra, str):
+        return "「这个工程另外要求的（extra）」必须是文本。"
     steps = c.get("steps")
     if steps is not None:
         if not isinstance(steps, list):
@@ -182,6 +185,11 @@ def _env_notes(env: dict | None) -> str:
 LANG_RULE = ("【用任务的语言说话】过程说明、计划、每一步在做什么、交付说明，一律用这条任务描述所用的语言写"
              "（中文任务写中文、日语任务写日语）——看这条会话的是提出任务的同事，不是在读英文日志。"
              "代码、命令、报错原文照原样；任务明确要求其他语言的产出除外。")
+
+FILE_FORMAT_RULE = ("以用户要求的文件种类、数量和格式为准。未指定格式时，每项成果只生成一种适用的通用格式："
+                    "普通文档（如方案、报告）用 Markdown（.md），普通静态图片用 PNG。用户指定的模板、格式或多个版本优先。"
+                    "验证结果和交付说明写在回复里，只链接用户所需成品。临时渲染或转换的中间文件放在 .soduwork/tmp/。"
+                    "需要在本机会话中展示的验证截图保存到本次成果目录的 .soduwork/evidence/，确认可读后再引用。")
 
 HEAD = "\n【按研发流程走（重要）】\n"
 
@@ -246,11 +254,11 @@ VERIFY_NEVER = ("**不要启动 GUI 浏览器截图**（chrome/edge/puppeteer/pl
                 "③ 需要真跑就**后台起服务 + curl 探活**，拿到期望内容就**立刻停掉**。")
 
 # Provider-specific screenshot and evidence delivery instructions.
-ARTIFACT_HOSTED = "把改动后的界面截图存到工程目录下，作为**评论附件**交回。"
+ARTIFACT_HOSTED = "把展示效果的截图作为验证证据，以评论附件交回。用户明确要求交付图片文件时，将该文件列入交付清单。"
 ARTIFACT_LOCAL = (
-    "把改动后的界面截图存到工程目录下，SoduWork 会自己从这个目录把新文件收走。\n"
-    "★截图/日志这类是**产出物、不是代码**：`git add` 的时候**只加你真正改的源码**，"
-    "别把它们（和工作区里本来就有的其它未跟踪文件）一起提交进去。"
+    "把用于展示或验证效果的截图放在本次成果目录的 `.soduwork/evidence/` 下，在回复中链接它们供用户预览。"
+    "只有用户明确要求交付图片文件时，才将所需图片保存到交付位置并列入清单。\n"
+    "`git add` 时只暂存本次改动的源码和所需资源。"
 )
 
 COMMIT_DEFAULT = "提交信息用任务描述的语言、写清做了什么+怎么验的。\n"
@@ -379,7 +387,8 @@ async def save_default(session, cfg: dict) -> dict:
     import json as _json
 
     from .. import models
-    merged = normalize(cfg)
+    existing = await load_default(session)
+    merged = normalize(cfg, base=existing)
     row = await session.get(models.AppSetting, SETTING_KEY)
     if row is None:
         row = models.AppSetting(key=SETTING_KEY, value="")

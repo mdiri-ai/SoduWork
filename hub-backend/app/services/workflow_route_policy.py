@@ -4,7 +4,7 @@ Pure policy: no sessions, workflow lifecycle, credentials or concrete Runner own
 """
 from __future__ import annotations
 
-import re
+from ..agent_catalog import LOCAL_DIALOGUE_ONLY, valid_runtime_id
 
 
 def execution_preferences(raw) -> dict:
@@ -18,7 +18,9 @@ def execution_preferences(raw) -> dict:
     out = {}
     kind = str(raw.get("agentKind") or "").strip().lower()
     if kind:
-        if kind != "hosted" and not re.fullmatch(r"local:[a-z][a-z0-9-]{0,31}", kind):
+        if kind.removeprefix("local:") in LOCAL_DIALOGUE_ONLY:
+            raise ValueError("所选底座仅支持本机对话，无法加入流程。")
+        if kind != "hosted" and not (kind.startswith("local:") and valid_runtime_id(kind.removeprefix("local:"))):
             raise ValueError("执行底座不合法")
         out["agentKind"] = kind
     model = str(raw.get("model") or "").strip()
@@ -89,7 +91,8 @@ def execution_route(run_context: dict, binding_config: dict, node_config: dict,
     declaration.
     """
     context = dict(run_context or {})
-    manual = _execution_layer(dict(context.get("executionOverrides") or {}).get(str(node_key or "")))
+    manual_override = dict(context.get("executionOverrides") or {}).get(str(node_key or "")) or {}
+    manual = _execution_layer(manual_override)
     runtime = execution_preferences(context.get("execution"))
     binding = _execution_layer(binding_config)
     node = _execution_layer(node_config)
@@ -110,6 +113,7 @@ def execution_route(run_context: dict, binding_config: dict, node_config: dict,
     return {
         "agentKind": agent_kind,
         "model": str(pick("model")),
+        **({"modelSource": "catalog"} if manual_override.get("modelSource") == "catalog" else {}),
         "fallbackMode": str(pick("fallbackMode", "best-effort")),
         "reasoningEffort": reasoning_effort,
         "runnerTags": list(pick("runnerTags", []) or []),

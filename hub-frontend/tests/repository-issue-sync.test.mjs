@@ -1,3 +1,4 @@
+import * as catalogSearch from '../src/screens/repository-catalog-search.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import React from 'react'
@@ -16,7 +17,7 @@ function walk(value, predicate) {
   if (!React.isValidElement(value)) return []
   return [...(predicate(value) ? [value] : []), ...walk(value.props.children, predicate)]
 }
-const byClass = (page, name) => page.nodes((node) => node.props.className?.split(/\s+/).includes(name))[0]
+const byClass = (page, name) => walk(page.render().props.footer, (node) => node.props.className === name)[0]
 const button = (page, label) => [...page.nodes((node) => node.type === 'button'), ...walk(page.render().props.footer, (node) => node.type === 'button')].find((node) => node.props.children === label)
 const checkbox = (page) => page.nodes((node) => node.type === 'input' && node.props.type === 'checkbox')[0]
 const labelInput = (page) => page.nodes((node) => node.type === 'input' && node.props.className === 'f-in')[0]
@@ -32,6 +33,40 @@ async function host(t, methods = {}, props = {}) {
   page.render(); await page.flush()
   return { page, changes, unmount }
 }
+
+test('GitHub binding requires an explicit device and saves the normalized actor once', async (t) => {
+  setLocale('zh-CN')
+  const write = deferred(), calls = []
+  let completed = false
+  const page = await createComponentHarness(new URL('../src/screens/Bindings.jsx', import.meta.url), {
+    exportName: 'GithubBindingModal', privateExports: ['GithubBindingModal'],
+    props: { sources: [{ id: 'github-a', name: 'GitHub A' }, { id: 'github-b', name: 'GitHub B' }],
+      clients: [{ id: 'desktop-a', name: 'Desktop A' }],
+      bindings: [{ integrationId: 'github-b', externalActor: 'Taken-User' }],
+      onClose() {}, onDone() { completed = true } },
+    dependencies: { '../api.js': { api: { createBinding: body => { calls.push(body); return write.promise } } }, '../ui.jsx': ui },
+  })
+  t.after(() => page.unmount())
+  const control = id => page.nodes(node => node.props.id === id)[0]
+  const submit = () => walk(page.render().props.foot, node => node.props.type === 'submit')[0]
+  const change = (id, value) => page.act(() => control(id).props.onChange({ target: { value } }))
+  assert.equal(submit().props.disabled, true)
+  change('github-binding-source', 'github-b')
+  change('github-binding-actor', ' Taken-User ')
+  change('github-binding-device', 'desktop-a')
+  assert.equal(submit().props.disabled, true, 'an existing actor binding is not silently overwritten')
+  change('github-binding-actor', ' New-User ')
+  assert.equal(submit().props.disabled, false)
+  const save = control('github-actor-binding').props.onSubmit
+  const event = { preventDefault() {} }
+  const result = save(event)
+  await save(event)
+  assert.deepEqual(calls, [{ integration_id: 'github-b', external_actor: 'new-user', client_id: 'desktop-a' }])
+  assert.equal(completed, false)
+  write.resolve({ id: 'new-binding' })
+  await result
+  assert.equal(completed, true)
+})
 
 test('enabling waits for the authoritative save, preserves failure details and prevents duplicate saves', async (t) => {
   const requests = []
@@ -61,6 +96,9 @@ test('enabling waits for the authoritative save, preserves failure details and p
   assert.equal(changes[0].members, undefined, 'catalog receipt excludes full member records')
   assert.equal(button(page, '保存设置').props.disabled, true)
   assert.equal(button(page, '立即同步 Issue').props.disabled, false)
+  assert.equal(byClass(page, 'rc-issue-notice').props.role, 'status')
+  page.act(() => labelInput(page).props.onChange({ target: { value: 'changed' } }))
+  assert.equal(byClass(page, 'rc-issue-notice'), undefined, 'editing a new draft removes the previous save receipt')
 })
 
 test('manual sync only runs saved enabled configuration and reports server counts', async (t) => {
@@ -208,17 +246,118 @@ test('switching repositories ignores the previous request and resets unsaved sta
   assert.equal(checkbox(page).props.checked, false)
 })
 
-async function catalogHost(t, manage, methods) {
+async function catalogHost(t, manage, methods, navTo = () => {}, component = {}) {
   const page = await createComponentHarness(new URL('../src/screens/Repositories.jsx', import.meta.url), {
+    ...component,
     dependencies: { '../api.js': { api: methods, can: (permission) => permission === 'integration.manage' && manage },
-      '../ui.jsx': ui, '../FilterControls.jsx': { FilterInput: 'filter-input' },
-      './project-governance.css': {}, './repositories.css': {},
+      '../ui.jsx': { ...ui, navTo }, '../FilterControls.jsx': { FilterInput: 'filter-input' },
+      './repository-catalog-search.js': catalogSearch, './project-governance.css': {}, './repositories.css': {},
       './RepositoryIssueSync.jsx': { __esModule: true, default: 'issue-dialog', RepositoryIssueSyncStatus: 'issue-status' } },
   })
   t.after(() => page.unmount())
   page.render(); await page.flush()
   return page
 }
+
+test('catalog setup guides administrators from enabling a source through its first sync', async (t) => {
+  setLocale('zh-CN')
+  const destinations = []
+  const sources = [{ id: 'off', type: 'gitlab', enabled: false }, { id: 'ticket', type: 'ticket' }]
+  const methods = { integrations: async () => sources, repositoryCatalog: async () => ({ items: [] }) }
+  const empty = await catalogHost(t, true, methods, (screen) => destinations.push(screen))
+  const back = empty.nodes(node => node.props.title === '没有已启用的代码源')[0].props.text
+  back.props.onClick()
+  assert.deepEqual(destinations, ['integrations'])
+  sources.push({ id: 'new', type: 'github' })
+  const setup = await catalogHost(t, true, methods)
+  assert.equal(setup.nodes(node => node.props.title === '没有已启用的代码源').length, 0)
+  const emptyHint = page => page.nodes(node => node.props.title === '目录里还没有仓库')[0].props.text
+  assert.equal(emptyHint(setup), '请先在上方代码源卡片保存拉取账号。')
+
+  sources.push({ id: 'ready', type: 'gitlab', pullAccountSet: true })
+  const ready = await catalogHost(t, true, methods)
+  assert.equal(emptyHint(ready), '点击已配置代码源上的「立即同步」。')
+
+  Object.assign(sources.at(-1), { repositorySyncAt: 1700000000000, repositorySyncOk: false })
+  assert.equal(emptyHint(await catalogHost(t, true, methods)), '请查看失败原因，处理后重试同步。')
+
+  sources.at(-1).repositorySyncOk = true
+  assert.equal(emptyHint(await catalogHost(t, true, methods)), '请确认拉取账号有权访问要同步的仓库。')
+})
+
+test('manual catalog sync prevents repeat submissions, refreshes failed health and supports retry', async (t) => {
+  const runs = []
+  let reads = 0
+  const page = await catalogHost(t, true, {
+    integrations: async () => { reads++; return [{ id: 'lab', type: 'gitlab' }, { id: 'hub', type: 'github' }] },
+    repositoryCatalog: async () => ({ items: [] }),
+    repositorySyncProgress: async () => ({ stage: null }),
+    syncRepositoryCatalog: id => { const run = deferred(); runs.push({ id, ...run }); return run.promise },
+  })
+  const card = id => page.nodes(node => node.props.source?.id === id)[0].props
+  const first = card('lab').onSync()
+  card('lab').onSync(); card('hub').onSync()
+  assert.deepEqual(runs.map(run => run.id), ['lab'])
+  assert.equal(card('lab').syncing, true)
+  assert.equal(card('hub').anySyncing, true)
+  runs[0].reject(Object.assign(new Error('provider unavailable'), { status: 409 }))
+  await first
+  assert.equal(reads, 2)
+  assert.equal(card('lab').syncError, 'provider unavailable')
+  assert.ok(!card('hub').syncError)
+  assert.equal(card('hub').anySyncing, false)
+  const retry = card('lab').onSync()
+  runs[1].resolve({ total: 0 })
+  await retry
+  assert.ok(!card('lab').syncError)
+  assert.equal(reads, 3)
+})
+
+for (const status of [undefined, 423]) {
+  test(`catalog sync observes active work after ${status || 'a lost response'} and reloads its receipt`, { timeout: 5000 }, async (t) => {
+    let stage = 'listing', posts = 0, reads = 0
+    const finished = deferred()
+    const page = await catalogHost(t, true, {
+      integrations: async () => {
+        const at = ++reads
+        if (reads > 1) finished.resolve()
+        return [{ id: 'lab', type: 'gitlab', repositorySyncAt: at, repositorySyncOk: true }]
+      },
+      repositoryCatalog: async () => ({ items: [] }),
+      syncRepositoryCatalog: async () => { posts++; throw Object.assign(new Error('no sync receipt'), { status }) },
+      repositorySyncProgress: async () => ({ stage }),
+    })
+    const card = () => page.nodes(node => node.props.source?.id === 'lab')[0].props
+    await card().onSync(); await page.flush()
+    assert.equal(card().stage, 'listing')
+    assert.equal(card().syncing, true)
+    assert.equal(card().syncError, 'no sync receipt')
+    await card().onSync()
+    assert.equal(posts, 1)
+    stage = null
+    await finished.promise; await page.flush()
+    assert.equal(card().syncing, false)
+    assert.equal(card().source.repositorySyncAt, 2)
+    assert.equal(card().source.repositorySyncOk, true)
+    assert.ok(!card().syncError)
+  })
+}
+
+test('a late catalog progress or POST response cannot update an unmounted screen', async (t) => {
+  const scan = deferred(), progress = deferred()
+  let reads = 0
+  const page = await catalogHost(t, true, {
+    integrations: async () => { reads++; return [{ id: 'lab', type: 'gitlab' }] },
+    repositoryCatalog: async () => ({ items: [] }),
+    syncRepositoryCatalog: () => scan.promise,
+    repositorySyncProgress: () => progress.promise,
+  })
+  const request = page.nodes(node => node.props.source?.id === 'lab')[0].props.onSync()
+  page.unmount()
+  progress.resolve({ stage: 'listing' }); scan.resolve({ total: 1 })
+  await request
+  assert.equal(reads, 1)
+})
 
 test('members can read the catalog without integration.manage and cannot configure sync', async (t) => {
   const calls = []
@@ -316,8 +455,10 @@ test('GitHub Issues use shared settings without repository member mapping or mis
     mapRepositoryIssueMember: async () => {throw new Error('GitHub must not map repository members')},
   }, {row: github});
   const text = JSON.stringify(page.render());
-  assert.match(text, /自动进入收集箱，当前团队成员认领后移到待开始/);
-  assert.match(text, /对当前团队全员可见，团队成员均可认领/);
+  assert.match(text, /对当前团队全员可见，未分配的 Issue 可由团队成员认领/);
+  assert.match(text, /匹配负责人绑定的 Issue 自动分配/);
+  assert.match(text, /未指派的 Issue/);
+  assert.match(text, /确认 PR 已合并后关闭来源 Issue/);
   assert.doesNotMatch(text, /待关联|已关联|暂无仓库成员|仓库和成员读取权限/);
   assert.equal(page.nodes(node => node.type === 'select').length, 0);
   assert.equal(button(page, '保存关联'), undefined);
@@ -330,7 +471,8 @@ test('GitHub Issues use shared settings without repository member mapping or mis
   assert.equal(calls.length, 1);
   setLocale('en-US'); page.render({row: github, onClose() {}});
   assert.equal(page.nodes(node => node.type === 'a')[0].props['aria-label'], 'Open Issue #42 in GitHub');
-  assert.match(JSON.stringify(page.render()), /Any current team member can claim them and move them to Ready/);
+  assert.match(JSON.stringify(page.render()), /Team members can claim unassigned Issues/);
+  assert.match(JSON.stringify(page.render()), /GitHub confirms the PR has merged/);
   setLocale('zh-CN');
 });
 
@@ -385,6 +527,72 @@ test('members with an empty catalog see an explanation without requesting integr
   assert.equal(empty.props.text, '请联系管理员同步仓库目录。')
 })
 
+for (const manage of [true, false]) {
+  test(`a failed initial ${manage ? 'integration' : 'shared catalog'} read offers a working retry`, async (t) => {
+    let failing = true
+    const page = await catalogHost(t, manage, {
+      integrations: async () => {
+        if (failing) throw new Error('source list offline')
+        return [{ id: 'source-a', type: 'github' }]
+      },
+      repositoryCatalog: async () => {
+        if (failing) throw new Error('shared catalog offline')
+        return { items: [row] }
+      },
+    })
+    assert.match(JSON.stringify(page.nodes(node => node.props.role === 'alert')), /offline/)
+    assert.equal(page.nodes(node => node.props.title === '目录里还没有仓库').length, 0)
+    failing = false
+    await button(page, '重新加载').props.onClick()
+    assert.equal(page.nodes(node => node.props.role === 'alert').length, 0)
+    assert.deepEqual(page.nodes(node => node.props.className === 'rc-row').map(node => node.key), [row.id])
+  })
+}
+
+async function mappingHost(t, lookup) {
+  const writes = []
+  const page = await catalogHost(t, true, {
+    projects: async () => [{ id: 'project', name: 'Test project' }],
+    repositoryBranches: lookup,
+    addRepoFromCatalog: async (id, body) => { writes.push({ id, ...body }) },
+  }, undefined, {
+    exportName: 'MapToProjectModal', privateExports: ['MapToProjectModal'],
+    props: { row: { ...row, defaultBranch: 'main' }, onClose() {}, onDone() {} },
+  })
+  return { page, writes }
+}
+
+test('catalog attachment waits for remote branches and requires a valid selection after a rename', async (t) => {
+  const read = deferred()
+  const { page, writes } = await mappingHost(t, () => read.promise)
+  const save = () => button(page, '挂进项目')
+  assert.equal(save().props.disabled, true)
+  read.resolve({ items: ['feature', 'trunk'], default: 'main' })
+  await page.flush()
+  const selects = () => page.nodes(node => node.type === 'select')
+  assert.deepEqual(selects().slice(1).map(select => select.props.value), ['', ''])
+  assert.equal(save().props.disabled, true)
+  await save().props.onClick()
+  assert.deepEqual(writes, [])
+  page.act(() => selects()[1].props.onChange({ target: { value: 'feature' } }))
+  assert.equal(selects()[2].props.value, 'feature')
+  page.act(() => selects()[2].props.onChange({ target: { value: 'trunk' } }))
+  await save().props.onClick()
+  assert.deepEqual(writes.map(({ id, catalogId, branch, mergeBranch }) => [id, catalogId, branch, mergeBranch]),
+    [['project', row.id, 'feature', 'trunk']])
+})
+
+test('a verified empty branch list blocks attachment and a failed lookup explains the cached default', async (t) => {
+  const empty = await mappingHost(t, async () => ({ items: [] }))
+  assert.equal(button(empty.page, '挂进项目').props.disabled, true)
+  assert.match(JSON.stringify(empty.page.nodes(node => node.props.role === 'status')), /暂无分支/)
+  const offline = await mappingHost(t, async () => { throw new Error('branch lookup offline') })
+  assert.equal(button(offline.page, '挂进项目').props.disabled, false)
+  assert.match(JSON.stringify(offline.page.nodes(node => node.props.role === 'alert')), /branch lookup offline/)
+  await button(offline.page, '挂进项目').props.onClick()
+  assert.deepEqual(offline.writes.map(({ branch, mergeBranch }) => [branch, mergeBranch]), [['main', 'main']])
+})
+
 
 test('one failed source does not hide a successful catalog and reports its name and error', async (t) => {
   const page = await catalogHost(t, true, {
@@ -423,4 +631,23 @@ test('all failed catalog reads preserve previous rows and a successful retry cle
   await button(page, '重新加载').props.onClick(); page.render()
   assert.equal(page.nodes(node => node.props.role === 'alert').length, 0)
   assert.deepEqual(rows(), ['lab-repo', 'hub-repo'])
+})
+
+test('catalog search includes rows outside the browse window and complete sources stay local', async (t) => {
+  const calls = []
+  const rows = Array.from({ length: 1200 }, (_, i) => ({ ...row, id: 'lab-' + i, fullName: 'qa/repo-' + i }))
+  const small = { ...row, id: 'small', fullName: 'team/repo-1199', provider: 'github' }
+  const page = await catalogHost(t, true, {
+    integrations: async () => [{ id: 'lab', type: 'gitlab' }, { id: 'hub', type: 'github' }],
+    repositoryCatalog: async (id, term) => {
+      calls.push([id, term])
+      const all = id === 'lab' ? rows : [small]
+      return { items: all.filter(item => !term || item.fullName.includes(term)).slice(0, 1000) }
+    },
+  })
+  page.act(() => page.nodes(node => node.type === 'filter-input')[0].props.onChange({ target: { value: 'repo-1199' } }))
+  await new Promise(resolve => setTimeout(resolve, 350))
+  await page.flush()
+  assert.deepEqual(page.nodes(node => node.props.className === 'rc-row').map(node => node.key), ['lab-1199', 'small'])
+  assert.deepEqual(calls.filter(([, term]) => term), [['lab', 'repo-1199']])
 })

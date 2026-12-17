@@ -8,8 +8,7 @@ const vm = require('node:vm');
 function harness(enter) {
   const calls = { opened: [], toasts: [] };
   const panel = { classList: { add() {} }, dataset: {}, querySelector: () => null };
-  const context = { window: null, document: { getElementById: () => null }, setTimeout: fn => fn(),
-    ComposeSurface: { create: () => ({ _panel: () => panel, _rememberComposeDraft() {} }) },
+  const context = { window: null, document: { documentElement: { dataset: {} }, getElementById: () => null }, setTimeout: fn => fn(),
     petSay: message => calls.toasts.push(message),
     ComposeModelPicker: { value: () => ({ modelName: 'unsent-draft-model' }) },
     NativeChat: { refreshHistory() {}, enter: (...args) => { calls.opened.push(args); return enter(...args); },
@@ -17,9 +16,22 @@ function harness(enter) {
   };
   context.window = context;
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../components/panels/compose-surface.js'), 'utf8'), context);
+  context.ComposeSurface.create = () => ({ _panel: () => panel, _rememberComposeDraft() {} });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../components/panels/panels-compose.js'), 'utf8'), context);
   return { context, calls };
 }
+
+test('switching between history entries does not rewrite the workspace stage', async () => {
+  const { context } = harness(async () => true);
+  const writes = [];
+  context.document.documentElement.dataset = new Proxy({}, {
+    set(target, key, value) { writes.push([key, value]); return Reflect.set(target, key, value); },
+  });
+  await context.openComposePanel({ chatId: 'first' });
+  await context.openComposePanel({ chatId: 'second' });
+  assert.deepEqual(writes, [['composeStage', 'chat']]);
+});
 
 test('history resumes without the unsent composer model, Skills, attachments or workspace', async () => {
   const { context, calls } = harness(async () => true);
@@ -30,6 +42,39 @@ test('history resumes without the unsent composer model, Skills, attachments or 
   for (const key of ['modelName', 'skills', 'capabilities', 'attachments', 'cwd', 'contextPrompts']) {
     assert.equal(key in calls.opened[0][2], false, key + ' must not leak across conversations');
   }
+});
+
+test('file opens respect device readonly before preferences arrive and keep their standard ceiling', async t => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'soduwork-file-access-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = { getPath: () => root }, file = path.join(root, 'access-preferences.json');
+  const preferences = require('../main/access-control/preferences');
+  const persist = mode => fs.writeFileSync(file, JSON.stringify({ schema: 2, mode, revision: 1, fullConsentVersion: mode === 'full' ? 1 : 0 }));
+  const { context } = harness((_text, _chat, options) => preferences.forNewChat(app, options, true));
+  let publish;
+  const loading = new Promise(resolve => { publish = resolve; });
+  context.soduWorkAPI = { accessPreferences: { get: () => loading } };
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../components/settings/access-preferences.js'), 'utf8'), context);
+  async function open(source, expected) {
+    const result = await context.openComposePanel({ source, fileOpen: { file: { name: 'report.txt' } } });
+    assert.equal(result.accessMode, expected);
+    assert.equal(result.mode, expected === 'readonly' ? 'readonly' : 'full');
+  }
+
+  persist('readonly');
+  assert.equal(context.AccessPreferences.snapshot().mode, 'standard');
+  await open('file-open', 'readonly');
+  await open('cloud-result', 'readonly');
+  persist('full');
+  await open('file-open', 'standard');
+  fs.writeFileSync(file, '{invalid');
+  await open('file-open', 'readonly');
+  fs.unlinkSync(file);
+  await open('file-open', 'standard');
+  publish({ ok: true, mode: 'readonly', revision: 1 });
+  await context.AccessPreferences.ready();
+  persist('full');
+  await open('file-open', 'readonly');
 });
 
 test('task dispatch can prepare its host without navigation or session initialization', () => {

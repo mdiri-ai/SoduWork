@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from test_handoff_target_diagnostics import TargetDiagnosticsTests as _Base, WORK
+from handoff_test_support import HandoffFixture
 from app import db, models
 from app.automation_models import ExecutionSession
 from app.services import (ai_exec, artifact_ingest, code_delivery,
@@ -17,9 +17,7 @@ from app.services import (ai_exec, artifact_ingest, code_delivery,
 from sqlalchemy import select
 
 
-class ExecutionSessionRoundsTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = _Base.asyncSetUp
-    asyncTearDown = _Base.asyncTearDown
+class ExecutionSessionRoundsTests(HandoffFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_stopped_then_resumed_chat_updates_list_and_live_task_projection(self):
         await self.seed(state="stopped")
@@ -65,7 +63,7 @@ class ExecutionSessionRoundsTests(unittest.IsolatedAsyncioTestCase):
 
     def provider(self, state):
         stack = ExitStack()
-        stack.enter_context(patch.object(storage, "_LOCAL_DIR", str(WORK / "round-artifacts")))
+        stack.enter_context(patch.object(storage, "_LOCAL_DIR", str(self.work / "round-artifacts")))
         fake = SimpleNamespace(fetch_attachment_for_sync=lambda *args: state["data"])
         stack.enter_context(patch.object(artifact_ingest, "_p", return_value=fake))
         stack.enter_context(patch.object(artifact_ingest, "_cfg_of", return_value={}))
@@ -90,6 +88,66 @@ class ExecutionSessionRoundsTests(unittest.IsolatedAsyncioTestCase):
             page = await execution_sessions.read_task(session,self.tid,self.ref)
             self.assertEqual(page['items'][0]['plugins'], [{
                 "pluginId":"local:summary","name":"Summary","version":"1","scopeLabel":"本人电脑"}])
+
+    async def test_local_turn_heartbeat_archives_only_at_runner_and_can_be_replayed(self):
+        from app.automation_models import ExecutionEvent
+        from app.services import runner_hub, endpoint_events
+        from app.services.runner_content_store import Store
+        await self.seed(state="running")
+        store = Store(str(self.work / "endpoint"))
+        async def call(op, body, timeout):
+            return store.handle({"op": op, **body})
+        self.runner.call, self.runner.alive, self.runner.caps = call, lambda: True, ["conversationContent1"]
+        private = "private-customer /workspace/private"
+        async with db.SessionLocal() as session:
+            task = await session.get(models.Task, self.tid)
+            await session.delete(await session.scalar(select(ExecutionSession).where(ExecutionSession.ref == self.ref)))
+            # A late first heartbeat can arrive after the queue's state has
+            # changed and before the dispatch HTTP caller saves its ACK.
+            task.work_routing = {"conversationTurn": {"conversationId": "chat", "turnId": "first",
+                "executionRef": self.ref, "state": "completed", "executor": "dispatch"}}
+            await session.commit()
+            snap = {"ref": self.ref, "taskId": self.tid, "status": "running", "seq": 1,
+                    "workDir": private, "error": private, "usage": {"output": 7, "raw": private},
+                    "items": [{"seq": 1, "kind": "tool", "tool": private, "text": private, "callId": private}]}
+            with patch.object(runner_hub, "get", return_value=self.runner):
+                self.runner.caps = []
+                self.assertEqual(await execution_sessions.ingest_runner_snapshots(session, self.runner, [snap]), [])
+                self.runner.caps = ["conversationContent1"]
+                await execution_sessions.ingest_runner_snapshots(session, self.runner, [snap])
+                await session.commit()
+                execution = await session.scalar(select(ExecutionSession).where(ExecutionSession.ref == self.ref))
+                event = await session.scalar(select(ExecutionEvent).where(ExecutionEvent.session_id == execution.id))
+                self.assertTrue(execution.metadata_["desktopConversation"])
+                self.assertNotIn(private, str((execution.work_dir, execution.metadata_, event.tool, event.detail, event.text)))
+                self.assertEqual(execution.metadata_["usage"]["output"], 7)
+                restored, = await endpoint_events.hydrate([event], session=session)
+                self.assertEqual((restored.tool, restored.text, restored.detail["callId"]), (private,) * 3)
+
+    async def test_local_continuation_keeps_idempotent_admission_without_raw_runner_reply(self):
+        from app.conversation_handoff_models import ConversationMessageReceipt
+        from app.services import conversation_message_receipts
+        await self.seed(state="running")
+        private = "private instruction and attachment path"
+        async with db.SessionLocal() as session:
+            client = await session.get(models.Client, self.client_id)
+            args = (session, client, self.tid, self.ref, private)
+            result = {"ok": True, "queued": True, "admissionKey": "comment:stable", "admissionStartSeq": 2,
+                      "note": private, "text": private, "unrelated": {"path": private}}
+            with patch.object(ai_exec, "say_sync", return_value=result) as say:
+                first = await conversation_message_receipts.send(*args, "first", {})
+                repeated = await conversation_message_receipts.send(*args, "first", {})
+                self.assertTrue(repeated["duplicate"])
+                self.assertEqual(first["admissionKey"], repeated["admissionKey"])
+                self.assertEqual(say.call_count, 1)
+            with patch.object(ai_exec, "say_sync", return_value={"ok": False, "error": private, "code": private}):
+                rejected = await conversation_message_receipts.send(*args, "second", {})
+                self.assertEqual(rejected["delivery"], "rejected")
+            receipts = list(await session.scalars(select(ConversationMessageReceipt).where(
+                ConversationMessageReceipt.task_id == self.tid)))
+            self.assertEqual(len(receipts), 2)
+            self.assertTrue(all(row.content_hash and not row.payload for row in receipts))
+            self.assertNotIn(private, str([row.receipt for row in receipts]))
 
     async def test_failure_resume_success_then_same_filename_updated_without_duplicates(self):
         await self.seed()

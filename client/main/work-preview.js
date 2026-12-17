@@ -28,7 +28,7 @@ const OCCLUSION = new WeakMap();
 const WATCHED_DOCUMENTS = new WeakSet();
 let DEPS = null;
 let SESSION_POOL = null;
-const { appConversationOrigin, openAppConversation, composerNavigationResult, composerActivity, showDetached, showEmbedded, embeddedBounds, windowDisplay, appContextFor, appContextForPlugin, isAppComposer, composerTurnSettled, composerControl, composerSend, composerHello, composerWidth, composerModeSet, chromeAction, composerDock, composerStep, composerState, composerSent } = require('./work-preview-app-window.cjs').create({
+const { appConversationOrigin, openAppConversation, composerNavigationResult, composerActivity, showDetached, showEmbedded, embeddedBounds, windowDisplay, appContextFor, appContextForPlugin, isAppComposer, composerTurnSettled, composerControl, composerSend, composerHello, composerWidth, composerModeSet, chromeAction, composerDock, composerStep, composerSent } = require('./work-preview-app-window.cjs').create({
   owners: OWNERS, getDeps: () => DEPS, ownerFor, ownerSession, safeWebUrl,
   normalizeAppBridge, cleanTabId, createView, destroyTab, liveContents, loadTarget, syncVisibility, clampBounds,
 });
@@ -92,7 +92,9 @@ function allowedNavigation(raw, item) {
   if (!/^file:/i.test(value) || !item.ref) return false;
   try {
     const active = sessions.get(item.ref);
-    return Boolean(active && outputs.inside(item.previewCwd || active.cwd, fileURLToPath(value)));
+    const file = fileURLToPath(value);
+    return Boolean(active && !require('./pi-session/task-attachment-access.cjs').isPrivate(DEPS?.app, file) &&
+      outputs.inside(item.previewCwd || active.cwd, file));
   } catch (_) {
     return false;
   }
@@ -249,11 +251,12 @@ function snapshot(owner, item, patch) {
 const INSPECTOR_PREFIX = '__soduwork_workbench_element__:';
 
 const annotationPage = require('./work-preview-annotations');
+const nativeAppearance = require('./native-theme.cjs');
 const { randomBytes } = require('node:crypto');
 const ANNOTATION_WORLD = 1004;
-function inspectorScript(enabled, annotations, nonce) {
+function inspectorScript(enabled, annotations, nonce, fontScale = '1', fontScaleOnly = false) {
   return annotationPage.script({ enabled: Boolean(enabled), annotations: annotations || [],
-    prefix: INSPECTOR_PREFIX, nonce: nonce || '' });
+    prefix: INSPECTOR_PREFIX, nonce: nonce || '', fontScale, fontScaleOnly });
 }
 async function injectInspector(owner, item, enabled, options) {
   if (!liveContents(owner, item)) return;
@@ -273,7 +276,7 @@ async function injectInspector(owner, item, enabled, options) {
   item.annotationNonce = item.annotationNonce || randomBytes(24).toString('hex');
   try {
     await wc.executeJavaScriptInIsolatedWorld(ANNOTATION_WORLD, [{
-      code: inspectorScript(item.inspectEnabled, item.annotations, item.annotationNonce),
+      code: inspectorScript(item.inspectEnabled, item.annotations, item.annotationNonce, owner.fontScale, options?.fontScaleOnly),
     }], true);
   } catch (error) { if (liveContents(owner, item)) throw error; }
 }
@@ -376,6 +379,7 @@ function destroyOwner(id) {
   const owner = OWNERS.get(id);
   if (!owner) return;
   owner.closed = true;
+  owner.stopAppearance?.();
   owner.sender.removeListener('destroyed', owner.onDestroyed);
   [...owner.views.keys()].forEach((tabId) => destroyTab(owner, tabId));
   OWNERS.delete(id);
@@ -430,6 +434,31 @@ function ownerFor(event) {
       pendingShows: new Map(), pendingAppRequests: new Map(), liveContents: new Set(),
       closed: false, lease: null, pendingLease: null, showOrder: 0, resumeActive: '' };
     OWNERS.set(sender.id, owner);
+    // Mirror only the native window colors used by our chrome, never page content.
+    const chromeColors = tokens => ({
+      bg: tokens['--bg-1'], text: tokens['--ink-2'], hover: tokens['--bg-2'],
+      active: tokens['--bg-0'], focus: tokens['--accent'],
+    });
+    const initial = nativeAppearance.snapshot(host).tokens;
+    owner.fontScale = initial['--font-scale'] || '1';
+    owner.chromeColors = chromeColors(initial);
+    owner.stopAppearance = nativeAppearance.subscribe(host, ({ tokens }) => {
+      const scale = tokens['--font-scale'] || '1';
+      const resized = scale !== owner.fontScale;
+      const colors = chromeColors(tokens);
+      if (!resized && Object.keys(colors).every(key => colors[key] === owner.chromeColors[key])) return;
+      owner.chromeColors = colors;
+      owner.fontScale = scale;
+      for (const item of owner.views.values()) {
+        item.appTabs?.publish();
+        if (item.composer && !item.composer.loaded && !item.composer.view.webContents.isDestroyed()) {
+          item.composer.view.webContents.send('app-composer-mode', {fontScale: scale, focusColor: colors.focus});
+        }
+        if (resized && (item.inspectEnabled || item.annotations?.length)) {
+          injectInspector(owner, item, item.inspectEnabled, {fontScaleOnly: true}).catch(() => {});
+        }
+      }
+    });
     owner.onDestroyed = () => destroyOwner(sender.id);
     sender.once('destroyed', owner.onDestroyed);
   }
@@ -631,9 +660,24 @@ async function show(event, raw) {
 
   let target = '';
   if (payload.kind === 'artifact' && item.artifactId) {
-    const active = await require('./conversation/cloud-output-cache').project(sessions.get(item.ref));
-    const started = await artifactRuntime.preview(active, item.ref, item.artifactId);
-    if (!liveContents(owner, item)) return closedResult();
+    const source = sessions.get(item.ref), ref = item.ref, artifactId = item.artifactId;
+    const project = require('./conversation/cloud-output-cache').project;
+    const prepare = async () => artifactRuntime.preview(await project(source), ref, artifactId);
+    let started;
+    try { started = await prepare(); }
+    catch (error) {
+      // Turn finalization can replace the archive while a live preview opens.
+      // Only retry a pinned version, never resolve a mutable path or a past view.
+      const archiveChanged = error?.code === 'ARTIFACT_VERSION_CHANGED' &&
+        source && !source.historyPreview && !source.localReplica && /^version:[a-f0-9]{64}$/.test(artifactId);
+      if (!archiveChanged && error?.code !== 'ARTIFACT_SOURCE_CHANGED') throw error;
+      if (!liveContents(owner, item) || owner.pendingShows.get(id) !== opening ||
+          order !== owner.showOrder || sessions.get(ref) !== source) return closedResult();
+      // The output index can be replaced while a reopened artifact is loading.
+      // Reauthorize one read against the same session and the same artifact.
+      started = await prepare();
+    }
+    if (!liveContents(owner, item) || sessions.get(ref) !== source) return closedResult();
     if (generation !== item.showGeneration) return { ok: false, reason: '预览内容已切换' };
     if (!started.ok) return started;
     target = started.url;
@@ -641,11 +685,14 @@ async function show(event, raw) {
     const source = sessions.get(item.ref);
     const project = require('./conversation/cloud-output-cache').project;
     const active = await project(source);
-    const resolved = fileTarget(item.ref, payload.target, active);
+    let access;
+    try { access = await require('./pi-session/task-attachment-access.cjs').authorize(DEPS.app, source, item.ref, payload.target); }
+    catch (error) { return { ok: false, reason: error.message }; }
+    const resolved = access ? { ok: true, path: path.resolve(payload.target) } : fileTarget(item.ref, payload.target, active);
     if (!resolved.ok) return resolved;
     const previewCwd = item.previewCwd = active.cwd;
-    if (/\.(?:html?|mp4|m4v|webm|mov|ogv)$/i.test(resolved.path)) {
-      const started = await artifactRuntime.previewInput(active, item.ref, resolved.path);
+    if (access || /\.(?:html?|mp4|m4v|webm|mov|ogv)$/i.test(resolved.path)) {
+      const started = await artifactRuntime.previewInput(active, item.ref, resolved.path, access);
       if (!started.ok) return started;
       if (sessions.get(item.ref) !== source || !liveContents(owner, item) || generation !== item.showGeneration) return closedResult();
       const currentSession = await project(source);
@@ -822,9 +869,6 @@ function install(deps) {
   });
   deps.ipcMain.handle('work-preview-composer-step', (event, payload) => {
     try { return composerStep(event, payload); } catch (_) { return { ok: false }; }
-  });
-  deps.ipcMain.handle('work-preview-composer-state', (event, payload) => {
-    try { return composerState(payload); } catch (_) { return { ok: false }; }
   });
   deps.ipcMain.handle('work-preview-composer-sent', (event) => {
     try { return composerSent(event); } catch (_) { return { ok: false }; }

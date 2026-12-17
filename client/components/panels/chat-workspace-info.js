@@ -35,11 +35,84 @@
 
   const currentTurnTools = tools.currentTurnTools;
   const messageAt = value => Number(value) || Date.parse(value || '') || 0;
+  function latestUserIndex(snapshot, index = (snapshot?.messages || []).findLastIndex(row => row?.role === 'user')) {
+    const history = snapshot?.history;
+    if (index < 0) return history?.leadingUserMessageIndex ?? -1;
+    return history?.messageIndices?.[index] ?? (history?.messageStart || 0) + index;
+  }
+
+  // The file index also serves manual history links. Only a new turn or a
+  // new revision from the resumed live turn may automatically select a tab.
+  function previewTurns() {
+    let firstNewUser = null, resumedLiveUser = null, lastUser = -1;
+    const previous = new Map(), previousServices = new Set();
+    const serviceKey = service => JSON.stringify([service.id, service.url]);
+    const revision = (key, file) => JSON.stringify([key, String(file.at || 0), Number(file.size) || 0]);
+    function remember(files, services, receipt) {
+      for (const file of receipt?.artifactVersions || []) {
+        if (file.id) previous.set(revision(file.id, file), '');
+      }
+      for (const file of files) {
+        for (const key of [tools.artifactKey(file), file.originalArtifactId]) {
+          if (!key) continue;
+          const stamp = revision(key, file);
+          previous.set(stamp, file.change?.after?.hash || previous.get(stamp) || '');
+        }
+      }
+      for (const service of services) previousServices.add(serviceKey(service));
+    }
+    return {
+      restore(snapshot, continuingHistory) {
+        const history = snapshot?.history || {}, messages = snapshot?.messages || [];
+        const user = latestUserIndex(snapshot);
+        const active = !continuingHistory && (!snapshot?.localReplica || snapshot.cloudHandoff?.taskId) &&
+          (snapshot?.status === 'streaming' || snapshot?.execution?.running === true);
+        firstNewUser = Math.max(history.totalMessages || 0, history.messageEnd || 0, snapshot?.historyRecovery?.prefixMessageCount || 0,
+          (history.messageIndices?.at(-1) ?? ((history.messageStart || 0) + messages.length - 1)) + 1);
+        resumedLiveUser = active && user >= 0 ? user : null;
+        lastUser = user;
+        remember([], [], snapshot?.deliverySync);
+      },
+      get user() { return lastUser; },
+      update(snapshot, files, services, workbench, ctx) {
+        const user = latestUserIndex(snapshot);
+        if (user > lastUser && lastUser >= 0) {
+          if (firstNewUser === null || lastUser >= firstNewUser) {
+            previous.clear(); previousServices.clear();
+          }
+          remember(workbench.files, workbench.services);
+        }
+        if (user >= 0) lastUser = user;
+        const waiting = ctx.sessionId && !ctx.ref;
+        const restored = firstNewUser !== null && user < firstNewUser;
+        const readOnly = snapshot?.localReplica && !snapshot.cloudHandoff?.taskId;
+        if (restored || waiting || readOnly) remember(files, services, snapshot?.deliverySync);
+        if (restored && user === resumedLiveUser && ctx.outputsReady && !waiting) {
+          // New output from an already running turn can open after its
+          // original index was observed. Existing files and servers stay manual.
+          firstNewUser = user;
+        }
+        return !restored && !waiting && !ctx.pending && !readOnly;
+      },
+      allows(file) {
+        const stamp = revision(tools.artifactKey(file), file);
+        if (!previous.has(stamp)) return true;
+        const hash = file.change?.after?.hash, oldHash = previous.get(stamp);
+        return Boolean(hash && oldHash && hash !== oldHash);
+      },
+      allowsService(service) { return !previousServices.has(serviceKey(service)); },
+    };
+  }
+
   function currentWorkJournal(snapshot) {
     const journal = snapshot?.fileChanges || snapshot?.execution?.fileChanges || null;
-    const user = [...(snapshot?.messages || [])].reverse().find(row => row?.role === 'user');
+    if (!journal) return null;
+    const index = (snapshot?.messages || []).findLastIndex(row => row?.role === 'user');
+    const user = snapshot?.messages?.[index];
     const turnAt = messageAt(user?.sentAt || user?.at || user?.timestamp);
-    return journal && turnAt && Number(journal.capturedAt) < turnAt ? null : journal;
+    const userIndex = latestUserIndex(snapshot, index);
+    if (userIndex >= 0 && Number.isSafeInteger(journal?.userMessageIndex) && journal.userMessageIndex !== userIndex) return null;
+    return turnAt && Number(journal.capturedAt) < turnAt ? null : journal;
   }
 
   // The trusted index also serves links in old messages. It is deliberately
@@ -87,29 +160,23 @@
       const text = (row.blocks || []).filter(block => block.kind === 'text').map(block => block.text || '').join('\n');
       const declared = [...text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)];
       for (const match of declared) {
-        const target = match[1].trim().replace(/^<|>$/g, '');
-        let decoded = target;
-        // Native image turns publish URI-encoded relative links. Preserve an
-        // exact literal filename first; file URLs already decode in the matcher.
-        if (!/^file:/i.test(target)) try { decoded = decodeURIComponent(target); } catch (_) { /* literal percent path */ }
-        const candidates = [target];
-        if (decoded !== target && !/^file:/i.test(decoded)) candidates.push(decoded);
-        let file;
-        for (const candidate of candidates) {
-          file = links.workspaceFileTarget(candidate, available, root);
-          // Match bare names literally: the general link helper decodes again,
-          // which could turn an encoded separator into a basename fallback.
-          if (!file && !/[\\/:]/.test(candidate)) {
-            const matches = available.filter(row => baseName(row.relative || row.path || row.name) === candidate);
-            if (matches.length === 1) file = matches[0];
-          }
-          if (file) break;
+        const target = links.markdownPath(match[1].trim().replace(/^<|>$/g, ''));
+        if (!target) continue;
+        let file = links.workspaceFileTarget(target, available, root) || links.packageLink(target, available);
+        if (!file && !/[\\/:]/.test(target)) {
+          const matches = available.filter(row => baseName(row.relative || row.path || row.name) === target);
+          if (matches.length === 1) file = matches[0];
+        }
+        if (file?.pluginDraft && !file.pluginSuperseded) {
+          const entries = available.filter(item => item.pluginPageEntry && !item.deleted &&
+            file.pluginDeliveryPaths?.includes(item.relative));
+          if (entries.length === 1) current.add(entries[0]);
         }
         // An explicitly linked screenshot is previewable evidence, without
         // changing its authoritative primary/processEvidence delivery role.
         if (file && !file.deleted && links.isImage(file)) {
           explicitImages.add(file); current.add(file);
-        } else if (file?.primary !== false && file && !file.processEvidence) current.add(file);
+        } else if (file && (file.primary !== false || file.pluginPageEntry) && !file.processEvidence) current.add(file);
       }
       for (const hit of links.mentions(text, available)) {
         if (declared.some(match => hit.start >= match.index && hit.end <= match.index + match[0].length)) continue;
@@ -176,6 +243,7 @@
 
   function status(snapshot, pending) {
     const snap = snapshot || {};
+    if (snap.status === 'queued') return tx(snap.statusText || '排队中');
     const messages = snap.messages || [];
     let turnAt = -1;
     messages.forEach((item, index) => { if (item.role === 'user') turnAt = index; });
@@ -204,6 +272,14 @@
     return pending ? tx('收到，正在接上工作区…') : tx('正在理解你的要求…');
   }
 
+  function serviceHostname(raw) {
+    const value = String(raw || '').trim();
+    const host = value.includes(':') && !value.startsWith('[') ? '[' + value + ']' : value;
+    if (!/^(?:[a-z0-9][a-z0-9._-]{0,252}|\[[a-f0-9:.]+\])$/i.test(host)) return '';
+    // URL validates IPv6 and retains the brackets needed by later URLs.
+    try { return new URL('http://' + host + '/').hostname; }
+    catch (_) { return ''; }
+  }
   function normalizeUrl(raw, options) {
     const opts = options || {};
     let value = String(raw || '').trim().replace(/[),.;]+$/, '');
@@ -228,9 +304,9 @@
       // A cloud runner's localhost is the runner, not the user's desktop. The
       // Hub exposes the runner host in the target snapshot, so rewrite only
       // loopback addresses and keep the reported port/path/query intact.
-      const cloudHost = String(opts.cloudHost || '').trim();
-      if (opts.cloud && loopback && !cloudHost) return '';
-      if (opts.cloud && loopback && cloudHost && /^[a-z0-9][a-z0-9._-]{0,252}$/i.test(cloudHost)) {
+      if (opts.cloud && loopback) {
+        const cloudHost = serviceHostname(opts.cloudHost);
+        if (!cloudHost) return '';
         parsed.hostname = cloudHost;
       } else if (loopback) {
         parsed.hostname = '127.0.0.1';
@@ -293,8 +369,9 @@
       const meta = toolMeta(tool);
       if (meta.kind !== 'command') return;
       const port = Number(tool.port);
-      const structuredPort = Number.isInteger(port) && port > 0 && port < 65536
-        ? String(tool.host || 'localhost') + ':' + String(port) : '';
+      const host = serviceHostname(tool.host || 'localhost');
+      const structuredPort = host && Number.isInteger(port) && port > 0 && port < 65536
+        ? 'http://' + host + ':' + String(port) : '';
       const explicitServiceUrls = [
         tool.serviceUrl, tool.previewUrl, tool.service?.url,
         ...(Array.isArray(tool.services) ? tool.services.map(item => item?.url || item?.previewUrl) : []),
@@ -340,13 +417,15 @@
     return [...unique.values()];
   }
 
+  const CHANGE_STATES = { running: '进行中', error: '失败', failed: '失败', cancelled: '已取消',
+    done: '已完成', completed: '已完成', success: '已完成', pending: '待开始', preparing: '准备中' };
   function changes(input) {
     return (input || []).map((tool) => ({ tool, meta: toolMeta(tool) }))
       .filter((item) => item.meta.kind === 'write' || item.meta.kind === 'edit')
       .map(({ tool, meta }) => ({
         id: tool.id, action: meta.kind === 'write' ? '新建' : '修改',
         name: baseName(meta.target) || '文件', path: meta.target || '',
-        state: tool.state === 'running' ? '进行中' : tool.state === 'error' ? '失败' : '已完成',
+        state: tool.isError && tool.state !== 'cancelled' ? '失败' : CHANGE_STATES[tool.state] || '未知',
       }));
   }
 
@@ -434,7 +513,7 @@
       '<div class="ncw-progress"></div><div class="ncw-browser-error"' + (state.error ? '' : ' hidden') + '>' +
         esc(state.error || '') + '</div>' + (blank
         ? '<div class="ncw-browser-start">' + ICONS.globe + '<b>开始浏览</b><span>输入网址，或等待 SoduWork 启动程序后自动打开。</span></div>'
-        : '<div class="ncw-native" data-wb-native><span>正在准备页面…</span></div>') + '</div>';
+        : '<div class="ncw-native" data-wb-native><span' + (state.error ? ' hidden' : '') + '>正在准备页面…</span></div>') + '</div>';
   }
 
   function mediaToolbar(tab) {
@@ -445,7 +524,7 @@
       '<button type="button" data-wb-copy-location title="复制页面地址" aria-label="复制页面地址">' + ICONS.copy + '</button></div>';
   }
 
-  const api = { toolMeta, status, services, serviceCandidates, changes, currentTurnTools, currentWorkFiles, currentWorkSelection, currentDeliveryFiles, currentWorkJournal, baseName, normalizeUrl, stripAnsi, isServerCommand, ICONS, documentToolbar, browserToolbar, mediaToolbar, displayAddress, buttonStatus, copied };
+  const api = { toolMeta, status, services, serviceCandidates, changes, currentTurnTools, currentWorkFiles, currentWorkSelection, currentDeliveryFiles, currentWorkJournal, previewTurns, baseName, normalizeUrl, stripAnsi, isServerCommand, ICONS, documentToolbar, browserToolbar, mediaToolbar, displayAddress, buttonStatus, copied };
   Object.assign(tools, { status, _toolMeta: toolMeta, _services: services, _serviceCandidates: serviceCandidates, _changes: changes, _currentTurnTools: currentTurnTools });
   global.ChatWorkspaceInfo = api;
   global.ChatWorkbenchIcons = ICONS;

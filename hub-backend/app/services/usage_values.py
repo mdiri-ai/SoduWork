@@ -2,9 +2,52 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import math
 from typing import Any
 
 _QUALITY_RANK = {"unknown": 0, "estimated": 1, "reported": 2, "reconciled": 3}
+MAX_REPORTED_COUNTER = 1_000_000_000
+
+
+def with_token_details(data: dict) -> dict:
+    """Expose nested provider subsets to the ledger and Runner without mutating a receipt."""
+    fields = (
+        (("input_tokens_details", "prompt_tokens_details"), "cached_tokens", "cached_input_tokens"),
+        (("output_tokens_details", "completion_tokens_details"), "reasoning_tokens", "output_reasoning_tokens"),
+    )
+    expanded = {}
+    for groups, name, alias in fields:
+        for group in groups:
+            details = data.get(group)
+            if not isinstance(details, dict):
+                continue
+            value = details.get(name)
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and (isinstance(value, int) or math.isfinite(value)) and value >= 0):
+                expanded[alias] = value
+                break
+    return {**expanded, **data} if expanded else data
+
+
+def validate_reported_usage(usage: dict | None) -> None:
+    """Reject implausible client-reported counters before they enter the ledger."""
+    data = with_token_details(usage or {})
+    aliases = (
+        "input_tokens", "input", "prompt_tokens", "output_tokens", "output",
+        "completion_tokens", "cache_read_tokens", "cacheRead", "cache_read_input_tokens",
+        "cached_input_tokens", "cache_write_tokens", "cacheWrite",
+        "cache_creation_input_tokens", "cache_write_input_tokens", "reasoning_tokens",
+        "reasoningTokens", "output_reasoning_tokens", "reasoning", "total_tokens", "totalTokens", "total",
+    )
+    for name in aliases:
+        if name not in data or isinstance(data[name], bool) or data[name] is None:
+            continue
+        try:
+            value = Decimal(str(data[name]))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if not value.is_finite() or value < 0 or value > MAX_REPORTED_COUNTER:
+            raise ValueError(f"usage.{name} exceeds the supported per-event limit")
 
 
 def _number(value: Any) -> int:
@@ -22,7 +65,8 @@ def _number(value: Any) -> int:
 def _pick(data: dict, *names: str) -> int:
     for name in names:
         value = data.get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and not (isinstance(value, float) and not math.isfinite(value)) and value >= 0):
             return _number(value)
     return 0
 
@@ -67,12 +111,15 @@ def _safe_raw(data: dict) -> dict:
     """Keep diagnostics, never arbitrary strings that may contain credentials."""
     out: dict = {}
     for key, value in data.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
         if isinstance(value, (int, float, bool)) or value is None:
             out[str(key)[:80]] = value
         elif key == "cost" and isinstance(value, dict):
             out["cost"] = {
                 str(k)[:40]: v for k, v in value.items()
                 if isinstance(v, (int, float))
+                and not (isinstance(v, float) and not math.isfinite(v))
             }
         elif key == 'costUsd' and isinstance(value, str) and len(value) <= 50:
             try:
@@ -90,7 +137,7 @@ def normalize_usage(usage: dict | None) -> dict:
     and creation tokens are separate. input_includes_cache makes that distinction
     explicit so cached input is never counted twice.
     """
-    data = dict(usage or {})
+    data = with_token_details(usage or {})
     input_tokens = _pick(data, "input_tokens", "input", "prompt_tokens")
     output_tokens = _pick(data, "output_tokens", "output", "completion_tokens")
     cache_read = _pick(
@@ -102,7 +149,7 @@ def normalize_usage(usage: dict | None) -> dict:
         "cache_write_input_tokens",
     )
     reasoning = _pick(
-        data, "reasoning_tokens", "reasoningTokens", "output_reasoning_tokens",
+        data, "reasoning_tokens", "reasoningTokens", "reasoning", "output_reasoning_tokens",
     )
     includes_cache = bool(data.get("input_includes_cache",
         data.get("inputIncludesCache", "cached_input_tokens" in data)))

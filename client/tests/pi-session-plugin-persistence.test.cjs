@@ -21,12 +21,25 @@ test('Pi executes inherited plugins with fresh grants, restores selections, cons
     const cwd = path.join(root, 'workspace'), agentDir = path.join(root, 'agent');
     fs.mkdirSync(cwd); fs.mkdirSync(agentDir);
     const resolutions = [], cleanups = [], executions = [], priorResults = [], requests = [], sessions = [];
+    const hubActions = [];
     const grants = new Set(), archives = new Map();
-    let held = null, holdNext = false, revoked = false, generation = false, generated = 0, failNative = false, freezeWrites = false;
+    let held = null, holdNext = false, revoked = false, generation = false, generated = 0, failNative = false, freezeWrites = false, htmlOnly = false;
     const server = http.createServer((request, response) => {
       let raw = '';
       request.on('data', chunk => { raw += chunk; });
       request.on('end', () => {
+        if (request.url.startsWith('/api/v1/tasks/permission-task')) {
+          const task = { id: 'permission-task', title: 'Permission change' };
+          let result = task;
+          if (request.url.endsWith('/attachments')) result = [];
+          if (request.url.endsWith('/conversation-turn')) {
+            hubActions.push(JSON.parse(raw).action);
+            result = { task, turn: { state: 'queued' } };
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(result));
+          return;
+        }
         const body = JSON.parse(raw); requests.push(body);
         const user = body.messages.findLast(message => message.role === 'user');
         const prompt = JSON.stringify(user?.content || '');
@@ -83,7 +96,16 @@ test('Pi executes inherited plugins with fresh grants, restores selections, cons
           'a follow-up plugin call must receive the previous turn tool result from native history');
         if (generation && (!freezeWrites || args.repair)) {
           const target = path.join(cwd, 'soduwork-plugin-draft.json');
-          fs.writeFileSync(target, ++generated === 1 ? '{invalid final JSON' : JSON.stringify({
+          generated++;
+          if (htmlOnly && !args.repair) {
+            fs.writeFileSync(path.join(cwd, 'report.html'), '<!doctype html><h1>Business report</h1>');
+            if (htmlOnly === 'manifest') {
+              fs.mkdirSync(path.join(cwd, '.soduwork'), { recursive: true });
+              fs.writeFileSync(path.join(cwd, '.soduwork/delivery.json'), JSON.stringify({
+                schemaVersion: 1, deliverables: [{ path: 'report.html' }],
+              }));
+            }
+          } else fs.writeFileSync(target, generated === 1 ? '{invalid final JSON' : JSON.stringify({
             template:'method', key:'native-gate-fixture', name:'Native fixture', version:'1.0.0',
             description:'Synthetic generation validation', instructions:'Read the supplied material.',
           }));
@@ -164,6 +186,37 @@ test('Pi executes inherited plugins with fresh grants, restores selections, cons
     assert.deepEqual(fresh.snapshot().activePlugins, []);
     assert.equal(resolutions.length, 3);
 
+    for (const [title, expectedAction] of [
+      ['a task without plugins completes after an in-place permission upgrade', 'complete'],
+      ['explicitly stopping an upgraded task still cancels it', 'cancel'],
+    ]) await t.test(title, async () => {
+      const rules = require('../main/access-control/policy');
+      const standard = rules.create('standard', cwd);
+      const handle = await open({ ref: 'permission-' + expectedAction, accessPolicy: standard });
+      const identity = { hub: new URL(fixtureModel.baseUrl).origin, clientId: 'fixture', secret: 'test-only' };
+      const firstAction = hubActions.length;
+      const task = await require('../main/pi-session/task-input').prepare(identity, 'permission-task',
+        handle.sessionId, 'turn-' + expectedAction, 'Finish the work.', {}, { handle });
+      holdNext = true;
+      const running = handle.submit(task.text, task.attachments, { taskId: task.task.id,
+        beforeTurn: task.beforeTurn, afterTurn: task.afterTurn });
+      await until(() => held !== null);
+      const release = held;
+      held = null;
+      let stopping;
+      try {
+        const upgrade = await handle.setAccessPolicy(rules.next('full', cwd, standard, standard.revision), standard.revision);
+        assert.equal(upgrade.ok, true, upgrade.reason);
+        assert.equal(upgrade.effective, 'current-turn');
+        if (expectedAction === 'cancel') stopping = handle.cancel({ userInitiated: true });
+      } finally {
+        release();
+      }
+      await stopping;
+      await running.completion;
+      assert.deepEqual(hubActions.slice(firstAction), ['prepare', 'start', expectedAction]);
+    });
+
     // Direct sends must enqueue raw intent; clearing or choosing a future
     // plugin cannot change the active turn or an earlier queued follow-up.
     holdNext = true;
@@ -236,5 +289,58 @@ test('Pi executes inherited plugins with fresh grants, restores selections, cons
     assert.equal(generated,2,'recovery must gate the original changed draft instead of treating it as old');
     assert.equal((await failing.outputSnapshotAsync()).pluginValidation.find(row=>
       row.relative==='soduwork-plugin-draft.json').state,'ready');
+    // Both inferred and explicitly declared one-off HTML results must be
+    // repaired through the actual SDK and live grant at authoring completion.
+    for (const source of ['inferred', 'manifest']) {
+      htmlOnly = source; freezeWrites = false; generated = 0;
+      for (const name of ['soduwork-plugin-draft.json', 'report.html', '.soduwork/delivery.json']) fs.rmSync(path.join(cwd, name), { force: true });
+      const htmlAuthor = await open({ ref: 'html-authoring-' + source }), htmlGrants = resolutions.length;
+      const htmlResult = await htmlAuthor.submit('Make a plugin that produces HTML', [], { pluginIds: ['local:plugin-builder'] }).completion;
+      assert.equal(htmlResult.ok, true, htmlResult.reason);
+      assert.equal(generated, 2, 'one HTML generation and one missing-package repair execute');
+      assert.equal(resolutions.length, htmlGrants + 1, 'missing-package repair retains the original grant');
+      assert.equal(htmlAuthor.snapshot().messages.filter(message => message.role === 'user').length, 1);
+      assert.equal((await htmlAuthor.outputSnapshotAsync()).pluginValidation.find(row =>
+        row.relative === 'soduwork-plugin-draft.json').state, 'ready');
+      assert.equal(grants.size, 0);
+      assert.match(fs.readFileSync(path.join(cwd, 'report.html'), 'utf8'), /Business report/);
+    }
+    // Real Pi requests must carry authoring intent even when the visible text
+    // only describes the future plugin's business behavior.
+    generation = false; executions.length = 0; priorResults.length = 0;
+    let connectorGrants = 0;
+    const featureAuthor = await open({ ref: 'feature-authoring', resolveConnectors: async () => { connectorGrants++; } });
+    const latestUserText = () => {
+      const content = requests.at(-1).messages.findLast(message => message.role === 'user').content;
+      return typeof content === 'string' ? content : content.filter(item => item.type === 'text').map(item => item.text).join('\n');
+    };
+    const feature = '我给你区域范围、时间、人数和偏好，输出预算、路线和 HTML 旅行计划。';
+    for (const [text, options] of [[feature, { pluginIds: ['local:plugin-builder'] }], ['再支持随机推荐', {}]]) {
+      await send(featureAuthor, text, options);
+      assert.match(latestUserText(), /"authoring":\{"intent":"plugin-authoring"/);
+      assert.match(latestUserText(), /changing values.*plugin inputs/);
+      assert.equal(require('../main/pi-session/plugin-context').parse(latestUserText()).text, text);
+    }
+    const receipts = [];
+    featureAuthor.captureArtifactTurn = async journal => { receipts.push(journal); };
+    for (const pluginId of ['local:skill-studio', 'local:mcp-studio']) {
+      await send(featureAuthor, '做一个新草稿', { pluginIds: [pluginId] });
+      holdNext = true;
+      const pending = send(featureAuthor, '再修改', {});
+      await until(() => held);
+      fs.writeFileSync(path.join(cwd, 'mcp-config.json'), JSON.stringify({ mcpServers: {
+        Orders: { enabled: false, url: 'https://example.org/' + receipts.length },
+      } }));
+      held(); held = null;
+      await pending;
+      assert.deepEqual(featureAuthor.snapshot().activePlugins, [pluginId]);
+      assert.doesNotMatch(latestUserText(), /"authoring":/);
+    }
+    assert.deepEqual(receipts.map(journal => Boolean(journal.mcpStudio)), [false, true]);
+    assert.equal(connectorGrants, 0);
+    await send(featureAuthor, '改为普通旅行讨论', { clearPluginSelection: true });
+    assert.equal(connectorGrants, 1);
+    assert.doesNotMatch(latestUserText(), /"authoring":/);
+    assert.doesNotMatch(JSON.stringify(featureAuthor.snapshot().messages), /"authoring":|changing values/);
     await require('../main/app-resource-cache.cjs').close();
   });

@@ -5,6 +5,87 @@ const fs = require('node:fs');
 const path = require('node:path');
 const script = fs.readFileSync(path.join(__dirname, '../core/i18n.js'), 'utf8');
 
+test('archive recovery status and actions follow the active chat locale', () => {
+  const c = client();
+  for (const phrase of ['仍在打开对话…', '已取消打开对话', '取消', '重试']) {
+    for (const locale of ['en-US', 'ja-JP', 'ko-KR']) {
+      assert.notEqual(c.api.translateText(phrase, locale), phrase, locale + ' ' + phrase);
+    }
+  }
+});
+
+test('model catalog recovery and send guidance follow every supported locale', () => {
+  const c = client();
+  const phrases = [
+    '正在重试读取模型列表…',
+    '模型列表暂时无法读取，请检查连接或模型配置后重试；输入已保留。',
+    '读取模型列表超时，请检查连接后重试；输入已保留。',
+    '模型切换尚未确认，请稍候重试；当前请求仍在确认中，输入已保留。',
+    '模型切换未能确认，请重新选择模型后重试；输入已保留。',
+    '暂无可用模型，请检查模型配置后重试；输入已保留。',
+    '执行选项尚未确认，请稍候重试；输入已保留。',
+    '暂无可用模型，请检查模型配置',
+    '暂无可用模型，请检查模型服务授权。',
+    '云端 Agent 暂未提供模型列表。',
+    '该 Agent 暂未提供可切换的模型。',
+    '没有匹配的可用模型', '重新加载', '正在加载…',
+  ];
+  for (const phrase of phrases) {
+    const variants = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'].map(locale => {
+      c.api.setLocale(locale);
+      return c.api.translateText(phrase);
+    });
+    assert.equal(variants[0], phrase);
+    assert.equal(new Set(variants).size, 4, phrase);
+  }
+});
+
+test('delivery recovery guidance is translated in every supported locale', () => {
+  const c = client(), R = require('../core/requirements.js');
+  for (const code of ['capture_pending','capture_failed','sync_pending','review_unassigned']) {
+    const {guidance} = R.deliveryProgress({status:'doing',workRouting:{conversationTurn:{deliveryIssue:{code}}}});
+    const variants = ['zh-CN','en-US','ja-JP','ko-KR'].map(locale => c.api.translateText(guidance,locale));
+    assert.equal(new Set(variants).size,4,code);
+  }
+});
+
+test('installation verification guidance is available in every supported locale', () => {
+  const c = client();
+  for (const phrase of ['验证范围',
+    '安装检查仅验证包结构与声明，不代表真实 AI 或业务功能已验证。',
+    '请查看交付总结中的未测项，在实际使用前确认关键功能。']) {
+    const variants = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'].map(locale => c.api.translateText(phrase, locale));
+    assert.equal(new Set(variants).size, 4, phrase);
+  }
+});
+
+test('WeCom remote task guidance follows every supported locale', () => {
+  const c = client();
+  const phrases = [
+    '授权对话和插件使用企业微信，远程发送任务指令请在「手机远程对话」中连接机器人并绑定任务',
+    '尚无进入任务的消息。',
+    '此连接收到过来自未配对会话的消息。要让某个私聊的消息进入任务，请点击「绑定任务」→ 选择执行电脑 → 在目标企微私聊发送一次性配对命令。',
+    '命令有效期 10 分钟，仅可使用一次。在目标企微私聊中发送此命令。配对成功后即可在该私聊发送任务指令。',
+    '绑定任务',
+  ];
+  for (const phrase of phrases) {
+    const variants = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'].map(locale => c.api.translateText(phrase, locale));
+    assert.equal(new Set(variants).size, 4, phrase);
+  }
+});
+
+test('legacy credential recovery guidance follows every supported locale', () => {
+  const c = client();
+  for (const phrase of [
+    '原设备凭据无法验证',
+    '原设备凭据无法验证，已保留原记录',
+    '原设备凭据尚未迁移，请重试连接',
+  ]) {
+    const variants = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'].map(locale => c.api.translateText(phrase, locale));
+    assert.equal(new Set(variants).size, 4, phrase);
+  }
+});
+
 test('device and account history controls retain all four locale translations', () => {
   const c = client();
   const expected = {
@@ -19,6 +100,18 @@ test('device and account history controls retain all four locale translations', 
     assert.deepEqual(keys.map(key => c.api.t('workspace.history.' + key)), values);
   }
 });
+test('conversation folder actions report failures in every supported locale', () => {
+  const c = client();
+  for (const message of ['会话工作目录尚未就绪，请稍后重试', '打开文件位置失败', '会话不在了，请重新打开',
+    '会话已变化，请重新打开', '此会话没有可打开的本机工作目录', '未找到可核验的本机会话工作目录',
+    '原工作目录已移动、被替换或无法验证，请重新定位工作目录', '系统文件管理器无法打开这个目录',
+    '无法读取会话工作目录记录，请检查本机账号的文件读取权限后重试', '会话工作目录记录在读取时变化或被占用，请重新打开会话',
+    '无法安全读取会话工作目录记录，请检查本地存储和记录文件是否为普通文件', '会话工作目录记录的格式无效，请从可信的本机备份恢复该记录后重试']) {
+    const values = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'].map(locale => c.api.translateText(message, locale));
+    assert.equal(new Set(values).size, 4, message);
+  }
+});
+
 test('settings placeholders and screenshot notices follow every supported locale', () => {
   const c = client();
   const phrases = [
@@ -51,6 +144,19 @@ test('settings placeholders and screenshot notices follow every supported locale
   for (const [locale, values] of Object.entries(expected)) {
     c.api.setLocale(locale);
     assert.deepEqual(phrases.map(phrase => c.api.translateText(phrase)), values, locale);
+  }
+});
+
+test('invalid model configuration errors follow every supported locale', () => {
+  const c = client();
+  for (const [locale, expected] of [
+    ['zh-CN', '模型配置必须是 JSON 对象'],
+    ['en-US', 'Model configuration must be a JSON object.'],
+    ['ja-JP', 'モデル設定は JSON オブジェクトで指定してください。'],
+    ['ko-KR', '모델 설정은 JSON 객체여야 합니다.'],
+  ]) {
+    c.api.setLocale(locale);
+    assert.equal(c.api.translateText('模型配置必须是 JSON 对象'), expected, locale);
   }
 });
 
@@ -269,6 +375,15 @@ test('localized slash actions resolve to the same work contract and preserve req
     assert.equal(result.text, '保存 this request');
   }
 });
+test('website packaging guidance follows every existing renderer locale', () => {
+  const c = client(), catalogs = require('../core/locales/builtin-ui');
+  const phrases = ['文件夹包含超过12层的文件，请将文件移近所选文件夹后重试', '文件夹打包失败'];
+  for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR']) {
+    c.api.setLocale(locale);
+    for (const phrase of phrases) assert.equal(c.api.translateText(phrase), catalogs[locale][phrase], locale);
+  }
+});
+
 function client(saved = {}, blocked = false, options = {}) {
   const storage = options.storage || new Map(Object.entries(saved)), listeners = new Map(), sent = [];
   const context = vm.createContext({
@@ -696,9 +811,10 @@ test('a cached two-language registry cannot hide newer shipped locale packs', ()
 test('settings exposes language choices through one native select', () => {
   const html = fs.readFileSync(path.join(__dirname, '../desk.html'), 'utf8');
   const settings = fs.readFileSync(path.join(__dirname, '../components/settings/settings.js'), 'utf8');
-  assert.match(html, /<select id="localeSelect"/);
-  assert.match(html, /data-i18n="languageJa"/);
-  assert.match(html, /data-i18n="languageKo"/);
+  const picker = html.match(/<select id="localeSelect"[\s\S]*?<\/select>/)?.[0] || '';
+  assert.match(picker, /translate="no"/);
+  const options = [...picker.matchAll(/<option value="([^"]+)" lang="\1">([^<]+)<\/option>/g)];
+  assert.deepEqual(options.map(([, value, label]) => [value, label]), Object.entries(client().api.LOCALES));
   assert.doesNotMatch(html, /id="localeSeg"/);
   assert.match(settings, /_syncLocaleSelect/);
   assert.match(settings, /localeSelect\.addEventListener\('change'/);
@@ -738,6 +854,7 @@ test('publication notices translate in every shipped locale while retaining exac
 test('collaboration card actions, permissions and summaries use shipped locale entries', () => {
   const c = client();
   const samples = [
+    '验收状态暂时无法读取，请重新打开需求重试。',
     '停止协作', '恢复协作', '收起协作卡，执行不会停止', '核对执行状态',
     '成果承载区尚未就绪，请重新打开对话', '完成流程，保留结果', '需要你的许可',
     '操作内容未完整提供。请拒绝本次操作，并让 Agent 提供明确、简短的操作。',

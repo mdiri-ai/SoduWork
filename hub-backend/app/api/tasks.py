@@ -1,26 +1,122 @@
 """Client task API contract; X-Soduwork-Device identifies the device and supports initial registration.
 
 """
+import json
 import logging
 import re
+import uuid
 from types import SimpleNamespace
+from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from pydantic import Json, ValidationError, WrapValidator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
 from ..db import get_session
-from ..deps import current_ai_client, authenticated_client, current_client, enforce_client_access, enforce_client_quota
-from ..models import Client, Task, User
+from ..deps import (
+    authenticated_client,
+    current_ai_client,
+    current_client,
+    enforce_client_access,
+    enforce_client_quota,
+)
+from ..models import Client, Task, TaskEvent, User
+from ..pagination import PageQuery
 from ..realtime import hub
-from ..schemas import BatchUpdate, TaskCreate, TaskUpdate, task_to_api
+from ..schemas import (
+    BatchUpdate,
+    ReviewRecipient,
+    TaskCreate,
+    TaskSyncCreate,
+    TaskUpdate,
+    task_to_api,
+)
 from ..services import audit, task_access
 from ..services import task_access as _task_access
 from ..services import tasks as svc
 from ..services.task_dispatch_context import (
-    _ext_project_id, _repo_ctx, _resolve_repo,
-    _attach_dev_flow, _attach_skills, _fill_repo_wire, _settle_work_dir,
-    _aio_thread, _link_task_repo, _stale_runner_hint, _push_task,
+    _aio_thread as _aio_thread,
+)
+from ..services.task_dispatch_context import (
+    _attach_dev_flow,
+    _attach_skills,
+    _ext_project_id,
+    _link_task_repo,
+    _push_task,
+    _repo_ctx,
+    _resolve_repo,
+    _settle_work_dir,
+)
+from ..services.task_dispatch_context import (
+    _fill_repo_wire as _fill_repo_wire,
+)
+from ..services.task_dispatch_context import (
+    _stale_runner_hint as _stale_runner_hint,
+)
+from ..timestamps import iso_utc
+from . import conversation_upload
+from .attachments import _upload_size
+from .personal_schedules import (
+    _my_sch as _my_sch,
+)
+from .personal_schedules import (
+    _my_sch_api as _my_sch_api,
+)
+from .personal_schedules import (
+    acknowledge_automation_conversation as acknowledge_automation_conversation,
+)
+from .personal_schedules import (
+    automation_conversation_inbox as automation_conversation_inbox,
+)
+from .personal_schedules import (
+    automation_installation_clock as automation_installation_clock,
+)
+from .personal_schedules import (
+    claim_automation_conversation as claim_automation_conversation,
+)
+from .personal_schedules import (
+    create_my_schedule as create_my_schedule,
+)
+from .personal_schedules import (
+    delete_my_schedule as delete_my_schedule,
+)
+from .personal_schedules import (
+    my_schedule_runs as my_schedule_runs,
+)
+from .personal_schedules import (
+    my_schedule_templates as my_schedule_templates,
+)
+from .personal_schedules import (
+    my_schedules as my_schedules,
+)
+from .personal_schedules import (
+    preflight_my_schedule as preflight_my_schedule,
+)
+from .personal_schedules import (
+    reset_automation_installation as reset_automation_installation,
+)
+from .personal_schedules import (
+    router as personal_schedule_router,
+)
+from .personal_schedules import (
+    run_my_schedule as run_my_schedule,
+)
+from .personal_schedules import (
+    schedule_desktop_targets as schedule_desktop_targets,
+)
+from .personal_schedules import (
+    update_my_schedule as update_my_schedule,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
@@ -90,26 +186,33 @@ async def set_my_skills(body: dict = Body(default_factory=dict),
 
 
 # Personal schedules.
-from .personal_schedules import (
-    _my_sch, _my_sch_api,
-    acknowledge_automation_conversation, automation_conversation_inbox,
-    claim_automation_conversation, create_my_schedule, delete_my_schedule,
-    my_schedule_runs, my_schedule_templates, my_schedules,
-    preflight_my_schedule, run_my_schedule, update_my_schedule,
-    router as personal_schedule_router,
-)
+
 
 router.include_router(personal_schedule_router)
 
 
 @router.get("/tasks")
-async def get_tasks(client: Client = Depends(current_client), session: AsyncSession = Depends(get_session)):
-    return await svc.list_tasks(session, client.id, include_related=True)
+async def get_tasks(client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
+                    window: PageQuery = None):
+    return await svc.list_tasks(session, client.id, include_related=True, page=window)
+
+
+def _validate_task_create(data, handler):
+    try:
+        return handler(data)
+    except ValidationError as exc:
+        # Preserve the existing 400 for an omitted title. Other invalid fields
+        # still receive FastAPI's normal validation response.
+        errors = exc.errors()
+        if len(errors) == 1 and errors[0]["loc"] == ("title",) and errors[0]["type"] == "missing":
+            raise HTTPException(status_code=400, detail="请填写需求标题") from None
+        raise
 
 
 @router.post("/tasks")
 async def create_task(
-    body: TaskCreate, client: Client = Depends(current_client), session: AsyncSession = Depends(get_session)
+    body: Annotated[TaskCreate, WrapValidator(_validate_task_create)],
+    client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
 ):
     return await svc.create_task(session, client.id, body.model_dump(), origin="local")
 
@@ -160,16 +263,17 @@ async def get_task(
 ):
     r = await svc.get_task(session, client.id, tid, include_related=True)
     if r is None:
+        from ..services import requirement_review_access
+        if await requirement_review_access.pending_task_ids(session, client.user_ref, [tid]):
+            task = await session.get(Task, tid)
+            return {**requirement_review_access.review_summary(task), "requirementStage": "reviewing", "canReview": True}
         raise HTTPException(status_code=404, detail="需求不存在")
+    if r.get("requirementStage") == "delivering" and r.get("status") == "doing":
+        task = await session.get(Task, tid)
+        can_assign = _can_assign_review_recipient(task, await _actor_user(session, client))
+        if can_assign or r.get("canViewExecution"):
+            r["reviewSubmission"] = await _review_submission(session, task, can_assign)
     return r
-
-
-@router.post("/tasks/{tid}/prepare-execution")
-async def prepare_requirement_execution(
-    tid: str, client: Client = Depends(current_client), session: AsyncSession = Depends(get_session)
-):
-    from ..services import task_execution_claim
-    return await task_execution_claim.prepare(session, client, tid)
 
 
 @router.get("/tasks/{tid}/delivery-state")
@@ -222,7 +326,7 @@ async def get_delivery_state(
         "blockers": truth.get("blockers") or [],
         "approvals": approvals,
         "outputContract": contract,
-        "reviewedAt": task.reviewed_at.isoformat() if task.reviewed_at else None,
+        "reviewedAt": iso_utc(task.reviewed_at) if task.reviewed_at else None,
         "engineering": {
             "projectId": getattr(task, "project_id", None),
             "repoId": str(getattr(task, "repo_id", "") or "").strip(),
@@ -237,7 +341,7 @@ async def get_delivery_state(
 
 @router.put("/tasks/{tid}")
 async def put_task(
-    tid: str, body: TaskCreate,
+    tid: str, body: TaskSyncCreate,
     client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
 ):
     """Create tasks idempotently using client-generated IDs so offline replay cannot create
@@ -276,25 +380,9 @@ async def list_repos_for_box(
     """List project repositories without credentials. Return relative localDir values; each device
     resolves its own absolute workspace path.
     """
-    from sqlalchemy import or_, select as _sel
-
-    from ..models import Project, Repo
-    from ..services import inbox as inbox_svc
-    u, scope = await inbox_svc._me_scope(session, client)
-    q = _sel(Project).where(Project.status == "active")
-    q = q.where(or_(Project.org_id.in_(scope), Project.org_id.is_(None))) if scope \
-        else q.where(Project.org_id.is_(None))
-    projs = {p.id: p for p in (await session.execute(q)).scalars().all()}
-    if not projs:
-        return {"repos": []}
-    rows = (await session.execute(
-        _sel(Repo).where(Repo.project_id.in_(list(projs.keys()))).order_by(Repo.created_at)
-    )).scalars().all()
-    return {"repos": [{"id": r.id, "projectId": r.project_id,
-                       "projectName": projs[r.project_id].name if r.project_id in projs else "",
-                       "name": r.name, "kind": r.kind, "gitUrl": r.git_url,
-                       "branch": r.default_branch, "localDir": r.local_dir,
-                       "note": r.note} for r in rows]}
+    from ..services.task_execution_options import _visible_repos
+    _, repos = await _visible_repos(session, client)
+    return {"repos": repos}
 
 
 @router.get("/daily-report")
@@ -308,7 +396,14 @@ async def get_daily_report(
     u = await _actor_user(session, client)
     if u is None:
         raise HTTPException(status_code=400, detail="本 SoduWork 未绑定用户，请让管理员分配归属")
+    from datetime import date as _date
     day = (date or "").strip() or dr.today_str()
+    try:
+        parsed_date = _date.fromisoformat(day)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="非法日期，请使用 YYYY-MM-DD 格式")
+    if parsed_date > _date.today():
+        raise HTTPException(status_code=400, detail="日报只能查询今天或之前的日期")
     from sqlalchemy import select as _sel
     from ..models import DailyReport
     rep = (await session.execute(
@@ -331,7 +426,14 @@ async def gen_daily_report(
     u = await _actor_user(session, client)
     if u is None:
         raise HTTPException(status_code=400, detail="本 SoduWork 未绑定用户，请让管理员分配归属")
+    from datetime import date as _date
     day = (body.get("date") or "").strip() or dr.today_str()
+    try:
+        parsed_date = _date.fromisoformat(day)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="非法日期，请使用 YYYY-MM-DD 格式")
+    if parsed_date > _date.today():
+        raise HTTPException(status_code=400, detail="不允许为未来日期生成日报")
     rep = await dr.generate_for(session, u, day, notify=False)
     if rep is None:
         raise HTTPException(status_code=400, detail="今天还没有进展记录，先在需求里写一条再生成")
@@ -534,7 +636,13 @@ async def ai_dispatch_preview(
     if t is None or not _task_access.is_owner(t, client):
         raise HTTPException(status_code=404, detail="需求不存在")
     ctx = await ai_exec.load(session)
-    names = await ai_exec.list_task_file_names(session, tid)
+    try:
+        manifest, omitted = await ai_exec.preview_task_files(session, tid)
+        if "inputManifest" in body:
+            ai_exec.check_task_file_manifest(body["inputManifest"], manifest)
+    except ai_exec.TaskAttachmentError as error:
+        raise HTTPException(409, str(error)) from error
+    names = [entry["name"] for entry in manifest]
     extra = await ai_exec.collect_task_context(session, tid)
     extra["brief"] = str(body.get("brief") or "")[:2000]
     extra["files"] = names
@@ -545,13 +653,16 @@ async def ai_dispatch_preview(
     await _attach_skills(session, extra, extra["repo"], client)   # Include selected skills in the preview as they appear in execution.
     extra["extProjectId"] = await _ext_project_id(session, t)
     p = ai_exec.preview(t, ctx, extra)
+    if omitted:
+        p["description"] += "\n\n以下附件超过派发大小或数量限制，本次不发送：" + "、".join(omitted)
     prog = [x for x in (getattr(t, "progress", None) or [])
             if isinstance(x, dict) and (x.get("text") or "").strip()]
     return {"title": p["title"], "description": p["description"],
             "provider": ai_exec.provider_name(ctx),
             "carried": {"note": bool((t.note or "").strip()), "tags": len(getattr(t, "tags", None) or []),
                         "progress": len(prog), "comments": len(extra.get("comments") or []),
-                        "files": names, "brief": bool(extra["brief"].strip())}}
+                        "files": names, "inputManifest": manifest, "confirmedDispatch": True, "omittedFiles": omitted,
+                        "brief": bool(extra["brief"].strip())}}
 
 
 @router.post("/tasks/{tid}/conversation-turn")
@@ -562,6 +673,8 @@ async def conversation_task_turn(
 ):
     from sqlalchemy import select
     from ..services import conversation_turns, task_access
+    if "requirementBot" in body:
+        await task_access.reserve_task_write(session, tid, client.id)
     task = (await session.execute(select(Task).where(
         Task.id == tid, _task_access.owner_clause(client)
     ).with_for_update())).scalar_one_or_none()
@@ -586,7 +699,10 @@ async def conversation_task_turn(
     return {"ok": True, "turn": receipt, "task": task_to_api(task)}
 
 
-@router.post("/tasks/{tid}/conversation-delivery")
+delivery_upload_router = APIRouter(route_class=conversation_upload.DeliveryUploadRoute)
+
+
+@delivery_upload_router.post("/tasks/{tid}/conversation-delivery")
 async def conversation_task_delivery(
     tid: str,
     files: list[UploadFile] = File(...),
@@ -598,6 +714,10 @@ async def conversation_task_delivery(
     outcome: str = Form(default="completed"),
     client: Client = Depends(authenticated_client),
     session: AsyncSession = Depends(get_session),
+    declared_paths: Annotated[list[str] | None, Form(alias="declaredPaths")] = None,
+    replacements: Annotated[Json[dict[str, list[str]]] | None, Form()] = None,
+    submission_id: Annotated[str, Form(alias="submissionId")] = "",
+    include_output_index: Annotated[bool, Form(alias="includeOutputIndex")] = False,
 ):
     """Import completed conversation-turn artifacts under the delivery contract, record
     ai.artifacts evidence, freeze candidate versions, and notify the creator for review.
@@ -613,6 +733,8 @@ async def conversation_task_delivery(
     ).with_for_update())).scalar_one_or_none()
     if task is None:
         raise HTTPException(404, "需求不存在或不属于当前设备")
+    if len(files) > conversation_turns.MAX_DELIVERY_FILES:
+        raise HTTPException(413, "交付文件数量超过上限")
     if len(paths) != len(files):
         raise HTTPException(422, "产出文件名与文件数量不一致")
     if not isinstance(categories, list):
@@ -623,16 +745,25 @@ async def conversation_task_delivery(
     prepared = []
     prepared_categories = {}
     from ..services import delivery_manifest
+    declared = {delivery_manifest.normalize_name(path) for path in declared_paths or []}
+    replaced = {
+        delivery_manifest.normalize_name(path): [delivery_manifest.normalize_name(old) for old in previous]
+        for path, previous in (replacements or {}).items()
+    }
+    if not (declared | replaced.keys()) <= {delivery_manifest.normalize_name(path) for path in paths}:
+        raise HTTPException(422, "交付声明必须引用本轮上传的文件")
+    total_bytes = 0
+    per_file_limit = get_settings().attach_max_mb * 1024 * 1024
     for index, (path, file) in enumerate(zip(paths, files)):
-        data = await file.read()
-        max_bytes = get_settings().attach_max_mb * 1024 * 1024
-        if len(data) > max_bytes:
-            raise HTTPException(413, f"产出 {file.filename} 超过 {get_settings().attach_max_mb}MB 上限")
-        if not data:
+        size = _upload_size(file)
+        total_bytes += size
+        if size > per_file_limit or total_bytes > conversation_upload.MAX_BATCH_BYTES:
+            raise HTTPException(413, "交付文件超过上传大小上限")
+        if not size:
             continue
         relative = str(path or file.filename or "").replace("\\", "/").strip("/")[:600]
         name = relative or delivery_manifest.normalize_name(file.filename)
-        prepared.append((name, data, file.content_type or "application/octet-stream"))
+        prepared.append((name, file, file.content_type or "application/octet-stream"))
         if categories:
             prepared_categories[name] = categories[index]
     try:
@@ -640,16 +771,23 @@ async def conversation_task_delivery(
         # Legacy desktops may include a device-only reference on delivery receipts.
         # Keep the deliverable while excluding that reference from Hub persistence.
         provider = "" if is_local_model_reference(model) else model[:80]
+        output_index: list | None = [] if include_output_index else None
         result = await conversation_turns.deliver_artifacts(
             session, task, conversation_id=conversation_id[:180],
-            turn_id=turn_id[:120], provider=provider, files=prepared,
-            categories=prepared_categories,
+            turn_id=turn_id[:120], submission_id=submission_id, provider=provider, files=prepared,
+            categories=prepared_categories, declared_paths=declared, replacements=replaced, output_index=output_index,
             outcome=normalized_outcome)
     except HTTPException:
         raise
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
+    if output_index is not None:
+        from ..schemas import conversation_output_receipt
+        result["outputIndex"] = [conversation_output_receipt(attachment) for attachment in output_index]
     return result
+
+
+router.include_router(delivery_upload_router)
 
 
 @router.post("/tasks/{tid}/ai-dispatch")
@@ -662,6 +800,19 @@ async def ai_dispatch_task(
     """Dispatch an owned requirement through the shared execution pipeline."""
     from ..services.task_dispatch import dispatch
     return await dispatch(tid, body, client, session)
+
+
+@router.post("/tasks/{tid}/ai-dispatch-confirmed")
+async def ai_dispatch_confirmed(
+    tid: str,
+    body: dict = Body(default_factory=dict),
+    client: Client = Depends(current_client),
+    session: AsyncSession = Depends(get_session),
+):
+    """Dispatch from a confirmed preview on a Hub that enforces its manifest."""
+    if not isinstance(body.get("inputManifest"), list):
+        raise HTTPException(409, "请先重新预览需求附件")
+    return await ai_dispatch_task(tid, body, client, session)
 
 
 # Long tasks: plan first, then execute one milestone per round.
@@ -700,12 +851,14 @@ def _ms_api(m) -> dict:
             "model": getattr(m, "model", "") or ""}
 
 
-async def _load_milestones(session: AsyncSession, tid: str) -> list:
+async def _load_milestones(session: AsyncSession, tid: str, *, for_update: bool = False) -> list:
     from sqlalchemy import select as _sel
 
     from ..models import Milestone
-    rows = (await session.execute(
-        _sel(Milestone).where(Milestone.task_id == tid).order_by(Milestone.seq))).scalars().all()
+    query = _sel(Milestone).where(Milestone.task_id == tid).order_by(Milestone.seq)
+    if for_update:
+        query = query.with_for_update()
+    rows = (await session.execute(query)).scalars().all()
     return list(rows)
 
 
@@ -724,21 +877,24 @@ async def ai_plan_task(
     from ..services import ai_exec
     from ..services import task_events as ev
     t = await _my_task(session, client, tid)
-    if t.status == "done":
-        raise HTTPException(status_code=400, detail="需求已完成，不用再出计划")
-    ctx = await ai_exec.load(session, force=True)
+    # #698: 已取消任务不可重新规划
+    if t.status in ("done", "cancel"):
+        raise HTTPException(status_code=400, detail="需求已关闭，不能再出计划")
+    ctx = ai_exec.with_client_runner_scope(await ai_exec.load(session, force=True), client.id)
     aid = str(body.get("assigneeId") or "").strip()
     atype = str(body.get("assigneeType") or "").strip().lower()
     if atype not in ("agent", "squad"):
         atype = ""
-    if not aid and not ai_exec.enabled(ctx):
-        raise HTTPException(status_code=409, detail="AI 执行还没配好，请让管理员在后台配置")
-    picked = None
     if aid:
         picked = await _aio.to_thread(
             ai_exec.resolve_requested_sync, ctx, aid, atype, client.id)
         if picked is None:
             raise HTTPException(status_code=400, detail="选中的 AI 已经不在了，请重新选一个")
+    else:
+        picked = await _aio.to_thread(ai_exec.resolve_default_sync, ctx, client.id,
+                                      required_capabilities=ai_exec.required_capabilities(t))
+        if picked is None:
+            raise HTTPException(status_code=409, detail="当前设备没有可用于规划的在线 Agent")
     extra = await ai_exec.collect_task_context(session, tid)
     extra["brief"] = str(body.get("brief") or "")[:2000]
     extra["repo"] = _repo_ctx(body)
@@ -819,42 +975,53 @@ async def batch_dispatch(
     import asyncio as _aio
 
     from ..models import Milestone
-    from ..services import ai_exec
+    from ..services import ai_exec, task_assignment, task_requirements
+    from ..services import batch_dispatch as batches
     from ..services import task_events as ev
-    from ..services import tasks as tsvc
 
-    ids = [str(x) for x in (body.get("taskIds") or []) if str(x).strip()][:20]
+    requested_ids = body.get("taskIds") or []
+    if not isinstance(requested_ids, list):
+        raise HTTPException(status_code=400, detail="需求列表格式无效")
+    ids = list(dict.fromkeys(str(x).strip() for x in requested_ids if str(x).strip()))[:20]
     if len(ids) < 2:
         raise HTTPException(status_code=400, detail="至少选两条才谈得上合并")
-    locked = {}
-    for tid in sorted(set(ids)):
-        await task_access.reserve_task_write(session, tid, client.id)
-        t = await session.get(Task, tid, with_for_update=True, populate_existing=True)
-        if t is None or not task_access.is_owner(t, client):
-            raise HTTPException(status_code=404, detail="Task is not owned by this account: " + tid)
+    rows = await batches.lock_members(session, ids, client)
+    repo_context = _repo_ctx(body)
+    request_key = batches.request_key(client, ids, body, repo_context)
+    existing = await batches.receipt(session, client, rows, request_key)
+    if existing is not None:
+        await session.commit()
+        return existing
+    await batches.require_unassigned(session, ids)
+    for t in rows:
         if t.status in ("done", "cancel"):
             raise HTTPException(status_code=400, detail=f"Task {t.title!r} is already closed")
-        locked[tid] = t
-    rows = [locked[tid] for tid in ids]
+        try:
+            task_requirements.ensure_executable(t)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
     # Merge only within one project because execution and parallel work are scoped to a repository.
     # Combining separate repositories would force one agent to switch between unrelated workspaces.
     pids = {getattr(t, "project_id", None) for t in rows}
     if len(pids) > 1:
         raise HTTPException(status_code=400, detail="这些活不在同一个项目里，跨工程合并只会互相干扰")
 
-    ctx = await ai_exec.load(session, force=True)
+    ctx = ai_exec.with_client_runner_scope(await ai_exec.load(session, force=True), client.id)
     aid = str(body.get("assigneeId") or "").strip()
     atype = str(body.get("assigneeType") or "").strip().lower()
     if atype not in ("agent", "squad"):
         atype = ""
-    if not aid and not ai_exec.enabled(ctx):
-        raise HTTPException(status_code=409, detail="AI 执行还没配好")
-    picked = None
     if aid:
         picked = await _aio.to_thread(
             ai_exec.resolve_requested_sync, ctx, aid, atype, client.id)
         if picked is None:
             raise HTTPException(status_code=400, detail="选中的 AI 已经不在了")
+    else:
+        project_defaults = await task_assignment.project_route(session, rows[0].project_id)
+        picked = await _aio.to_thread(ai_exec.resolve_default_sync, ctx, client.id,
+                                      project_defaults.get("agentKind") or "")
+        if picked is None:
+            raise HTTPException(409, "当前电脑没有可接这批需求的在线 Agent")
 
     me = await _actor_user(session, client)
     who = (me.display_name or me.username) if me else "承办人"
@@ -862,7 +1029,7 @@ async def batch_dispatch(
     # Retain original tasks, which may be externally owned and read-only.
     title = str(body.get("title") or "").strip()[:200] or \
         f"合并处理 {len(rows)} 条：{rows[0].title[:20]}…"
-    batch = Task(owner_client_id=client.id, title=title, status="doing")   # Use the model's default UUID.
+    batch = Task(owner_client_id=client.id, owner_user_id=client.user_ref, title=title, status="doing")
     batch.project_id = rows[0].project_id
     # Include every source task's description, not only its title, in dispatch instructions.
     # The composed task title and note must carry reproduction steps and acceptance criteria to the AI.
@@ -889,7 +1056,7 @@ async def batch_dispatch(
 
     extra = await ai_exec.collect_task_context(session, batch.id)
     extra["brief"] = str(body.get("brief") or "")[:2000]
-    extra["repo"] = _repo_ctx(body)
+    extra["repo"] = repo_context
     _repo = await _resolve_repo(session, extra["repo"])
     # Use the client's configured workspace; clone the repository on first use.
     _remote = str((picked or {}).get("id") or "").startswith(ai_exec.REMOTE_PREFIX)
@@ -909,43 +1076,42 @@ async def batch_dispatch(
     from ..services import task_execution_model
     try:
         ctx, extra["agentExecution"] = await task_execution_model.prepare(
-            session, client, ctx, picked or ai_exec.default_assignee(ctx),
+            session, client, ctx, picked,
             str(body.get("model") or ""), str(body.get("reasoningEffort") or ""))
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     # Source-task milestones already define the batch plan; do not generate a second decomposition.
-    r = await _aio.to_thread(ai_exec.dispatch_sync, ctx, batch, None, picked, extra)
-    if not r.get("ok"):
-        raise HTTPException(status_code=502, detail="批量安排执行失败：" + str(r.get("error"))[:120])
-    ev.record(session, batch.id, ai_exec.EV_DISPATCHED,
-               {"ref": r.get("issueId", ""), "issueId": r.get("issueId", ""),
-                "identifier": r.get("identifier", ""), "url": r.get("url", ""), "by": who,
-                "provider": r.get("provider", ""), "batch": len(rows),
-                "runnerId": r.get("runnerId", ""), "host": r.get("host", ""),
-                "assigneeId": r.get("assigneeId", "") or aid,
-                "assigneeType": r.get("assigneeType", "agent"),
-               "assigneeName": r.get("assigneeName", ""), "assigneeCli": r.get("assigneeCli", "")},
-              actor=who)
-    from ..services import execution_sessions as _es
-    await _es.record_dispatch(session, batch, r)
     ev.record(session, batch.id, "ai.plan_set",
               {"count": len(rows), "skipped": 0, "titles": [t.title for t in rows][:12],
                "batch": True}, actor=who)
-    # Record the batch association on each source task for traceability.
-    for t in rows:
-        ev.record(session, t.id, "ai.batched",
-                  {"batchId": batch.id, "batchTitle": title, "n": len(rows)}, actor=who)
-        if t.status == "todo":
-            from ..services import task_status
-            await task_status.mark(session, t, "doing", why="并入合并批次")
+    attempt_id = await batches.reserve(session, batch, rows, request_key, who, aid, atype,
+                                       str(body.get("model") or ""), picked)
+    extra["dispatchId"] = attempt_id
+    try:
+        r = await _aio.to_thread(ai_exec.dispatch_sync, ctx, batch, None, picked, extra)
+    except Exception as error:
+        r = {"ok": False, "uncertain": True, "error": type(error).__name__}
+    if not isinstance(r, dict) or not isinstance(r.get("ok"), bool):
+        r = {"ok": False, "uncertain": True}
+    await task_access.reserve_task_write(session, batch.id, client.id)
+    batch = await session.get(Task, batch.id, with_for_update=True, populate_existing=True)
+    rejection = await batches.settle(session, batch, len(rows), who, aid, picked, r)
+    outcome = await batches.current_receipt(session, batch) if rejection is None else None
     await session.commit()
     # Push both the server-created batch task and changed source tasks to clients.
     # Clients must observe authoritative changes rather than retaining stale task status.
-    await _push_task(session, batch, created=True)
-    for t in rows:
-        await _push_task(session, t, created=False)
-    return {"ok": True, "batchId": batch.id, "count": len(rows),
-            "identifier": r.get("identifier", "")}
+    batch_id = batch.id
+    for tid in [batch_id, *ids]:
+        try:
+            updated = await session.get(Task, tid, populate_existing=True)
+            if updated is not None and task_access.is_owner(updated, client):
+                await _push_task(session, updated, created=tid == batch_id)
+        except Exception as error:  # noqa: BLE001 - A peer's delivery cannot invalidate the committed batch.
+            log.warning("Batch task update failed task=%s error=%s", tid[:8], type(error).__name__)
+    if rejection is not None:
+        raise HTTPException(502, rejection)
+    return {"ok": True, "batchId": batch.id, "count": len(rows), "attemptId": attempt_id,
+            "pending": outcome["pending"], "state": outcome["state"], "identifier": outcome["identifier"]}
 
 
 @router.get("/tasks/{tid}/milestones")
@@ -981,6 +1147,35 @@ async def get_milestones(
     return out
 
 
+async def _milestone_selections(session, client, task, items):
+    """Check the entire edit against the same catalogs shown to the execution owner."""
+    from ..services import task_execution_options
+    edits = [item for item in items if isinstance(item, dict) and str(item.get("title") or "").strip()]
+    repos = {str(item.get("repoId") or "").strip() for item in edits} - {""}
+    if repos:
+        _, visible = await task_execution_options._visible_repos(session, client)
+        allowed = {repo["id"] for repo in visible if not task.project_id or repo["projectId"] == task.project_id}
+        if repos - allowed:
+            raise HTTPException(status_code=404, detail="里程碑引用的代码仓库不存在或不在当前项目范围内")
+    choices = None
+    for item in edits:
+        kind = str(item.get("agentType") or "").strip()
+        if kind not in {"", "agent", "squad"}:
+            raise HTTPException(status_code=422, detail="里程碑执行类型无效")
+        agent = str(item.get("agentId") or "").strip()
+        model = str(item.get("model") or "").strip()
+        if not (agent or model):
+            continue
+        if choices is None:
+            choices = await list_ai_agents(client, session)
+        if agent and not any(row.get("id") == agent for row in choices["squads" if kind == "squad" else "agents"]):
+            raise HTTPException(status_code=422, detail="所选里程碑执行者不可用")
+        if model and model not in [choices["defaultModel"], *choices["models"]]:
+            raise HTTPException(status_code=422, detail="所选里程碑模型不可用")
+        if len(agent) > 64 or len(model) > 120:
+            raise HTTPException(status_code=422, detail="里程碑执行者或模型标识过长")
+
+
 @router.put("/tasks/{tid}/milestones")
 async def put_milestones(
     tid: str,
@@ -993,47 +1188,69 @@ async def put_milestones(
     """
     from ..models import Milestone
     from ..services import task_events as ev
-    t = await _my_task(session, client, tid)
+    await task_access.reserve_task_write(session, tid, client.id)
+    t = await session.get(Task, tid, with_for_update=True, populate_existing=True)
+    if t is None or not task_access.is_owner(t, client):
+        raise HTTPException(status_code=404, detail="需求不存在")
+    # The plan is part of the requirement definition: rewriting it after acceptance left the review
+    # record describing a scope that no longer existed. ai-plan already refuses the same task.
+    if t.status in ("done", "cancel"):
+        raise HTTPException(status_code=409, detail="需求已关闭，先重新打开再改里程碑")
     items = body.get("items")
     if not isinstance(items, list):
         raise HTTPException(status_code=400, detail="items 要是一个列表")
     if len(items) > 30:
         raise HTTPException(status_code=400, detail="里程碑太多了（最多 30 个），先拆成几条需求吧")
-    old = {m.id: m for m in await _load_milestones(session, tid)}
+    await _milestone_selections(session, client, t, items)
+    old = {m.id: m for m in await _load_milestones(session, tid, for_update=True)}
     keep: set[str] = set()
     for i, it in enumerate(items):
         if not isinstance(it, dict):
-            continue
+            # A skipped entry never reached ``keep``, so the cleanup pass below deleted stored
+            # milestones the caller never mentioned while still answering 200.
+            raise HTTPException(status_code=400, detail=f"第 {i + 1} 个里程碑格式不正确")
         title = str(it.get("title") or "").strip()[:300]
         if not title:
             continue
         mid = str(it.get("id") or "").strip()
         m = old.get(mid)
+        st = str(it["status"]).strip() if it.get("status") is not None else ""
+        accept = str(it.get("accept") or "").strip()[:2000]
+        if m is not None and m.status == "done":
+            if st and st != "done":
+                raise HTTPException(status_code=400, detail=f"「{m.title}」已经验收通过，不能修改状态")
+            if "accept" not in it:
+                accept = m.accept
+            if title != m.title or accept != m.accept:
+                raise HTTPException(status_code=400, detail=f"「{m.title}」已经验收通过，不能修改标题或验收条件")
+        if st not in ("", "planned", "skipped") and (m is None or st != m.status):
+            raise HTTPException(status_code=400, detail="里程碑执行状态只能由执行或验收操作设置")
         if m is None:
             m = Milestone(task_id=tid)
             session.add(m)
         m.seq = i
         m.title = title
-        m.accept = str(it.get("accept") or "").strip()[:2000]
-        m.repo_id = str(it.get("repoId") or "")[:36]
+        m.accept = accept
+        m.repo_id = str(it.get("repoId") or "").strip()
         m.parallel_ok = bool(it.get("parallelOk"))
         # Each stage may override its executor and model.
-        m.agent_id = str(it.get("agentId") or "")[:64]
-        m.agent_type = str(it.get("agentType") or "")[:16]
-        m.model = str(it.get("model") or "")[:120]
-        st = str(it.get("status") or "").strip()
-        # Accept only user-editable states: skipped or planned.
-        # Execution determines doing, done, and failed; clients cannot assign those results directly.
-        # Preserve current state for other values instead of defaulting to planned.
-        # Editing a title must not silently unskip a milestone.
+        m.agent_id = str(it.get("agentId") or "").strip()
+        m.agent_type = str(it.get("agentType") or "").strip()
+        m.model = str(it.get("model") or "").strip()
+        # Clients may echo an existing execution result when saving the plan.
         if st in ("planned", "skipped"):
             m.status = st
         elif not m.status:          # Assign default state only to newly created milestones.
             m.status = "planned"
         await session.flush()
         keep.add(m.id)
+    if items and not keep:
+        raise HTTPException(status_code=400, detail="里程碑标题不能全部为空")
     for mid, m in old.items():
         if mid not in keep:
+            # #662: 已验收(done)里程碑不可删除
+            if m.status == "done":
+                raise HTTPException(status_code=400, detail=f"「{m.title}」已经验收通过，不能删除")
             await session.delete(m)
     rows = await _load_milestones(session, tid)
     me = await _actor_user(session, client)
@@ -1141,6 +1358,11 @@ async def run_milestone(
     from ..services import ai_exec
     from ..services import task_events as ev
     t = await _my_task(session, client, tid)
+    # #672: Block re-opening of done tasks
+    # #699: 已取消任务不可执行
+    # #700: 已取消任务不可提交
+    if t.status in ("done", "cancel"):
+        raise HTTPException(status_code=409, detail="已完成或已取消的需求不能再执行里程碑")
     ref = await _dispatch_ref(session, tid)
     if not ref:
         raise HTTPException(status_code=409, detail="这条需求还没交给 AI，先让它出个计划")
@@ -1234,7 +1456,13 @@ async def milestone_verdict(
     # False acceptance can also close unresolved source issues in a batch.
     # Use rounds to establish that an execution result exists for review.
     # Use skipped to omit a milestone; acceptance is not a substitute for skipping.
-    if (m.rounds or 0) <= 0 and m.status == "planned":
+    # #664: skipped milestones must not be accepted and back-close the source requirement.
+    # #664: 未执行的skipped里程碑不可验收（已执行的skipped可以验收）
+    if (m.rounds or 0) <= 0:
+        if m.status == "skipped":
+            raise HTTPException(
+                status_code=409,
+                detail=f"「{m.title}」已标记为不执行（skipped），不可验收。要验收请先取消跳过并运行该里程碑")
         raise HTTPException(
             status_code=409,
             detail=f"「{m.title}」还没跑过，没有结果可验。要先跑这一条；不做就标「不做」，别用验收通过跳过它")
@@ -1324,7 +1552,27 @@ async def ai_status_task(
     session: AsyncSession = Depends(get_session),
     ref: str = "",
 ):
-    """Behavior and constraints for this operation."""
+    """Read execution and persisted delivery state without running collection."""
+    t = await _view_task(session, client, tid)
+    return await _execution_status(session, t, client, ref, sync=False)
+
+
+@router.post("/tasks/{tid}/ai-status")
+async def sync_ai_status_task(
+    tid: str, ref: str = Body(..., embed=True, min_length=1, strict=True),
+    client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
+):
+    """Reconcile outputs for the exact execution that this client can continue."""
+    from ..services.cloud_execution_sync import require_account_cloud_task
+    t = await require_account_cloud_task(session, client, tid, optional=True)
+    if t is None:
+        t = await _view_task(session, client, tid)
+    if not task_access.can_continue_execution(t, client):
+        raise HTTPException(403, "当前账号只能查看此执行会话")
+    return await _execution_status(session, t, client, ref, sync=True)
+
+
+async def _execution_status(session, t, client, ref, *, sync):
     import asyncio as _aio
 
     from sqlalchemy import func as _f
@@ -1332,33 +1580,45 @@ async def ai_status_task(
     from ..models import Attachment
     from ..services import ai_exec
     from ..services import code_delivery as cd
-    t = await _view_task(session, client, tid)
+    tid = t.id
     ev_row = await ai_exec.last_dispatch_event(session, tid)   # Recognize historical multica.* events.
+    from ..services.dispatch_reconcile import status_for_uncertain
+    pending = await status_for_uncertain(session, tid)
+    if pending:
+        if ref:
+            if ref != pending["ref"]:
+                raise HTTPException(409, "原执行会话已变化，请刷新需求后重试")
+            raise HTTPException(502, "交付结果暂未同步，请稍后恢复本轮重试")
+        return {"done": False, "dispatched": True, "runner": pending}
     if ev_row is None:
         if ref:
             raise HTTPException(409, "原执行会话已变化，请刷新需求后重试")
         return {"done": False, "dispatched": False}
     ctx = await ai_exec.load(session)
-    runner = {}
     d = ev_row.detail or {}
     if ref and ref != str(d.get("ref") or d.get("issueId") or ""):
         raise HTTPException(409, "原执行会话已变化，请刷新需求后重试")
-    require_snapshot = bool(ref)
+    pinned = bool(ref)
     ref = d.get("ref") or d.get("issueId", "")
-    s = await _aio.to_thread(ai_exec.status_sync, ctx, ref)
-    if require_snapshot and not s.get("ok"):
-        # A continuation must not acknowledge delivery using stale task files
-        # when its authoritative Runner snapshot could not be read.
-        raise HTTPException(502, "交付结果暂未同步，请恢复本轮重试")
-    if s.get("ok") and (s.get("attachments") or s.get("artifactUrl")):
-        await ai_exec.pull_artifacts(session, tid, ctx, s, ref)   # Reuse the administrative path's idempotent artifact import.
-        await session.refresh(t)
     # Expose the execution machine and workspace so missing outputs can be investigated.
-    runner = await _aio.to_thread(ai_exec.runner_info_sync, ctx, ref)
+    runner = (await _aio.to_thread(ai_exec.runner_info_sync, ctx, ref) if sync
+              else await _aio.to_thread(ai_exec.preview_status_sync, ctx, ref, d, detailed=False))
+    if sync:
+        s = await _aio.to_thread(ai_exec.status_sync, ctx, ref)
+        if not s.get("ok"):
+            raise HTTPException(502, "交付结果暂未同步，请恢复本轮重试")
+        if s.get("attachments") or s.get("artifactUrl"):
+            await ai_exec.pull_artifacts(session, tid, ctx, s, ref)
+            await session.refresh(t)
+    elif pinned and not runner:
+        raise HTTPException(502, "交付结果暂未同步，请恢复本轮重试")
+    elif not (runner.get("taskStatus") or runner.get("done")):
+        from ..services.queued_dispatch_lease import status_for_task
+        runner.update(await status_for_task(session, tid, ref))
     # Collect final usage even when no console viewer or heartbeat has observed the local run.
     # Read the completed session snapshot and persist its usage idempotently.
     # Usage accounting must not depend on whether someone opened the live session view.
-    if runner.get("done"):
+    if sync and runner.get("done"):
         try:
             from ..services import execution_sessions as _es
             _live = await _aio.to_thread(ai_exec.session_sync, ctx, ref, 10 ** 9)
@@ -1373,7 +1633,7 @@ async def ai_status_task(
     code["applies"] = (await cd.repo_for(session, t)) is not None
     code["delivered"] = code["applies"] and await cd.is_delivered(session, t, code)
     code["managedByWorkflow"] = await cd.managed_by_active_workflow(session, tid)
-    if (code["applies"] and not code["managedByWorkflow"]
+    if (sync and code["applies"] and not code["managedByWorkflow"]
             and runner.get("done") and code["stage"] != "merged"):
         try:
             scm_hint = ({"provider": "runner", "runnerId": str(d.get("runnerId") or ""),
@@ -1426,22 +1686,24 @@ async def ai_session_task(
     limit: int = Query(default=400, ge=1, le=1000),
 ):
     """Behavior and constraints for this operation."""
-    import asyncio as _aio
-
     from ..services import ai_exec, execution_sessions
     if not isinstance(limit, int):
         limit = 400
     t = await _view_task(session, client, tid)
-    from ..services import task_access
-
-    from ..services import cloud_acceptance
+    from ..services import cloud_acceptance, issue_execution_recovery, task_access
     acceptance = await cloud_acceptance.status(session, tid)
 
-    def with_conversation_access(page):
+    async def with_conversation_access(page):
         result = dict(page or {})
         if acceptance:
             result.update(mobileAcceptance=acceptance, canSend=False,
                           readOnlyReason="自动验收会话保留本轮报告；请回到原需求查看结果或重新发起验收")
+            return result
+        if issue_execution_recovery.linked(t, str(result.get("workflowRunId") or "")):
+            result.update(canSend=False, canStop=False)
+            result.update(await issue_execution_recovery.projection(session, t, client, result))
+            result["readOnlyReason"] = (result.get("workflowRecovery") or {}).get(
+                "reason") or "按需求流程查看执行、验收与交付"
             return result
         # Cloud execution is still pinned to its original Runner.  `canSend`
         # only means this account device may append a turn through Hub.
@@ -1466,20 +1728,28 @@ async def ai_session_task(
             return {"ok": False, "items": [], "error": "这条需求还没交给 AI"}
         d = ev_row.detail or {}
         ref = d.get("ref") or d.get("issueId", "")
+        if not d.get("runnerId"):
+            from ..automation_models import ExecutionSession
+            from sqlalchemy import select
+            owner = await session.scalar(select(ExecutionSession).where(
+                ExecutionSession.task_id == tid, ExecutionSession.ref == ref))
+            if owner and owner.runner_id:
+                d = {**d, "runnerId": owner.runner_id}
     ctx = await ai_exec.load(session)
-    live = await _aio.to_thread(ai_exec.session_sync, ctx, ref, int(since or 0))
+    live = await ai_exec.read_session(ctx, ref, int(since or 0),
+        runner_id=str(d.get("runnerId") or ""), limit=limit)
     if live.get("ok"):
         # New Runners push events; older Runners and backend-local execution use read-through persistence during upgrades.
         await execution_sessions.ingest_live_snapshot(session, t, ref, live, d)
         await session.commit()
         cached = await execution_sessions.read_task(session, tid, ref, int(since or 0), limit=limit)
-        return with_conversation_access(cached or live)
+        return await with_conversation_access(cached or live)
     cached = await execution_sessions.read_task(session, tid, ref, int(since or 0), limit=limit)
     if cached is not None:
         cached["liveError"] = live.get("error") or "执行机当前不在线"
         cached["canStop"] = False
-        return with_conversation_access(cached)
-    return with_conversation_access(live)
+        return await with_conversation_access(cached)
+    return await with_conversation_access(live)
 
 
 @router.post("/tasks/{tid}/ai-say")
@@ -1510,6 +1780,10 @@ async def ai_say_task(
         t = await _view_task(session, client, tid)
     if not _task_access.can_continue_execution(t, client):
         raise HTTPException(403, "当前账号只能查看此执行会话")
+    from ..services import issue_execution_recovery
+    issue_run_id = str(((t.work_routing or {}).get("issueDelivery") or {}).get("runId") or "")
+    if issue_execution_recovery.linked(t, issue_run_id):
+        raise HTTPException(409, "这条需求由工作流管理，请在需求流程中重试失败阶段")
     ev_row = await ai_exec.last_dispatch_event(session, tid)
     if ev_row is None:
         raise HTTPException(status_code=400, detail="这条需求还没交给 AI")
@@ -1537,6 +1811,9 @@ async def ai_say_task(
             ctx = await task_continuation.prepare(session, t, ctx, ref)
         except task_continuation.ContinuationError as exc:
             raise HTTPException(409, str(exc)) from exc
+        saved_turn = (t.work_routing or {}).get("conversationTurn") or {}
+        if controlled_turn or d.get("conversationTurn") or (saved_turn.get("continuationRef") == ref and ref):
+            ctx = {**ctx, "_desktopConversation": True}
     from ..services import conversation_turn_files
     turn_files, file_manifest = conversation_turn_files.decode(body.get("files", []))
     from ..services import conversation_turn_plugins
@@ -1627,6 +1904,19 @@ async def ai_remind_task(
     return {"ok": True}
 
 
+async def _task_review_actor(session, client, task):
+    """Task actions return execution details. Other gate assignees use their approval inbox."""
+    from ..services import requirement_review_access
+    actor = await _actor_user(session, client)
+    if not actor or not actor.is_active or not await task_access.can_view(session, client, task):
+        raise HTTPException(403, "本次验收未分配给你")
+    if actor.id == task.created_by and not task.review_recipient_user_id:
+        return actor  # Direct reviews can predate an approval request.
+    if await requirement_review_access.pending_task_ids(session, actor.id, [task.id]):
+        return actor
+    raise HTTPException(403, "本次验收未分配给你")
+
+
 @router.post("/tasks/{tid}/reject-artifact")
 async def reject_task_artifact(
     tid: str,
@@ -1647,14 +1937,7 @@ async def reject_task_artifact(
     t = await session.get(Task, tid)
     if t is None:
         raise HTTPException(status_code=404, detail="需求不存在")
-    me = await _actor_user(session, client)
-    if me is None:
-        raise HTTPException(status_code=403, detail="本 SoduWork 未绑定用户，无法审核")
-    creator = getattr(t, "created_by", None)
-    if not creator:
-        raise HTTPException(status_code=400, detail="这条需求没有记录创建人，无法判定审核权")
-    if creator != me.id:
-        raise HTTPException(status_code=403, detail="只有这项需求的创建人能打回产出")
+    me = await _task_review_actor(session, client, t)
     who = me.display_name or me.username
     # Store rework reference materials separately from deliverables and require upload by the same creator.
     # Reference exact attachment IDs in rework instructions to avoid ambiguous filename matches.
@@ -1749,9 +2032,7 @@ async def upload_task_rework_material(
         raise HTTPException(status_code=404, detail="需求不存在")
     if t.status != "done" or getattr(t, "reviewed_at", None):
         raise HTTPException(status_code=409, detail="当前需求没有待验收的交付结果")
-    me = await _actor_user(session, client)
-    if me is None or str(getattr(t, "created_by", "") or "") != str(me.id):
-        raise HTTPException(status_code=403, detail="只有需求创建人可以添加返修资料")
+    me = await _task_review_actor(session, client, t)
     data = await file.read()
     limit = get_settings().attach_max_mb * 1024 * 1024
     if not data:
@@ -1786,7 +2067,7 @@ async def review_task_artifact(
     client: Client = Depends(current_client),
     session: AsyncSession = Depends(get_session),
 ):
-    """Allow the task creator to review the current fixed output version. Let the shared completion
+    """Allow the assigned reviewer to review the current fixed output version. Let the shared completion
     gate close direct work or continue code/workflow tasks through remaining stages.
     """
     from ..services import code_delivery as _cd
@@ -1795,14 +2076,7 @@ async def review_task_artifact(
     t = await session.get(Task, tid)
     if t is None:
         raise HTTPException(status_code=404, detail="需求不存在")
-    me = await _actor_user(session, client)
-    if me is None:
-        raise HTTPException(status_code=403, detail="本 SoduWork 未绑定用户，无法审核")
-    creator = getattr(t, "created_by", None)
-    if not creator:
-        raise HTTPException(status_code=400, detail="这条需求没有记录创建人，无法判定审核权")
-    if creator != me.id:
-        raise HTTPException(status_code=403, detail="只有这项需求的创建人能审核产出")
+    me = await _task_review_actor(session, client, t)
     who = me.display_name or me.username
     note = str(body.get("note") or "").strip()
     # Refresh code candidates or snapshot current artifacts; bind review to an immutable version ID.
@@ -1906,6 +2180,106 @@ async def prepare_task_execution(
 
 
 
+def _can_assign_review_recipient(task, actor):
+    return bool(actor and actor.is_active and (actor.is_super or task.created_by == actor.id))
+
+
+async def _review_submission(session, task, can_assign):
+    from ..services import release_control
+    preview = await release_control.preview_review_routing(session, task)
+    return {"ok": preview["ok"], "candidates": preview["candidates"],
+            "reason": preview["reason"], "canAssign": can_assign,
+            "designatedUserId": task.review_recipient_user_id if can_assign else None}
+
+
+@router.put("/tasks/{tid}/review-recipient")
+async def set_review_recipient(
+    tid: str, body: ReviewRecipient,
+    client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
+):
+    from ..services import approval_routing, artifact_version_guard, task_events, task_notifications, task_requirements
+    try:
+        await artifact_version_guard.lock_task(session, tid)
+    except ValueError as exc:
+        raise HTTPException(404, "需求不存在") from exc
+    task = await session.get(Task, tid, populate_existing=True)
+    if task is None or not await task_requirements.can_read(session, client, task):
+        raise HTTPException(404, "需求不存在")
+    actor = await _actor_user(session, client)
+    if actor is None or not _can_assign_review_recipient(task, actor):
+        raise HTTPException(403, "只有需求创建人或管理员可以指定验收人")
+    if task.status != "doing" or (await svc.task_to_api_live(session, task)).get("requirementStage") != "delivering":
+        raise HTTPException(409, "只能在提交验收前更改验收人")
+    target = await session.get(User, body.userId) if body.userId else None
+    if body.userId and not await approval_routing.can_designate_reviewer(session, task, target):
+        raise HTTPException(409, "请选择组织范围内已启用、未负责本次执行的成员作为验收人")
+    if task.review_recipient_user_id != body.userId:
+        task.review_recipient_user_id = body.userId
+        task_events.record(session, tid, "review.recipient_designated",
+                           {"userId": body.userId, "userName": (target.display_name or target.username) if target else "",
+                            "assignedBy": actor.id}, actor=_actor_label(actor, client))
+        task_notifications.enqueue(session, task, "task.updated")
+    preview = await _review_submission(session, task, True)
+    if body.userId and not preview["ok"]:
+        raise HTTPException(409, preview["reason"])
+    await session.commit()
+    return preview
+
+
+def _review_receipt_id(client: Client, tid: str, submission_id: str) -> str:
+    if not isinstance(submission_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", submission_id):
+        raise HTTPException(status_code=422, detail="提交编号无效")
+    identity = ("user:" + client.user_ref) if client.user_ref else ("device:" + client.id)
+    key = json.dumps([identity, tid, submission_id], ensure_ascii=True, separators=(",", ":"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "soduwork:review:" + key))
+
+
+@router.get("/tasks/{tid}/review-delivery")
+async def preview_review_delivery(
+    tid: str, client: Client = Depends(current_client), session: AsyncSession = Depends(get_session),
+):
+    from ..services import (
+        delivery_validation,
+        release_control,
+        review_delivery,
+        task_requirements,
+    )
+    task = await _view_task(session, client, tid)
+    if not task_requirements.is_review_submitter(task, client):
+        raise HTTPException(status_code=403, detail="只有执行者可以选择交付成果")
+    api = await svc.task_to_api_live(session, task)
+    if task.status != "doing" or api.get("requirementStage") != "delivering":
+        raise HTTPException(status_code=409, detail="只有进行中的需求可以选择交付成果")
+    source_ref = review_delivery.source_ref(task)
+    await delivery_validation.recheck_components(session, tid, source_ref=source_ref)
+    manifest = await release_control.output_manifest(session, task, source_ref=source_ref)
+    return review_delivery.preview(task, manifest, client.user_ref)
+
+
+def _review_receipt(event: TaskEvent) -> dict:
+    return {"ok": True, "already": True, "submissionId": event.detail["submissionId"],
+            "note": event.detail["note"], "deliverySelection": event.detail.get("deliverySelection"),
+            "requirementVersion": event.detail.get("requirementVersion"),
+            "request": {"id": event.detail["requestId"], "artifactVersionId": event.detail["versionId"]}}
+
+
+@router.get("/tasks/{tid}/review-submissions/{submission_id}")
+async def get_review_submission(
+    tid: str, submission_id: str, client: Client = Depends(current_client),
+    session: AsyncSession = Depends(get_session),
+):
+    from ..services import task_requirements
+    task = await _view_task(session, client, tid)
+    if not task_requirements.is_review_submitter(task, client):
+        raise HTTPException(status_code=403, detail="只有执行者可以查询提交回执")
+    event = await session.get(TaskEvent, _review_receipt_id(client, tid, submission_id))
+    if not event:
+        return {"found": False}
+    from ..automation_models import ApprovalRequest
+    approval = await session.get(ApprovalRequest, event.detail["requestId"])
+    return {"found": True, "reviewStatus": approval.status if approval else "unavailable", **_review_receipt(event)}
+
+
 @router.post("/tasks/{tid}/submit-review")
 async def submit_task_for_review(
     tid: str,
@@ -1921,21 +2295,74 @@ async def submit_task_for_review(
     review request.  Completion remains a separate decision through
     ``/review`` or the approval inbox.
     """
-    from ..services import release_control
-    from ..services import task_requirements
-    from ..services import task_access
+    # Keep a concurrent device login, task edit, or approval from changing the actor or target.
+    from ..services import (
+        artifact_version_guard,
+        release_control,
+        review_delivery,
+        task_notifications,
+        task_requirements,
+    )
     from ..services import task_events as ev
-
-    # Serialize manual submission with execution starts and approval decisions.
-    await session.get(Task, tid, with_for_update=True, populate_existing=True)
+    account, auth_version = client.user_ref, client.auth_version
+    if not account:
+        raise HTTPException(status_code=403, detail="请登录执行者账号后提交验收")
+    sqlite = session.bind.dialect.name == "sqlite"
+    try:
+        # SQLite serializes writers at the task lock. PostgreSQL respects login's user/device lock order.
+        if sqlite:
+            await artifact_version_guard.lock_task(session, tid)
+        user = await session.get(User, account, with_for_update=True, populate_existing=True)
+        device = await session.get(Client, client.id, with_for_update=True, populate_existing=True)
+        if not sqlite:
+            await artifact_version_guard.lock_task(session, tid)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail="需求不存在") from error
+    if (not user or not user.is_active or user.account_deleted_at or not device or device.user_ref != account
+            or device.auth_version != auth_version or device.auth_state != "active" or device.revoked_at):
+        raise HTTPException(status_code=403, detail="账号授权已变化，请重新登录后提交验收")
+    await session.get(Task, tid, populate_existing=True)
     task = await _view_task(session, client, tid)
     if not task_requirements.is_review_submitter(task, client):
         raise HTTPException(status_code=403, detail="只有执行者可以提交验收")
+    expected = body.get("requirementVersion")
+    if "requirementVersion" in body and (type(expected) is not int or expected < 1):
+        raise HTTPException(status_code=422, detail="提交的需求版本无效")
+    note = str(body.get("note") or "").strip()[:1000]
+    receipt_id = _review_receipt_id(client, tid, body["submissionId"]) if "submissionId" in body else None
+    selection = review_delivery.normalize(body["deliverySelection"]) if "deliverySelection" in body else None
+    if selection and (not receipt_id or expected is None):
+        raise HTTPException(status_code=422, detail="选择交付物需要提交编号和需求版本")
+    if receipt_id:
+        previous = await session.get(TaskEvent, receipt_id)
+        if previous:
+            if (previous.detail.get("requirementVersion") != body.get("requirementVersion")
+                    or previous.detail["note"] != note or previous.detail.get("deliverySelection") != selection):
+                raise HTTPException(status_code=409, detail="此提交编号已用于其他内容")
+            return {**_review_receipt(previous), "task": await svc.task_to_api_live(session, task)}
     api = await svc.task_to_api_live(session, task)
+    if expected is not None and expected != (task.requirement_version or 1):
+        raise HTTPException(status_code=409, detail="需求已更新，请重新核对后提交验收")
     current = api.get("requirementStage")
     if current == "reviewing":
-        # Idempotent retry: a delayed response must not manufacture another
-        # artifact or review ticket for the same board drop.
+        if selection:
+            raise HTTPException(status_code=409, detail="这条需求已有待验收的交付，请查看验收单")
+        if receipt_id:
+            from sqlalchemy import select
+
+            from ..automation_models import ApprovalRequest
+            request = await session.scalar(select(ApprovalRequest).where(
+                ApprovalRequest.task_id == tid, ApprovalRequest.action == "review", ApprovalRequest.status == "pending"
+            ).order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc()).limit(1))
+            if not request:
+                raise HTTPException(status_code=409, detail="验收单状态已变化，请刷新后再试")
+            event = TaskEvent(id=receipt_id, task_id=tid, kind="artifact.review_already_pending",
+                              detail={"requestId": request.id, "versionId": request.artifact_version_id,
+                                      "submissionId": body["submissionId"], "requirementVersion": body.get("requirementVersion"),
+                                      "note": note}, actor=client.id)
+            session.add(event)
+            await session.commit()
+            return {**_review_receipt(event), "task": api}
         return {"ok": True, "already": True, "task": api}
     if current != "delivering" or task.status != "doing":
         raise HTTPException(status_code=409, detail="只有进行中的需求可以提交验证")
@@ -1945,14 +2372,12 @@ async def submit_task_for_review(
 
     actor = await _actor_user(session, client)
     who = _actor_label(actor, client)
-    note = str(body.get("note") or "").strip()[:1000]
     try:
-        turn = dict((task.work_routing or {}).get("conversationTurn") or {})
         artifact, _ = await release_control.ensure_current_output(
             session, task, who=who,
-            source_ref=("conversation:" + str(turn["conversationId"])) if turn.get("conversationId") else "",
-            allow_empty=True)
-        request = await release_control.ensure_request(session, task, artifact, "review")
+            source_ref=review_delivery.source_ref(task), allow_empty=True,
+            delivery_selection=selection, selecting_account=client.user_ref or "")
+        request = await release_control.ensure_request(session, task, artifact, "review", submission_note=note)
         if request.status != "pending":
             raise ValueError("本轮交付已验收或退回，请修改交付内容后重新提交")
     except ValueError as error:
@@ -1966,12 +2391,18 @@ async def submit_task_for_review(
         ev.record(session, tid, "ai.rework_taken", {
             "requestId": rework.get("requestId"), "by": "manual_submission",
         }, actor=who)
-    ev.record(session, tid, "artifact.submitted_for_review",
-              {"requestId": request.id, "versionId": artifact.id, "note": note}, actor=who)
+    detail: dict = {"requestId": request.id, "versionId": artifact.id, "note": note}
+    if receipt_id:
+        detail.update(submissionId=body["submissionId"], requirementVersion=body.get("requirementVersion"))
+    if selection:
+        detail["deliverySelection"] = selection
+    session.add(TaskEvent(id=receipt_id, task_id=tid, kind="artifact.submitted_for_review", detail=detail, actor=who))
+    # Commit the notification with the review, but deliver it outside this HTTP
+    # request. Slow devices must not turn an accepted submission into a timeout.
+    task_notifications.enqueue(session, task, "task.updated", review_request_id=request.id)
     await session.commit()
     await session.refresh(task)
     api = await svc.task_to_api_live(session, task)
-    await task_access.publish_task(session, task, "task.updated", api)
     return {"ok": True, "request": release_control.request_api(request), "task": api}
 
 
@@ -1994,7 +2425,11 @@ async def add_task_comment(
 ):
     """Post a comment and notify mentioned colleagues; body contains body and mentions entries."""
     t = await _view_task(session, client, tid)
-    text = (body.get("body") or "").strip()
+    raw = body.get("body")
+    if raw is not None and not isinstance(raw, str):
+        raise HTTPException(status_code=422, detail="评论正文必须是文本",
+                            headers={"X-Error-Code": "hub.input.comment_type"})
+    text = (raw or "").strip()
     mentions = body.get("mentions") or []
     if not text:
         raise HTTPException(status_code=400, detail="评论不能为空")

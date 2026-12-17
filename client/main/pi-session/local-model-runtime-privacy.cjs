@@ -14,15 +14,17 @@ function reference(model) {
 // Preserve only classifications consumed by retry and context recovery. Provider
 // error bodies can echo credentials, private addresses and arbitrary model names.
 function safeError(value) {
-  const info = require('./model-errors').describe(value);
+  const info = require('./model-errors').describe(value, false, true);
   const recovery = require('./context-recovery');
   const prefix = info.status ? 'HTTP ' + info.status + ': ' : '';
+  if (info.code === 'output_token_limit_exceeded') return prefix + info.code;
   if (recovery.OVERFLOW.test(info.raw)) {
     const size = recovery.errorWindow(value);
     return prefix + 'context_length_exceeded' + (size ? '; maximum context length is ' + size : '');
   }
   if (info.authExpired) return prefix + 'Local model credential expired';
   if (info.code === 'upstream_billing_error') return prefix + 'Local model insufficient_quota';
+  if (info.status === 403) return prefix + (info.genericForbidden ? 'Forbidden' : 'Local model access restricted');
   if (info.transient) return prefix + 'Local model service temporarily unavailable';
   return prefix + 'Local model request failed';
 }
@@ -82,9 +84,9 @@ function install(runtime) {
           const body = { ...(transformed === undefined ? payload : transformed), model: local.wireModelId };
           if (local.thinkingMode === 'none') {
             const requests = require('../model-capability-request.cjs');
-            Object.assign(body, requests.thinkingParams(requests.policy({ name: local.wireModelId,
-              config: { thinkingMode: 'none', thinkingFormat: local.thinkingFormat } })));
             delete body.reasoning_effort;
+            Object.assign(body, requests.thinkingParams(requests.policy({ name: local.wireModelId, provider: local.provider,
+              config: { thinkingMode: 'none', thinkingFormat: local.thinkingFormat, thinkingLevelMap: local.thinkingLevelMap } })));
           }
           return body;
         },
@@ -119,7 +121,8 @@ function configure(runtime, target, next) {
   const ref = reference(next);
   if (!String(next.wireModelId || '').trim()) throw new Error('Local model name is unavailable');
   install(runtime).set(ref, { wireModelId: next.wireModelId, baseUrl: next.baseUrl, key: String(next.key || ''),
-    thinkingMode: next.thinkingMode, thinkingFormat: next.thinkingFormat });
+    provider: next.provider || next.providerName || next.providerId,
+    thinkingMode: next.thinkingMode, thinkingFormat: next.thinkingFormat, thinkingLevelMap: next.thinkingLevelMap });
   const headers = { ...target.headers };
   if (!String(next.key || '').trim()) headers.Authorization = null;
   else delete headers.Authorization;

@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from email.utils import formatdate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -511,6 +512,38 @@ class TransportTests(IsolatedDatabase):
             self.assertTrue(stream.closed)
         self.assertEqual((await runtime.snapshot())["running"], 0)
 
+    async def test_connection_failure_is_distinct_from_gateway_responses_in_json_and_sse(self):
+        from app.api.ai_proxy import _proxy_error, _in_stream_error_frame
+
+        private = "https://private.invalid/fixture-only"
+        for failure, status in (
+            (httpx.ConnectError(private), 502), (httpx.ReadError(private), 502),
+            (httpx.ConnectTimeout(private), 504), (502, 502), (503, 503), (504, 504),
+        ):
+            def upstream(request):
+                if isinstance(failure, Exception):
+                    raise failure
+                return httpx.Response(failure, text="ConnectError " + private)
+            with self.subTest(failure=failure):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+                    with patch.object(transport, "_client", return_value=http):
+                        with self.assertRaises(runtime.UpstreamError) as caught:
+                            await transport.open_response(CONF, "/responses", b"{}")
+                error = caught.exception
+                for responses in (False, True):
+                    response = _proxy_error(error, responses=responses)
+                    self.assertEqual(response.status_code, status)
+                    payload = json.loads(response.body)["error"]
+                    self.assertEqual(payload["code"], status)
+                    self.assertNotIn("private.invalid", response.body.decode())
+                    self.assertNotIn("超时或被重置", payload["message"])
+                    if isinstance(failure, httpx.ConnectError):
+                        self.assertTrue(payload["message"].startswith("无法连接模型服务，请检查服务状态和地址（HTTP 502）"))
+                    else:
+                        self.assertIn(f"模型服务暂时不可用（HTTP {status}）", payload["message"])
+                    frame = _in_stream_error_frame(error, responses=responses)
+                    self.assertEqual(json.loads(frame.strip().removeprefix(b"data: "))["error"], payload)
+
     async def test_upstream_rate_limit_preserves_retry_after_and_never_retries(self):
         seen = []
         def upstream(request):
@@ -526,6 +559,66 @@ class TransportTests(IsolatedDatabase):
         data = await runtime.snapshot()
         self.assertEqual(data["running"], 0)
         self.assertEqual(data["lastHour"]["rateLimited"], 1)
+
+
+    async def test_refusal_classification_and_http_date_are_safe_and_do_not_retry(self):
+        from app.api.ai_proxy import _proxy_error, _in_stream_error_frame
+        now = 1800000000.25
+        seen = []
+        cases = [
+            ({"code": "rate_limit_exceeded"}, "rate_limit"),
+            ({"type": "rate_limit_error"}, "rate_limit"),
+            ({"code": "1113"}, "billing"),
+            ({"type": "insufficient_quota"}, "billing"),
+            ({"code": "private-fixture-code"}, "unclassified_429"),
+            ({"code": ["rate_limit_exceeded"]}, "unclassified_429"),
+        ]
+        for error_fields, category in cases:
+            def upstream(request):
+                seen.append(request)
+                return httpx.Response(429, json={"error": {
+                    **error_fields, "message": "private-fixture-secret https://private.invalid"}},
+                    headers={"Retry-After": formatdate(now + 420, usegmt=True),
+                             "x-request-id": "fixture-request-429"})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
+                with patch.object(transport, "_client", return_value=http), \
+                        patch.object(transport.time, "time", return_value=now), \
+                        self.assertLogs("uvicorn.error", level="WARNING") as captured:
+                    with self.assertRaises(runtime.UpstreamError) as failure:
+                        await transport.open_response(CONF, "/responses", b"{}")
+            error = failure.exception
+            self.assertEqual(error.retry_after, 420)
+            logged = "\n".join(captured.output)
+            self.assertIn(f"category={category} retry_after=420", logged)
+            self.assertIn("upstream_request_id=fixture-request-429", logged)
+            for private in ("private-fixture", "private.invalid", CONF["key"]):
+                self.assertNotIn(private, logged)
+            response = _proxy_error(error)
+            payload = json.loads(response.body)
+            if category == "billing":
+                self.assertEqual(payload["error"]["code"], "upstream_billing_error")
+                self.assertNotIn("retry-after", response.headers)
+                self.assertNotIn("retry_after_ms", payload["error"])
+            else:
+                self.assertEqual(response.headers["retry-after"], "420")
+                self.assertEqual(payload["error"]["retry_after_ms"], 420000)
+            for responses in (False, True):
+                frame = _in_stream_error_frame(error, responses=responses)
+                self.assertEqual(json.loads(frame.strip().removeprefix(b"data: ")), payload)
+            self.assertNotIn("private-fixture", response.body.decode())
+        self.assertEqual(len(seen), len(cases))
+        self.assertEqual((await runtime.snapshot())["running"], 0)
+
+    def test_retry_after_invalid_past_and_oversized_values(self):
+        now = 1800000000.25
+        cases = [(" 7 ", 7), ("0", 0), ("4000", 4000), ("9" * 5000, 86400),
+                 (formatdate(now - 60, usegmt=True), 0),
+                 (formatdate(now + 200000, usegmt=True), 86400),
+                 ("-5", None), ("1.5", None), ("", None), ("not-a-date", None)]
+        with patch.object(transport.time, "time", return_value=now):
+            for value, expected in cases:
+                with self.subTest(value=value[:100]):
+                    self.assertEqual(transport._retry_after(value), expected)
 
 
 if __name__ == "__main__":

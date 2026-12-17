@@ -1,5 +1,10 @@
 (function (global) {
   const messages = {
+    "复用本机登录": "Reuse local sign-in",
+    "历史版本位于 conversation-history/。选择历史版本后，已勾选的共用文件会同时放入工作目录和历史目录。": "Historical versions are under conversation-history/. When you select a historical version, selected shared files are copied to both the workspace and the history directory.",
+    "还没登录：请在 Agent 管理中连接 Codex": "Sign in by connecting Codex in Agent Management",
+    "请先登录 SoduWork 后再连接个人 Codex 账号": "Sign in to SoduWork before connecting your personal Codex account",
+    "复用会将本机 Codex 登录复制到 SoduWork。也可选择独立授权，在 OpenAI 官方页面登录。": "Reusing your local Codex sign-in copies it into SoduWork. You can also choose separate authorization to sign in with OpenAI.",
     "继续检查": "Continue checking",
     "暂时无法确认登录状态。继续后会先检查，确认未登录时才请求授权。": "Sign-in status is unknown. Continue to check it; authorization is requested only if you are signed out.",
     "暂时无法确认登录状态。可以重试，或使用独立授权连接 SoduWork。": "Unable to confirm sign-in status. Retry or connect SoduWork using a separate authorization.",
@@ -102,6 +107,11 @@
     "发送给": "To",
     "收起全文": "Show less",
     "清空本机通知": "Clear local notifications",
+    "全部已读": "Mark all as read",
+    "保留通知记录，并向同事发送已读回执": "Keep notification history and send read receipts to colleagues",
+    "部分通知未能标为已读，请再次点击「全部已读」。": "Some notifications are still unread. Select “Mark all as read” to try again.",
+    "网页预览打开失败，已保留完整 ZIP 附件": "Could not open the web preview. The full ZIP attachment is still available.",
+    "通知（{value1} 条未读）": "Notifications ({value1} unread)",
     "还没有发送通知": "No sent notifications",
     "在对话中 @ 同事，发送的消息和成果会保留在这里。": "Mention a colleague with @ in a chat. Your shared messages and files will appear here.",
     "同事消息、任务进展和工作提醒会保留在这里。": "Messages, issue updates, and reminders will appear here.",

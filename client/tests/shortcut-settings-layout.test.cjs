@@ -37,9 +37,10 @@ test('快捷键页只保留标题、搜索、分组列表和恢复默认，不�
   const panel = shortcutPanel(read('desk.html'));
   const source = read('components/settings/shortcut-settings.js');
   assert.match(panel, /id="shortcutsPageTitle">快捷键<\/h1>/);
-  assert.match(panel, /data-shortcut-reset-all>恢复默认<\/button>/);
+  assert.match(panel, /data-shortcut-reset-all>全部恢复默认<\/button>/);
   assert.equal((panel.match(/<input\b/g) || []).length, 1, '页面只需要一个搜索输入框');
   assert.match(panel, /type="search"[^>]*data-shortcut-search[^>]*aria-label="搜索快捷键"/);
+  assert.match(panel, /data-shortcut-filters/);
   assert.match(panel, /data-shortcut-list/);
   assert.doesNotMatch(panel, /<aside\b|PREFERENCES|data-shortcut-(?:count|customized|conflicts|platform|categories|filter|export|import|result-count)\b/);
   assert.doesNotMatch(panel, /shortcuts-(?:summary|categories|filters|kicker|page-icon)\b/);
@@ -62,10 +63,13 @@ test('只有快捷键列表滚动，标题和搜索固定，空状态不占空�
   assert.match(cssRule(css, 'html[data-desk-panel="workspace"] #shortcutsPanel'), /overflow:\s*hidden\s*!important/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcuts-main'), /min-height:\s*0/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcuts-main'), /overflow-y:\s*auto/);
-  assert.match(cssRule(css, '#shortcutsPanel .shortcuts-page-head'), /flex:\s*0 0 auto/);
+  const header = panel.match(/<header class="ws-page-head">([\s\S]*?)<\/header>/)[1];
+  assert.match(header, /shortcutsPageTitle[\s\S]*shortcutsPageHint/);
+  const toolbar = panel.slice(panel.indexOf('<div class="shortcuts-toolbar">'), mainStart);
+  assert.match(toolbar, /data-shortcut-search[\s\S]*data-shortcut-reset-all/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcuts-toolbar'), /flex:\s*0 0 auto/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcut-status:empty'), /display:\s*none/);
-  assert.match(css, /--shortcut-text:\s*max\(var\(--font-min-readable,\s*14\.5px\),\s*14px\)/);
+  assert.match(css, /--shortcut-text:\s*max\(var\(--font-min-readable,\s*14\.5px\),\s*var\(--ui-font-14,\s*14px\)\)/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcuts-search input:focus-visible'), /outline:\s*0\s*!important/);
   assert.match(cssRule(css, '#shortcutsPanel .shortcuts-search input:focus-visible'), /box-shadow:\s*none\s*!important/);
   assert.match(css, /@container shortcut-settings \(max-width:\s*480px\)/);

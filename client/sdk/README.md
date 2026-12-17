@@ -8,6 +8,45 @@ SDK 1.6 adds read-only access to the current user, organization members, convers
 
 SDK 1.4 adds `data.get/list/batch/assetPut/assetGet` and public `mcp.connect`. Read the packaged `references/developer/references/host-sdk.md` for host settings, SQLite, assets, MCP binding, and authentication. Pages and background tools share host data. Closing a window does not delete its data or schedules.
 
+## TypeScript consumers (SDK 1.7)
+
+Copy [soduwork-app.d.ts](soduwork-app.d.ts) beside the matching JavaScript file.
+Load `soduwork-app.js` in the page as before, and include the declaration in your
+TypeScript compiler inputs or reference it from the application source:
+
+```ts
+/// <reference path="./soduwork-app.d.ts" />
+
+async function submit(text: string) {
+  const receipt = await window.soduWorkApp.chat.send({
+    text, requestId: soduWorkApp.createRequestId()
+  });
+  if (!receipt.ok) {
+    // An uncertain result needs inspection before any resubmission.
+    throw new Error(receipt.reason);
+  }
+  // receipt.accepted === true means conversation admission, not completion.
+}
+```
+
+The declaration supplies browser globals in scripts and ES modules, with a
+type-only `SoduWorkApp` namespace. It does not provide an npm/CommonJS runtime
+export; do not import the declaration as executable code. It covers public H5
+methods, request parameters, receipts and subscriptions, including the low-level
+transfer requests. Native-only methods remain outside this public surface.
+
+`attachments.importFile` resolves to one attachment and reports progress with
+`(loaded, total)`. `files.importFile` returns a persistent-file receipt and reports
+`{loaded, total}`. Query results narrow by `ok`, content/history `format`, and
+segment selection. Turn-settled events are refresh hints; automation `created`
+means saved. Transport/import errors may reject their promises, so retain error
+handling as well as failure and uncertain receipt handling.
+
+Existing JavaScript, optional locale fields, first-page cursors and settings
+revisions remain compatible. Types do not validate size limits, origins,
+permissions or business results; the same runtime checks still apply. The
+built-in App Developer also distributes the declaration with its SDK resources.
+
 ## Read the shell interface language
 
 After declaring `context.read`, call `await soduWorkApp.context.get()` to read `locale`
@@ -112,6 +151,12 @@ Native refresh reloads the application page while retaining the conversation and
 For business completion notifications, the application's own service records `requestId`. After writing and reading back a result, its business skill saves a receipt through the application's MCP. The page retrieves messages on `onRefresh`, load, or focus. The skill and page agree on business `type` and JSON fields; the server verifies the recipient and actual result, and supported page handlers display the notification or locate its content. Deduplicate messages and keep missing receipts unconfirmed. This is optional; applications without accounts do not need a messaging service. The current SDK has no arbitrary business-message delivery API or `onMessage` method.
 
 An ordinary external browser without the native shell returns disconnected. No custom URL protocol is required.
+
+## Managed local file imports
+
+For a packaged application with local storage and `data.write`, `files.importFile(file, {projectId, signal, onProgress})` saves a managed file and returns its native resource URL. Cancellation observed before finalization stops the import and requests cleanup of its temporary upload, including empty files, cancellation during a read and cancellation after the last progress update. Progress describes staged bytes; the final receipt confirms that the file was saved. Cancellation after finalization has started does not undo a committed file.
+
+Application authors adopt the updated copied SDK in a new package version; updating the host preserves existing immutable application resources.
 
 ## Application-defined settings (SDK 1.1)
 

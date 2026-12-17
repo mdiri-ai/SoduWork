@@ -96,7 +96,7 @@ test('temporary chat keeps one UI identity when the real session id arrives', ()
 });
 
 test('chat rendering patches keyed rows instead of clearing the scrolling list', () => {
-  assert.match(source, /function _syncChatList\(target, items, isPinned, pool\)/);
+  assert.match(source, /function _syncChatList\(target, items, isPinned, pool, emptyText\)/);
   assert.match(source, /const scrollTop = scroller\.scrollTop/);
   assert.match(source, /scroller\.scrollTop = scrollTop/);
   assert.doesNotMatch(source, /chats\.innerHTML\s*=\s*['"]['"]/);
@@ -112,8 +112,8 @@ test('navigation and chats share the upper scrollport; recent tasks use a siblin
   assert.match(source, /id="wsChats"[\s\S]*?'<\/div>' \+\s*'<section class="ws-list ws-recent/);
   assert.match(shellCss, /\.ws-recent\{[^}]*max-height:min\(32vh,280px\)/);
   assert.match(shellCss, /\.ws-recent \.ws-list-body\{[^}]*overflow-y:auto[^}]*overscroll-behavior:contain/);
-  assert.match(shellCss, /\.ws-profile-row\{flex:none\}/);
-  assert.match(shellCss, /\.ws-section-label\{[^}]*font-size:14\.5px/);
+  assert.doesNotMatch(source, /ws-profile-row/);
+  assert.match(shellCss, /\.ws-section-label\{[^}]*font-size:var\(--ui-font-14-5,\s*14\.5px\)/);
 });
 
 test('the home rail starts a new conversation and utility pages reclaim the sidebar space', () => {
@@ -124,8 +124,8 @@ test('the home rail starts a new conversation and utility pages reclaim the side
   const more = source.match(/const RAIL_MORE_ITEMS = (\[[\s\S]*?\n  \]);/);
   assert.ok(more, 'The More menu must retain its explicit entries');
   const moreItems = vm.runInNewContext(more[1]);
-  assert.deepEqual(Array.from(moreItems, item => item[0]), ['memory'],
-    'Memory remains in More while AI team navigation is temporarily hidden');
+  assert.deepEqual(Array.from(moreItems, item => item[0]), []);
+  assert.match(source, /const moreMenu = more &&/);
   assert.match(source, /data-rail-menu="more"/);
   assert.doesNotMatch(source, /data-rail-menu="collaboration"/);
   assert.match(source, /function syncWorkspaceLayout\(key\)/);
@@ -164,8 +164,11 @@ test('history deletion confirms and routes both Pi archives and Runner records',
   // Pi archives now pass through recycle readiness checks before native delete.
   assert.match(ipc, /trash = trashWithRecovery/);
   assert.match(ipc, /await trash\(shell, piEntry\.path\)/);
-  assert.match(ipc, /session\.findRunnerRow\(id, \{ strict: true \}\)/);
+  assert.match(ipc, /session\.findRunnerRow\(id, \{ strict: true, metadataOnly: true \}\)/);
   assert.match(ipc, /session\.forgetRunner\(app, id\)/);
+  const localActions = fs.readFileSync(path.join(__dirname, '../main/pi-session/local-history-actions.cjs'), 'utf8');
+  assert.match(localActions, /session\.permanentlyDeleteHistory\(app, row\.id, \{ localOnly: true \}\)/);
+  assert.match(localActions, /session\.forgetRunner\(app, row\.id, \{ localOnly: true, adapterId: row\.adapterId \}\)/);
   assert.match(source, /const canDelete = Boolean\(id\) && !c\.pending/);
   const archives = fs.readFileSync(path.join(__dirname, '../main/pi-session/archive-history.js'), 'utf8');
   assert.match(session, /_historyIndex\(app\)\.find\(wanted, \{ strict: options\.strict === true \}\)/);

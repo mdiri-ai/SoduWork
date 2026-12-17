@@ -46,6 +46,8 @@ function _fwdReset(tid, force) {
   const key = _fwdId(tid);
   if (!force && _fwdTaskId === key) return;
   _fwdTaskId = key;
+  const preview = document.getElementById('fwdPrev');
+  if (preview) delete preview.confirmedInputs;
   _fwdLoadSeq++;
   _fwdOptions = null;
   _fwdLocalAgents = [];
@@ -80,15 +82,17 @@ function _fwdSwitch(tid, tab, options) {
   const searchEmpty = document.getElementById('fwdSearchEmpty');
   if (searchEmpty) searchEmpty.hidden = true;
   const note = document.getElementById('fwdNote');
-  if (note) note.placeholder = _fwdTab === 'ai'
-    ? '补充验收标准、口径或参考资料（选填）'
-    : '给同事补充一句交代（选填）';
+  if (note) {
+    note.placeholder = _fwdTab === 'ai'
+      ? '补充验收标准、口径或参考资料（选填）'
+      : '给同事补充一句交代（选填）';
+    note.oninput = _fwdHidePreview;
+  }
   const submission = document.getElementById('fwdSubmissionMode')?.closest('label');
   if (submission) submission.hidden = _fwdTab !== 'ai';
   const repo = document.getElementById('fwdRepo');
   if (repo) repo.style.display = _fwdTab === 'ai' ? '' : 'none';
-  const preview = document.getElementById('fwdPrev');
-  if (preview) { preview.style.display = 'none'; preview.innerHTML = ''; }
+  _fwdHidePreview();
   const confirm = document.getElementById('fwdConfirm');
   if (confirm) confirm.onclick = () => _fwdConfirm(tid);
   window.ForwardSelect?.closeAll();
@@ -128,6 +132,7 @@ function _fillRepoPicker(options) {
   const select = document.getElementById('fwdRepoSel');
   const hint = document.getElementById('fwdRepoHint');
   if (!box || !select) return;
+  const previousRepo = select.value;
   _repoCache = Array.isArray(options && options.repos) ? options.repos : [];
   box.style.display = _fwdTab === 'ai' ? '' : 'none';
   select.innerHTML = '<option value="">不关联工程 · 通用办公</option>' + _repoCache.map(row =>
@@ -135,6 +140,7 @@ function _fillRepoPicker(options) {
       esc((row.projectName ? row.projectName + ' · ' : '') + row.name +
         (row.branch ? ' · ' + row.branch : '')) + '</option>').join('');
   select.value = String(((options || {}).selection || {}).repoId || '');
+  if (select.value !== previousRepo) _fwdHidePreview();
   select.disabled = !_repoCache.length;
   if (hint) hint.textContent = !_repoCache.length
     ? (((options || {}).selection || {}).projectLocked ? '需求所属项目暂无可关联工程。' : '当前账号暂无可关联工程，可选择不关联工程执行。')
@@ -142,7 +148,10 @@ function _fillRepoPicker(options) {
       ? '需求所属项目已锁定，只显示该项目的可用工程。' : '选择工程后会重新识别适用插件和交付路径。';
   if (!select.dataset.fwdWired) {
     select.dataset.fwdWired = '1';
-    select.addEventListener('change', () => _loadAIPickList(_fwdTaskId, select.value));
+    select.addEventListener('change', () => {
+      _fwdHidePreview();
+      _loadAIPickList(_fwdTaskId, select.value);
+    });
   }
   window.ForwardSelect?.enhance(box);
 }
@@ -191,6 +200,7 @@ async function _loadAIPickList(tid, repoId) {
   _fwdSyncConfirm(tid);
   box.innerHTML = '<div class="fwd-loading"><i></i><span>正在核对需求、插件与本机 Agent…</span></div>';
   _fwdSetStatus('');
+  const catalogRequest = Promise.resolve().then(() => SoduWorkAPI.pluginCatalog?.()).catch(() => null);
   let result;
   try {
     const selectedRepo = repoId === undefined
@@ -219,6 +229,8 @@ async function _loadAIPickList(tid, repoId) {
   const normalizedResult = result || {};
   _fwdOptions = {
     ...normalizedResult,
+    conversationPlugins: _fwdOptions?.conversationPlugins || [],
+    conversationPluginsLoading: true,
     substrates: window.TaskExecutionClient?.targets
       ? TaskExecutionClient.targets(normalizedResult)
       : (normalizedResult.substrates || []),
@@ -234,46 +246,65 @@ async function _loadAIPickList(tid, repoId) {
   }
   const task = tasks.find(item => _fwdSameId(item.id, tid));
   _fwdLocalLoading = Boolean(window.RequirementSessionChoice?.canUseLocalAgents?.(task, _fwdOptions));
+  _fwdOptions.localModelCatalogLoading = _fwdLocalLoading;
   _fwdRestoreAIChoice();
   _fwdRenderAIPickers(tid, box);
   _fwdSyncConfirm(tid);
   _fwdCarry(tid);
+  void catalogRequest.then(catalog => {
+    if (seq !== _fwdLoadSeq || document.getElementById('fwdList') !== box || _fwdTab !== 'ai') return;
+    _fwdOptions.conversationPluginsLoading = false;
+    _fwdOptions.conversationPlugins = _fwdCatalogMethods(catalog, _fwdOptions);
+    if (_fwdOptions.conversationPlugins.length || _fwdConversationPluginId) _fwdRepaintAI(tid, box);
+  });
   if (_fwdLocalLoading) void _fwdLoadLocalAgents(tid, task, box, seq);
+}
+
+function _fwdRepaintAI(tid, box) {
+  if (document.getElementById('fwdConfirm')?.dataset.idleLabel != null) {
+    _fwdLocalPaintPending = true;
+    return;
+  }
+  const pop = document.getElementById('fwdPop');
+  const menu = window.ForwardSelect?.capture(pop);
+  const focused = document.activeElement?.dataset?.selectId || document.activeElement?.id;
+  _fwdRestoreAIChoice();
+  _fwdRenderAIPickers(tid, box);
+  _fwdSyncConfirm(tid);
+  if (menu) { window.ForwardSelect?.restore(menu, pop); return; }
+  if (focused === 'fwdAgentSelect' || focused === 'fwdPluginSelect' || focused === 'fwdModel') {
+    const select = document.getElementById(focused);
+    if (window.ForwardSelect?.focus) window.ForwardSelect.focus(select); else select?.focus();
+  }
 }
 
 async function _fwdLoadLocalAgents(tid, task, box, seq) {
   const current = () => seq === _fwdLoadSeq && document.getElementById('fwdList') === box && _fwdTab === 'ai';
-  const paint = () => {
-    const pop = document.getElementById('fwdPop');
-    const menu = window.ForwardSelect?.capture(pop);
-    const focused = document.activeElement?.dataset?.selectId || document.activeElement?.id;
-    _fwdRestoreAIChoice();
-    _fwdRenderAIPickers(tid, box);
-    _fwdSyncConfirm(tid);
-    if (menu) { window.ForwardSelect?.restore(menu, pop); return; }
-    if (focused === 'fwdAgentSelect' || focused === 'fwdPluginSelect') {
-      const select = document.getElementById(focused);
-      if (window.ForwardSelect?.focus) window.ForwardSelect.focus(select); else select?.focus();
+  // Publish the catalog independently. A verified Agent needs its own models,
+  // not the final diagnostics from every other runtime in the directory.
+  const localModels = _fwdLocalModelChoices().then(rows => {
+    if (!current()) return;
+    _fwdMergeLocalModelChoices(rows);
+    _fwdOptions.localModelCatalogLoading = false;
+    const choice = _fwdSelection.ai;
+    if (choice?.type === 'direct' && _fwdLocalModelAllowed(_fwdSubstrateOf(choice.id))) {
+      _fwdRepaintAI(tid, box);
     }
-  };
-  const localModels = _fwdLocalModelChoices();
+  });
   try {
     const result = await window.RequirementSessionChoice.localAgents(task, _fwdOptions, agent => {
       if (!current()) return;
       if (!_fwdLocalAgents.some(row => _fwdSameId(row.key, agent.key))) _fwdLocalAgents.push(agent);
       // A late directory result must never replace controls during submission.
-      if (document.getElementById('fwdConfirm')?.dataset.idleLabel == null) paint();
-      else _fwdLocalPaintPending = true;
+      _fwdRepaintAI(tid, box);
     });
     if (current()) _fwdLocalFailures = result?.failures || [];
   } catch (_) { /* The Hub directory remains usable when local detection fails. */ }
-  if (!current()) return;
-  const modelRows = await localModels;
-  if (!current()) return;
-  _fwdMergeLocalModelChoices(modelRows);
-  _fwdLocalLoading = false;
-  if (document.getElementById('fwdConfirm')?.dataset.idleLabel == null) paint();
-  else _fwdLocalPaintPending = true;
+  if (current()) {
+    _fwdLocalLoading = false;
+    _fwdRepaintAI(tid, box);
+  }
+  return localModels;
 }
 
 async function _loadMateList(tid) {
@@ -315,7 +346,7 @@ async function _loadMateList(tid) {
   _fwdCarry(tid);
 }
 
-function _fwdChoose(tid, choice) {
+function _fwdChoose(tid, choice, methodChanged = false) {
   if (document.getElementById('fwdConfirm')?.dataset.idleLabel != null) return;
   const previous = _fwdSelection[_fwdTab];
   if (_fwdTab === 'ai') {
@@ -332,7 +363,7 @@ function _fwdChoose(tid, choice) {
     id: _fwdId(choice.id),
   }) : null;
   if (choice) _fwdSetStatus('');
-  if (_fwdTab === 'ai' && (previous?.type !== choice?.type || previous?.id !== choice?.id)) {
+  if (_fwdTab === 'ai' && (methodChanged || previous?.type !== choice?.type || previous?.id !== choice?.id)) {
     _fwpOpen = '';
     _fwdRenderAIPickers(tid, document.getElementById('fwdList'));
   }
@@ -356,7 +387,7 @@ function _fwdChoiceIsCurrent(choice) {
   const id = _fwdId(choice.id);
   if (!id) return false;
   if (choice.type === 'mate') {
-    return _fwdMateRows.some(row => _fwdSameId(row.id, id) && row.hasBox);
+    return _fwdMateVisible().some(row => _fwdSameId(row.id, id) && row.hasBox);
   }
   if (choice.type === 'workflow') {
     const flow = _fwdWorkflowOf(id);
@@ -365,7 +396,10 @@ function _fwdChoiceIsCurrent(choice) {
   }
   if (choice.type === 'direct') {
     const agent = _fwdSubstrateOf(id);
-    return !!agent && _fwdAvailable(agent);
+    if (!agent || !_fwdAvailable(agent)) return false;
+    if (!_fwdConversationPluginId) return true;
+    const plugin = _fwdConversationPluginOf(_fwdConversationPluginId);
+    return Boolean(plugin && !plugin.blocker && _fwdConversationAgent(agent));
   }
   return false;
 }
@@ -422,17 +456,30 @@ function _fwdDirectModelState(agent, selected) {
   }
   if (!_fwdCanPickModel(agent)) return { models: [], labels: {}, value: '', stale: false };
   const localAllowed = _fwdLocalModelAllowed(agent);
+  if (localAllowed && _fwdOptions?.localModelCatalogLoading) {
+    return { models: [], labels: {}, value: selected, loading: true, stale: false };
+  }
   const allowed = name => localAllowed || !String(name || '').startsWith('local:');
-  const rows = (_fwdOptions?.modelOptions || []).filter(row => localAllowed ||
-    row?.localOnly !== true && allowed(row?.name));
+  const rows = (_fwdOptions?.modelOptions || []).filter(row =>
+    row?.available !== false && row?.unavailable !== true &&
+    (localAllowed || row?.localOnly !== true && allowed(row?.name)));
   const state = _fwpModelState({ ...(_fwdOptions || {}), modelOptions: rows,
     models: (_fwdOptions?.models || []).filter(allowed),
     defaultModel: allowed(_fwdOptions?.defaultModel) ? _fwdOptions?.defaultModel : '' }, selected);
-  if (localAllowed && (_fwdLocalLoading || _fwdOptions?.localModelCatalogError)) {
+  if (localAllowed && _fwdOptions?.localModelCatalogError) {
     return { ...state, stale: true, catalogError: true };
   }
   if ((!state.value || state.stale) && state.models.length) {
-    return { ...state, value: state.models[0], stale: false };
+    state.value = state.models[0];
+    state.stale = false;
+  }
+  // The picker groups rows by name. Never guess a provider for an ambiguous
+  // name, an older catalog or an opaque reference to a device-owned model.
+  const matches = rows.filter(row => row?.name === state.value);
+  const providerId = matches[0]?.providerId;
+  if (state.value && !state.value.startsWith('local:') && typeof providerId === 'string' && providerId &&
+      matches.every(row => !row.localOnly && row.source !== 'local' && row.providerId === providerId)) {
+    state.providerId = providerId;
   }
   return state;
 }
@@ -442,6 +489,13 @@ function _fwdSyncConfirm(tid) {
   const button = document.getElementById('fwdConfirm');
   if (!decision || !button) return;
   const busy = !!button.dataset.idleLabel;
+  const previewButton = document.getElementById('fwdPreviewInputs');
+  if (previewButton) {
+    previewButton.hidden = _fwdTab !== 'ai' || _fwdSelection.ai?.type !== 'direct';
+    previewButton.disabled = busy;
+    previewButton.onclick = () => _fwdPreview(tid);
+    if (previewButton.hidden) _fwdHidePreview();
+  }
   window.ForwardSelect?.destroy(decision);
   if (_fwdLoading[_fwdTab]) {
     decision.innerHTML = '';
@@ -466,16 +520,26 @@ function _fwdSyncConfirm(tid) {
     return;
   }
   const title = choice.name || '';
+  // Selecting a colleague must not reset the model on the AI tab.
+  if (choice.type === 'mate') {
+    decision.innerHTML = '';
+    button.disabled = busy;
+    button.textContent = '确认转给 ' + title;
+    return;
+  }
   const agent = choice.type === 'direct' ? _fwdSubstrateOf(choice.id) : null;
-  const localAllowed = _fwdLocalModelAllowed(agent);
   const canPickModel = _fwdCanPickModel(agent);
   if (!canPickModel && (choice.type !== 'direct' || !String(_fwdModel).startsWith('local:'))) _fwdModel = '';
   const modelState = _fwdDirectModelState(agent, _fwdModel);
   if (!busy) _fwdModel = modelState.value;
-  const modelHtml = (canPickModel || modelState.stale) && (modelState.models.length || modelState.stale)
-    ? '<label class="fwd-model"><span>本次模型</span><select id="fwdModel"' + (busy ? ' disabled' : '') + '>' +
+  let modelHtml = '';
+  if (modelState.loading) {
+    modelHtml = '<small role="status">正在加载模型…</small>';
+  } else if (modelState.stale || (canPickModel && modelState.models.length)) {
+    modelHtml = '<label class="fwd-model"><span>本次模型</span><select id="fwdModel"' + (busy ? ' disabled' : '') + '>' +
       _fwpModelOptions(modelState, _fwpDefaultModelLabel(_fwdOptions, agent), _fwpDefaultModelTitle(_fwdOptions, agent)) +
-      '</select></label>' : '';
+      '</select></label>';
+  }
   let directoryHint = '';
   if (choice.type === 'direct' || choice.type === 'native') {
     if (_fwdOptions?.selection?.repoId) {
@@ -498,12 +562,12 @@ function _fwdSyncConfirm(tid) {
   });
   const validAgent = choice.type !== 'workflow' || !document.getElementById('fwdAgentSelect') ||
     _fwpPayload(document.getElementById('fwdList'), choice.id, false).ok;
-  button.disabled = busy || !_fwdChoiceIsCurrent(choice) || !validAgent || modelState.stale;
+  button.disabled = busy || !_fwdChoiceIsCurrent(choice) || !validAgent || modelState.loading || modelState.stale ||
+    Boolean(_fwdConversationPluginId && _fwdOptions?.conversationPluginsLoading);
   if (modelState.stale) _fwdSetStatus(modelState.catalogError
     ? '本地模型配置暂时无法读取，请刷新后重试' : '原模型已不可用，请重新选择', true);
   button.textContent = choice.type === 'workflow' ? '按这套方法开始' :
-    choice.type === 'native' ? '确认在对话执行' :
-    choice.type === 'direct' ? '确认交给 ' + title : '确认转给 ' + title;
+    choice.type === 'native' ? '确认在对话执行' : '确认交给 ' + title;
 }
 
 function _fwdSetStatus(message, error) {
@@ -517,7 +581,7 @@ function _fwdSetBusy(on, label) {
   const button = document.getElementById('fwdConfirm');
   if (!button) return;
   const controls = document.getElementById('fwdPop')?.querySelectorAll(
-    '#fwdPluginSelect,#fwdAgentSelect,#fwdRepoSel,#fwdModel,#fwdSubmissionMode,#fwdNote,[data-fwp-model],[data-fwp-kind],.fwd-tab,[data-fwp-toggle],[data-fwd-recheck],[data-material-add],.rq-session-controls') || [];
+    '#fwdPluginSelect,#fwdAgentSelect,#fwdRepoSel,#fwdModel,#fwdSubmissionMode,#fwdNote,#fwdPreviewInputs,[data-fwp-model],[data-fwp-kind],.fwd-tab,[data-fwp-toggle],[data-fwd-recheck],[data-material-add],.rq-session-controls') || [];
   controls.forEach(control => {
     if (on) {
       if (control.dataset.fwdWasDisabled == null) control.dataset.fwdWasDisabled = control.disabled ? '1' : '0';
@@ -790,6 +854,8 @@ window.addEventListener('soduwork-data-scope-changed', () => {
 });
 
 async function _fwdConfirm(tid) {
+  if (document.getElementById('fwdConfirm')?.dataset.idleLabel != null ||
+      (_fwdTab === 'ai' && _fwdConversationPluginId && _fwdOptions?.conversationPluginsLoading)) return;
   const scope = window.RequirementAssignment.scope();
   let choice = _fwdSelection[_fwdTab];
   if (!choice) return;
@@ -804,6 +870,7 @@ async function _fwdConfirm(tid) {
   if (choice.type === 'native') return _dispatchNativeTo(tid);
   if (choice.type === 'direct') {
     const modelState = _fwdDirectModelState(_fwdSubstrateOf(choice.id), _fwdModel);
+    if (modelState.loading) return;
     if (modelState.stale) {
       _fwdSyncConfirm(tid);
       _fwdSetStatus(modelState.catalogError ? '本地模型配置暂时无法读取，请刷新后重试' : '原模型已不可用，请重新选择', true);
@@ -811,7 +878,10 @@ async function _fwdConfirm(tid) {
       return;
     }
     _fwdModel = modelState.value;
-    return _dispatchAITo(tid, { id: choice.id, type: 'agent', cliName: choice.cli || '' }, choice.name);
+    const who = { id: choice.id, type: 'agent', cliName: choice.cli || '' };
+    const plugin = _fwdConversationPluginOf(_fwdConversationPluginId);
+    if (plugin) return _fwdDispatchConversationPlugin(tid, who, choice.name, plugin);
+    return _dispatchAITo(tid, who, choice.name, null);
   }
   const box = document.getElementById('fwdList');
   const payload = typeof _fwpPayload === 'function' ? _fwpPayload(box, choice.id, true) :
@@ -891,21 +961,53 @@ async function _fwdCarry(tid) {
   }
 }
 
-async function _fwdPreview(tid) {
+function _fwdHidePreview() {
   const box = document.getElementById('fwdPrev');
   if (!box) return;
-  if (box.style.display !== 'none') { box.style.display = 'none'; box.innerHTML = ''; return; }
+  // Editing the prompt does not waive the attachment confirmation.
+  box.style.display = 'none';
+  box.innerHTML = '';
+}
+
+async function _fwdPreview(tid) {
+  const box = document.getElementById('fwdPrev');
+  if (!box || _fwdTaskId !== _fwdId(tid)) return;
+  const previous = box.confirmedInputs;
+  const snapshot = { taskId: _fwdTaskId, previous: Array.isArray(previous?.manifest) ? previous : previous?.previous };
+  box.confirmedInputs = snapshot;
+  const current = () => document.getElementById('fwdPrev') === box && box.confirmedInputs === snapshot;
+  const visible = () => box.style.display !== 'none';
   box.style.display = 'block';
   box.innerHTML = '<div class="fwd-loading"><i></i><span>正在整理派活原文…</span></div>';
   try {
     const brief = (document.getElementById('fwdNote') || {}).value || '';
     const result = await SoduWorkAPI.aiPreview(tid, brief.trim(), _pickedRepo());
-    if (document.getElementById('fwdPrev') !== box) return;
+    if (!current()) return;
+    const carried = result?.carried;
+    if (Array.isArray(carried?.files) && carried.confirmedDispatch !== true) {
+      // A legacy Hub may dispatch without confirmation. Never offer to use a
+      // saved manifest when the current Hub cannot enforce it.
+      const message = snapshot.previous
+        ? '当前 Hub 版本不支持附件清单校验，请升级 Hub 后重新预览，或关闭弹窗重新选择直接派发。'
+        : '当前 Hub 版本不支持附件清单校验。你可以直接派发，或升级 Hub 后重新预览。';
+      if (snapshot.previous) snapshot.error = message;
+      else delete box.confirmedInputs;
+      if (visible()) box.innerHTML = '<div class="fwd-msg is-err">' + esc(message) + '</div>';
+      return;
+    }
+    if (carried?.confirmedDispatch !== true || !Array.isArray(carried.inputManifest))
+      throw new Error('Attachment preview unavailable');
+    delete snapshot.previous;
+    snapshot.manifest = carried.inputManifest;
+    if (!visible()) return;
+    const omitted = Array.isArray(carried.omittedFiles) ? carried.omittedFiles : [];
     box.innerHTML = '<div class="fwd-prev-h">将发送给 Agent 的完整内容</div>' +
       "<div class=\"fwd-prev-t\"" + ((result || {}).title ? ' data-user-content' : '') + '>' + esc((result || {}).title || '') + '</div>' +
-      "<pre class=\"fwd-prev-b\"" + ((result || {}).description ? ' data-user-content' : '') + '>' + esc((result || {}).description || '') + '</pre>';
+      "<pre class=\"fwd-prev-b\"" + ((result || {}).description ? ' data-user-content' : '') + '>' + esc((result || {}).description || '') + '</pre>' +
+      (omitted.length ? '<p><span>未纳入派发的附件</span> <span data-user-content>' +
+        esc(omitted.slice(0, 5).join('、') + (omitted.length > 5 ? '…' : '')) + '</span></p>' : '');
   } catch (error) {
-    box.innerHTML = '<div class="fwd-msg is-err">派活原文暂时无法预览</div>';
+    if (current() && visible()) box.innerHTML = '<div class="fwd-msg is-err">派活原文暂时无法预览</div>';
   }
 }
 

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import automation_models as am
 from .. import models
-from . import approval_routing, task_events
+from . import approval_policies, approval_routing, approval_summaries, task_events
 
 ENV_TEST = "env-system-test"
 ENV_PRODUCTION = "env-system-production"
@@ -189,6 +189,7 @@ async def latest_artifact(session: AsyncSession, task_id: str, *,
     return (await session.execute(
         q
         .order_by(am.ArtifactVersion.seq.desc(), am.ArtifactVersion.created_at.desc()).limit(1)
+        .execution_options(populate_existing=True)
     )).scalar_one_or_none()
 
 
@@ -234,6 +235,8 @@ async def _new_artifact(session: AsyncSession, task: models.Task, *, kind: str,
     latest = await latest_artifact(session, task.id, stream=stream)
     # Idempotency applies only to repeated current content; reverting after an intervening version creates a new sequence number.
     # Thus v1 content after v2 becomes v3, keeping latest and approval bindings accurate.
+    if latest and latest.kind == "files" and latest.state == "rejected" and kind in {"files", "manual", "text"}:
+        artifact_version_guard.require_revised_files(latest, payload)
     if existing is not None and latest is not None and existing.id == latest.id:
         return existing, False
     await _cancel_old(session, task.id, stream)
@@ -260,8 +263,7 @@ async def _new_artifact(session: AsyncSession, task: models.Task, *, kind: str,
         # context-free duplicate while materialising code or office output.
         if not managed_workflow:
             await ensure_request(session, task, row, action, context={
-                "summary": "需求基线待确认" if stream == "spec" else
-                           ("代码待审阅" if kind == "code" else "产出待审阅"),
+                "summary": approval_summaries.for_artifact(task, row),
                 "version": seq, "checksum": digest,
             })
     except ValueError as exc:
@@ -279,10 +281,12 @@ async def _new_artifact(session: AsyncSession, task: models.Task, *, kind: str,
 async def ensure_code_candidate(session: AsyncSession, task: models.Task, state: dict,
                                 who: str = "SoduWork") -> tuple[am.ArtifactVersion, bool]:
     commits = state.get("commits") or []
-    commit = str((commits[0] or {}).get("sha") if commits else "")
+    first = str((commits[0] or {}).get("sha") if commits else "")
+    commit = str(state.get("head") or first)
     payload = {
         "commits": commits[:20], "files": (state.get("files") or [])[:200],
         "branch": state.get("branch") or "", "target": state.get("target") or "",
+        **({"head": commit} if commit != first else {}),
         # Retain Gerrit change identity with the artifact for merge tracking and audit.
         **({"gerrit": state["gerrit"]} if state.get("gerrit") else {}),
     }
@@ -293,8 +297,9 @@ async def ensure_code_candidate(session: AsyncSession, task: models.Task, state:
 
 async def ensure_output_candidate(session: AsyncSession, task: models.Task, manifest: dict,
                                   source_ref: str = "", who: str = "SoduWork",
-                                  automatic_round: int | None = None) -> tuple[am.ArtifactVersion, bool]:
-    url = (task.artifact_url or "").strip()
+                                  automatic_round: int | None = None, selected_url: str | None = None
+                                  ) -> tuple[am.ArtifactVersion, bool]:
+    url = (task.artifact_url or "").strip() if selected_url is None else selected_url
     text = str((manifest or {}).get("text") or "").strip()[:20000]
     kind = ("manual" if (manifest or {}).get("manual") else
             "files" if (manifest or {}).get("files") else
@@ -340,7 +345,7 @@ async def output_manifest(session: AsyncSession, task: models.Task, *,
     elif refs:
         query = query.where(models.Attachment.source_ref.in_(refs))
     rows = list((await session.execute(
-        query.order_by(models.Attachment.created_at, models.Attachment.id)
+        query.order_by(*models.Attachment.chronological_order())
     )).scalars().all())
     if workflow_run_id and not rows:
         fallback = select(models.Attachment).where(
@@ -359,7 +364,7 @@ async def output_manifest(session: AsyncSession, task: models.Task, *,
                     models.Attachment.source_ref.is_(None)),
             )
         rows = list((await session.execute(
-            fallback.order_by(models.Attachment.created_at, models.Attachment.id)
+            fallback.order_by(*models.Attachment.chronological_order())
         )).scalars().all())
     url = (task.artifact_url or "").strip()
     event_refs = set(refs)
@@ -386,13 +391,17 @@ async def ensure_current_output(session: AsyncSession, task: models.Task, *, sou
                                 workflow_run_id: str = "",
                                 source_refs: list[str] | None = None,
                                 text: str = "", who: str = "SoduWork", allow_empty: bool = False,
-                                automatic_round: int | None = None
+                                automatic_round: int | None = None, delivery_selection: dict | None = None,
+                                selecting_account: str = ""
                                 ) -> tuple[am.ArtifactVersion, bool]:
     from . import delivery_validation
     await delivery_validation.recheck_components(session, task.id, source_ref=source_ref)
     manifest = await output_manifest(
         session, task, source_ref=source_ref,
         workflow_run_id=workflow_run_id, source_refs=source_refs)
+    if delivery_selection is not None:
+        from . import review_delivery
+        manifest = review_delivery.apply(task, manifest, delivery_selection, selecting_account)
     text = str(text or "").strip()[:20000]
     if text:
         # A concise assistant answer is a first-class office deliverable.  It is
@@ -417,15 +426,18 @@ async def ensure_current_output(session: AsyncSession, task: models.Task, *, sou
             submission_mode = "auto" if has_declared_output else "manual"
         if (allow_empty or (submission_mode == "manual" and not has_declared_output)) and not manifest.get("problems"):
             from . import delivery_manifest
-            manifest = {
-                "schemaVersion": delivery_manifest.SCHEMA_VERSION,
-                "complete": True,
-                "manual": True,
-                "summary": "本轮没有文件或链接交付物，由负责人按实际结果确认",
-                "files": [], "primary": [], "supporting": [],
-                "evidence": [], "internal": [], "problems": [],
-                "counts": {"primary": 0, "supporting": 0, "evidence": 0, "internal": 0},
-            }
+            if delivery_selection and (manifest["supporting"] or manifest["evidence"]):
+                manifest = {**manifest, "complete": True, "manual": True}
+            else:
+                manifest = {
+                    "schemaVersion": delivery_manifest.SCHEMA_VERSION,
+                    "complete": True,
+                    "manual": True,
+                    "summary": "本轮没有文件或链接交付物，由负责人按实际结果确认",
+                    "files": [], "primary": [], "supporting": [],
+                    "evidence": [], "internal": [], "problems": [],
+                    "counts": {"primary": 0, "supporting": 0, "evidence": 0, "internal": 0},
+                }
         else:
             raise ValueError("这条需求还没有可审阅的产出")
     if not manifest.get("complete"):
@@ -438,11 +450,34 @@ async def ensure_current_output(session: AsyncSession, task: models.Task, *, sou
     # Mixed or unverified provenance remains unscoped; never select the latest dispatch.
     producer = source_ref or delivery_manifest.unique_output_source(manifest)
     return await ensure_output_candidate(session, task, manifest, source_ref=producer, who=who,
+                                         selected_url=manifest.get("url", "") if delivery_selection else None,
                                          automatic_round=automatic_round)
 
 
+async def preview_review_routing(session: AsyncSession, task: models.Task) -> dict:
+    """Read the same policy and delivery provenance used by a submission without creating a gate."""
+    policy = await session.get(am.ApprovalPolicy, POLICY_REVIEW)
+    artifact = await latest_artifact(session, task.id)
+    rules = (policy.rules if policy else {}) or {}
+    result = await approval_routing.preview_assignments(session, task, "review", rules, artifact=artifact)
+    if policy and not policy.enabled:
+        result.update(ok=False, reason="验收策略已停用，请联系管理员启用策略。")
+    return result
+
+
+async def _check_assignment_count(session, task, request):
+    assignments = await approval_routing.ensure_assignments(session, task, request)
+    if len(assignments) >= request.required_count:
+        return
+    if request.action == "review":
+        reason = await approval_routing.review_block_reason(session, task, request.required_count, len(assignments))
+        raise approval_routing.ReviewAssignmentUnavailable(reason)
+    raise ValueError(f"审批职责需要 {request.required_count} 人，但当前只能分配给 {len(assignments)} 人；请调整人员或会签人数")
+
+
 async def ensure_request(session: AsyncSession, task: models.Task, artifact: am.ArtifactVersion,
-                         action: str, environment_id: str = "", context: dict | None = None
+                         action: str, environment_id: str = "", context: dict | None = None,
+                         *, submission_note: str = ""
                          ) -> am.ApprovalRequest:
     existing = (await session.execute(select(am.ApprovalRequest).where(
         am.ApprovalRequest.artifact_version_id == artifact.id,
@@ -453,23 +488,46 @@ async def ensure_request(session: AsyncSession, task: models.Task, artifact: am.
     # withdrawn by an approver on purpose.  Either way a later round needs a fresh,
     # independently auditable request instead of resurrecting the dead one forever.
     if existing is not None and existing.status not in ("cancelled", "revoked"):
-        assignments = await approval_routing.ensure_assignments(session, task, existing)
-        if len(assignments) < existing.required_count:
-            raise ValueError(
-                f"审批职责需要 {existing.required_count} 人，但当前只能分配给 {len(assignments)} 人")
+        if (action == "review" and existing.status == "pending"
+                and await session.scalar(select(approval_routing.unassigned_review(existing.id, task.id)))):
+            # Automatic delivery preserves the candidate even if nobody could receive it.
+            # Retrying this unissued ticket must honor the policy the administrator repaired.
+            policy = await session.get(am.ApprovalPolicy, POLICY_REVIEW)
+            if policy is not None:
+                if not policy.enabled:
+                    raise ValueError("验收策略已停用，请联系管理员启用策略。")
+                existing.policy_snapshot = dict(policy.rules or {})
+                existing.required_count = max(1, int(existing.policy_snapshot.get("required") or 1))
+        if (submission_note and existing.status == "pending"
+                and approval_summaries.auto_context(existing.context or {}, artifact)):
+            summary = approval_summaries.summary_text(submission_note)
+            if summary:
+                existing.context = {**existing.context, "summary": summary}
+        await _check_assignment_count(session, task, existing)
         return existing
     pid = {"baseline": POLICY_BASELINE, "review": POLICY_REVIEW,
            "merge": POLICY_MERGE, "uat": POLICY_UAT,
            "deploy": POLICY_PRODUCTION}.get(action, POLICY_REVIEW)
     if action in ("deploy", "uat") and environment_id:
         env = await session.get(am.Environment, environment_id)
-        pid = str((context or {}).get("approvalPolicyId") or
-                  ((env.approval_policy_id if action == "deploy" else
-                    env.acceptance_policy_id) if env else "") or pid)
-    policy = await session.get(am.ApprovalPolicy, pid)
+        configured_id = (context or {}).get("approvalPolicyId")
+        if not configured_id and env is not None:
+            configured_id = env.approval_policy_id if action == "deploy" else env.acceptance_policy_id
+        pid = str(configured_id or pid)
+        # Older environments can still contain an out-of-scope reference.
+        policy = await approval_policies.for_environment(session, pid, env.org_id if env else None)
+        if configured_id and policy is None:
+            raise ValueError("审批职责不存在或不属于这个环境的组织")
+    else:
+        policy = await session.get(am.ApprovalPolicy, pid)
+    if policy and not policy.enabled:
+        raise ValueError("该审批策略已停用，无需审批")
     rules = dict((policy.rules if policy else {}) or {})
     # Freeze version, criteria and evidence refs when a gate is created.
     from . import gate_contract
+    if context is None and action in ("review", "baseline"):
+        context = {"summary": approval_summaries.summary_text(submission_note)
+                   or approval_summaries.for_artifact(task, artifact)}
     gate_context = await gate_contract.prepare_context(
         session, task, artifact, action, environment_id or "", context)
     row = am.ApprovalRequest(
@@ -479,10 +537,7 @@ async def ensure_request(session: AsyncSession, task: models.Task, artifact: am.
         policy_snapshot=rules, context=gate_context, created_by="system")
     session.add(row)
     await session.flush()
-    assignments = await approval_routing.ensure_assignments(session, task, row)
-    if len(assignments) < row.required_count:
-        raise ValueError(
-            f"审批职责需要 {row.required_count} 人，但当前只能分配给 {len(assignments)} 人；请调整人员或会签人数")
+    await _check_assignment_count(session, task, row)
     task_events.record(session, task.id, "release.approval_requested",
                        {"requestId": row.id, "versionId": artifact.id,
                         "action": action, "environmentId": environment_id or ""}, actor="SoduWork")
@@ -528,9 +583,10 @@ async def can_decide(session: AsyncSession, task: models.Task, request: am.Appro
 
 async def decide(session: AsyncSession, task: models.Task, actor, *, action: str,
                  decision: str, note: str = "", artifact_version_id: str = "",
-                 environment_id: str = "") -> dict:
+                 environment_id: str = "", commit: bool = True, request_id: str = "") -> dict:
     """Decide on the current version. Rejection takes effect immediately; approval requires the
-    configured countersignature count.
+    configured countersignature count. The approval inbox defers the deploy vote's commit
+    so the final vote and its deployment runs are written in one transaction.
     """
     decision = str(decision or "").lower()
     if decision not in ("approve", "reject"):
@@ -539,6 +595,12 @@ async def decide(session: AsyncSession, task: models.Task, actor, *, action: str
     note = str(note or "").strip()
     if decision == "reject" and not note:
         return {"ok": False, "reason": "note"}
+    if action == "deploy" or environment_id:
+        from . import deployments
+        if not await deployments.has_targets(session, task, environment_id=environment_id):
+            return {"ok": False, "reason": "invalid_environment",
+                    "errorCode": "hub.input.release_environment",
+                    "detail": "当前任务在所选环境中没有可用的部署目标，请检查发布链配置"}
     from . import artifact_version_guard
     await artifact_version_guard.lock_task(session, task.id)
     artifact = await session.get(am.ArtifactVersion, artifact_version_id) \
@@ -559,12 +621,19 @@ async def decide(session: AsyncSession, task: models.Task, actor, *, action: str
             detail = str((problems[0] if problems else {}).get("detail") or
                          "当前主成果尚未通过结构校验")
             return {"ok": False, "reason": "invalid_artifact", "detail": detail}
-    req = (await session.execute(select(am.ApprovalRequest).where(
+    query = select(am.ApprovalRequest).where(
         am.ApprovalRequest.artifact_version_id == artifact.id,
         am.ApprovalRequest.action == action,
         am.ApprovalRequest.environment_id == (environment_id or "")
-    ).order_by(am.ApprovalRequest.created_at.desc()).limit(1)
+    ).order_by(am.ApprovalRequest.created_at.desc())
+    if request_id:
+        # SQLite's creation timestamps have one-second resolution. Prefer the
+        # selected request among ties, then independently reject resolved gates.
+        query = query.order_by((am.ApprovalRequest.id == request_id).desc())
+    req = (await session.execute(query.limit(1)
         .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if request_id and (req is None or req.id != request_id):
+        return {"ok": False, "reason": "stale"}
     if req is None:
         req = await ensure_request(session, task, artifact, action, environment_id)
     if req.status != "pending":
@@ -596,7 +665,7 @@ async def decide(session: AsyncSession, task: models.Task, actor, *, action: str
     if decision == "reject":
         req.status = "rejected"
         req.resolved_at = _now()
-        if action in ("baseline", "review", "uat"):
+        if action in ("baseline", "review"):
             artifact.state = "rejected"
         task_events.record(session, task.id, "release.rejected",
                            {"requestId": req.id, "versionId": artifact.id,
@@ -620,6 +689,8 @@ async def decide(session: AsyncSession, task: models.Task, actor, *, action: str
                     continue_existing_merge = True
                 elif artifact.kind == "code":
                     await ensure_request(session, task, artifact, "merge", context={
+                        **{key: req.context[key] for key in ("workflowRunId", "nodeRunId")
+                           if (req.context or {}).get(key)},
                         "summary": f"合并 {artifact.branch} → {artifact.target}",
                         "commit": artifact.commit_sha,
                     })
@@ -635,7 +706,10 @@ async def decide(session: AsyncSession, task: models.Task, actor, *, action: str
             task_events.record(session, task.id, "release.approved",
                                {"requestId": req.id, "versionId": artifact.id,
                                 "action": action, "note": d.note}, actor=d.user_name)
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     delivery = None
     if continue_existing_merge:
         from . import code_delivery
@@ -663,6 +737,12 @@ async def revoke_approval(session: AsyncSession, task: models.Task, actor,
     req = await session.get(am.ApprovalRequest, str(request_id or ""))
     if req is None or req.task_id != task.id:
         return {"ok": False, "reason": "not_found", "error": "审批不存在"}
+    if req.action == "review":
+        # Serialize against a new delivery or review decision, including on SQLite.
+        from . import artifact_version_guard
+        await artifact_version_guard.lock_task(session, task.id)
+        await session.refresh(req)
+        await session.refresh(task)
     if req.status != "approved":
         return {"ok": False, "reason": "status",
                 "error": "只有已批准的审批可以撤回（当前：%s）" % req.status}
@@ -725,13 +805,25 @@ async def revoke_approval(session: AsyncSession, task: models.Task, actor,
                 return {"ok": False, "reason": "irreversible",
                         "error": "发布链已经启动，撤回救不回来；需要下线请走环境回滚"}
 
+    if req.action == "review" and artifact is not None:
+        from . import task_rework, workflow_runs
+        latest = await latest_artifact(session, task.id)
+        if (latest is not None and latest.id == artifact.id and not task.archived_at
+                and task.status != "cancel" and (task.reviewed_at or task.status == "done")
+                and not any(run.state in workflow_runs._ACTIVE_RUN_STATES for run in runs)):
+            if not await task_rework.return_to_rework(session, task, why="验收批准已撤回，待重新验收"):
+                return {"ok": False, "reason": "status", "error": "需求状态已变化，请刷新后再撤回验收"}
+            task.reviewed_at = None
+            task.reviewed_by = None
+            task.reviewed_by_name = ""
+
     # Mark the request revoked while preserving decisions and updating the derived artifact state.
     req.status = "revoked"
     req.resolved_at = _now()
     if artifact is not None:
         rollback_state = {"baseline": "candidate", "review": "candidate",
                           "merge": "reviewed"}.get(req.action)
-        if rollback_state:
+        if rollback_state and not (req.action == "review" and artifact.state == "superseded"):
             artifact.state = rollback_state
     # Revoking review also cancels any automatically created merge request still pending.
     if req.action == "review" and artifact is not None:
@@ -779,16 +871,18 @@ async def revoke_approval(session: AsyncSession, task: models.Task, actor,
             "request": request_api(req, await _decisions(session, req.id))}
 
 
-async def merge_authorization(session: AsyncSession, task_id: str) -> tuple[am.ArtifactVersion | None, bool]:
+async def merge_authorization(session: AsyncSession, task_id: str, *, require_human: bool = False) -> tuple[am.ArtifactVersion | None, bool]:
     artifact = await latest_artifact(session, task_id)
     if artifact is None or artifact.kind != "code":
         return artifact, False
     req = (await session.execute(select(am.ApprovalRequest).where(
-        am.ApprovalRequest.artifact_version_id == artifact.id,
+        am.ApprovalRequest.task_id == task_id, am.ApprovalRequest.artifact_version_id == artifact.id,
         am.ApprovalRequest.action == "merge",
         am.ApprovalRequest.status == "approved").limit(1))).scalar_one_or_none()
     if req is not None:
         return artifact, True
+    if require_human:
+        return artifact, False
     review = dict((artifact.manifest or {}).get("aiReview") or {})
     valid_ai_review = (
         review.get("verdict") == "pass"

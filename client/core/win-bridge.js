@@ -55,8 +55,13 @@
      */
     ['modelProviders'].forEach(k => { delete incoming[k]; });
     const prevSkinId = Store._cfg._lastSkinId;
-    Object.assign(Store._cfg, incoming);
+    const prevShortcuts = JSON.stringify(Store._cfg.shortcutBindings);
+    const prevShortcutVersion = Store._cfg.shortcutBindingsVersion;
+    (global.SoduWorkStoreLifecycle?.mergeCfg || Object.assign)(Store._cfg, incoming);
     const c = Store._cfg;
+    if (prevShortcuts !== JSON.stringify(c.shortcutBindings) || prevShortcutVersion !== c.shortcutBindingsVersion) {
+      global.ShortcutSettings?.reloadBindings?.();
+    }
     if (c.locale) global.SoduWorkI18n?.setLocale(c.locale, { persist: false, broadcast: false });
 
     /* Remove old skin variables and apply new ones; built-in skins without overrides require no changes. */
@@ -228,7 +233,7 @@
 
 
 
-    if (!standalone && global.__deskPanel === 'workspace' && global.WorkspaceHost) {
+    if (!standalone && (global.__deskPanel === 'workspace' || global.__deskPanel === 'preferences') && global.WorkspaceHost) {
       global.WorkspaceHost.open(panel, extra || {});
       return true;
     }
@@ -283,9 +288,10 @@
     if (!routeToWorkWindow('models') && typeof openModelsPanel === 'function') openModelsPanel();
   };
   /* Manage installed CLI runtimes, configuration, and connection tests. */
-  global.openAgentsEntry = function () {
-    if (routeToWorkWindow('agents', { tab: 'runners' })) return true;
-    if (typeof openAgentsPanel === 'function') { openAgentsPanel({ tab: 'runners' }); return true; }
+  global.openAgentsEntry = function (options) {
+    const target = { tab: options?.tab === 'agents' ? 'agents' : 'runners' };
+    if (routeToWorkWindow('agents', target)) return true;
+    if (typeof openAgentsPanel === 'function') { openAgentsPanel(target); return true; }
     return false;
   };
   /* Manage commit identity and push credentials. */
@@ -366,7 +372,7 @@
       if (!(global.soduWorkAPI && soduWorkAPI.reportDeskFlags)) return;
       const c = (typeof Store !== 'undefined' && Store._cfg) || {};
       soduWorkAPI.reportDeskFlags({
-        dock: c.dockVisible === true, pet: c.petVisible === true, tray: c.trayVisible !== false,
+        dock: c.dockVisible === true && c.tasksOn !== false, pet: c.petVisible === true, tray: c.trayVisible !== false,
       });
     } catch (e) { /* Browser previews have no main process or tray. */ }
   }
@@ -377,7 +383,7 @@
       /index\.html|desk\.html/.test(location.pathname)) {
     soduWorkAPI.onDeskFlags((f) => {
       if (typeof Store === 'undefined' || !Store._cfg) return;
-      if ('dock' in f) Store._cfg.dockVisible = !!f.dock;
+      if ('dock' in f) { Store._cfg.dockVisible = !!f.dock; Store._cfg.tasksOn = true; }
       if ('pet' in f) Store._cfg.petVisible = !!f.pet;
       if ('tray' in f) Store._cfg.trayVisible = !!f.tray;
       if (typeof saveCfg === 'function') saveCfg();

@@ -9,6 +9,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
 import httpx
 from fastapi import FastAPI, HTTPException
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import models
@@ -128,15 +129,61 @@ class ScheduleRouterDomainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 404, result.text)
         denied.assert_awaited_once()
 
+    async def test_run_history_reads_preserve_receipts_without_committing(self):
+        async with self.sessions() as session:
+            client = await session.get(models.Client, "device")
+            session.add(models.AiSchedule(id="personal", title="Personal", owner_client_id="device"))
+            await session.flush()
+            for sid in ("own", "personal"):
+                session.add(models.AiScheduleRun(id=sid, schedule_id=sid, owner_client_id="device",
+                                                 task_id="legacy-task", state="running"))
+            await session.commit()
+        self.app.dependency_overrides[current_client] = lambda: client
+        headers = {"Authorization": "Bearer " + sign_token("manager", 1)}
+        commits = []
+        event.listen(self.engine.sync_engine, "commit", commits.append)
+        for path, sid in (("/api/v1/admin/ai-schedules/own/runs", "own"),
+                          ("/api/v1/schedules/personal/runs", "personal")):
+            with self.subTest(path=path):
+                commits.clear()
+                for _ in range(2):
+                    response = await self.http.get(path, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual([(row["id"], row["state"]) for row in response.json()["items"]],
+                                     [(sid, "running")])
+                async with self.sessions() as session:
+                    run = await session.get(models.AiScheduleRun, sid)
+                    self.assertEqual((run.state, run.task_id), ("running", "legacy-task"))
+                self.assertEqual(commits, [])
+
+    async def test_admin_history_limit_matches_the_number_of_returned_runs(self):
+        async with self.sessions() as session:
+            session.add_all([
+                models.AiScheduleRun(id=f"run-{i}", schedule_id="own", state="succeeded")
+                for i in range(201)
+            ])
+            await session.commit()
+        path = "/ai-schedules/own/runs"
+        for params, count in (({}, 20), ({"limit": 1}, 1), ({"limit": 200}, 200)):
+            with self.subTest(params=params):
+                response = await self.request("GET", path, params=params)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(response.json()["items"]), count)
+        for limit in (0, 201):
+            with self.subTest(limit=limit):
+                response = await self.request("GET", path, params={"limit": limit})
+                self.assertEqual(response.status_code, 422, response.text)
+
     async def test_personal_router_order_aliases_and_auth(self):
         names = list(route_names(tasks.router.routes))
-        expected = ["my_schedules", "my_schedule_templates", "automation_conversation_inbox",
-                    "claim_automation_conversation", "acknowledge_automation_conversation",
+        expected = ["my_schedules", "schedule_desktop_targets", "my_schedule_templates", "automation_conversation_inbox",
+                    "automation_installation_clock", "reset_automation_installation", "claim_automation_conversation", "acknowledge_automation_conversation",
                     "preflight_my_schedule", "create_my_schedule", "update_my_schedule",
                     "delete_my_schedule", "my_schedule_runs", "run_my_schedule"]
         start = names.index(expected[0])
-        self.assertEqual(names[start - 1:start + len(expected) + 1],
-                         ["set_my_skills", *expected, "get_tasks"])
+        new_routes = ["read_manual_submission", "submit_manual_schedule"]
+        self.assertEqual(names[start - 1:start + len(expected) + len(new_routes) + 1],
+                         ["set_my_skills", *expected, *new_routes, "get_tasks"])
         for name in expected:
             self.assertIs(getattr(tasks, name), getattr(personal_schedules, name))
         start = names.index("my_models")
@@ -144,13 +191,16 @@ class ScheduleRouterDomainTests(unittest.IsolatedAsyncioTestCase):
                          ["list_ai_agents", "my_models", "put_my_models", "test_my_model", "ai_dispatch_preview"])
         for name in ("my_models", "put_my_models", "test_my_model"):
             self.assertIs(getattr(tasks, name), getattr(personal_models, name))
-        paths = [("GET", "/schedules"), ("GET", "/schedules/templates"),
+        paths = [("GET", "/schedules"), ("GET", "/schedules/desktop-targets"), ("GET", "/schedules/templates"),
                  ("POST", "/automation-conversations/inbox"),
+                 ("POST", "/automation-conversations/reset-installation"),
                  ("POST", "/automation-conversations/run/claim"),
                  ("POST", "/automation-conversations/run/state"),
                  ("POST", "/schedules/preflight"), ("POST", "/schedules"),
                  ("PUT", "/schedules/own"), ("DELETE", "/schedules/own"),
                  ("GET", "/schedules/own/runs"), ("POST", "/schedules/own/run"),
+                 ("GET", "/schedules/own/manual-submissions/key"),
+                 ("POST", "/schedules/own/manual-submissions/key"),
                  ("GET", "/my-models"), ("PUT", "/my-models"), ("POST", "/my-models/test")]
         for method, path in paths:
             response = await self.http.request(method, "/api/v1" + path)

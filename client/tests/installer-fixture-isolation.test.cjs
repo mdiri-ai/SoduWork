@@ -215,12 +215,16 @@ test('upgrade followups reuse the receipt GUID and reject old or production iden
   assert.equal(path.basename(notice.rename[1]), notice.win.executableName + '.exe');
 });
 
-test('every fixture build overrides both file-open namespaces before installer and uninstaller includes', async t => {
+test('every fixture build isolates file and URL registrations before installer and uninstaller includes', async t => {
   const f = await fixture(t), original = f.options.config.nsis.include;
   await f.build(f.options);
   const config = JSON.parse(await fs.readFile(f.invoked().config, 'utf8'));
   const wrapper = await fs.readFile(config.nsis.include, 'utf8');
   assert.equal(path.dirname(config.nsis.include), f.root);
+  assert.ok(wrapper.includes('!define SODUWORK_E2E_UNINSTALL_TRACE "' + path.join(f.root, 'uninstall-trace.txt') + '"'));
+  assert.match(wrapper, /!define SODUWORK_PROTOCOL_KEY "Software\\Classes\\soduwork-e2e-[a-f0-9]{16}"/);
+  assert.match(wrapper, /!define SODUWORK_PREVIOUS_INSTALL_GUID "SoduWork\.E2E\.Previous\.[a-f0-9]{16}"/);
+  assert.doesNotMatch(wrapper, /SODUWORK_UNINSTALL_NODE/);
   assert.match(wrapper, /^!define SODUWORK_FILE_VERB "Software\\Classes\\\*\\shell\\SoduWork\.E2E\.[a-f0-9]{16}"\n/);
   assert.match(wrapper, /!define SODUWORK_OPEN_APP "Software\\Classes\\Applications\\SoduWork\.E2E\.[a-f0-9]{16}\.exe"\n!include /);
   assert.ok(wrapper.includes(original)); assert.equal(f.options.config.nsis.include, original);
@@ -244,6 +248,8 @@ test('real NSIS resolves isolated definitions when production file-open macros a
     '!include "' + hook + '"',
     '!if "${SODUWORK_FILE_VERB}" == "Software\\Classes\\*\\shell\\SoduWork.Open"',
     '!error "Production file verb leaked into fixture"', '!endif',
+    '!if "${SODUWORK_PROTOCOL_KEY}" == "Software\\Classes\\soduwork"',
+    '!error "Production URL protocol leaked into fixture"', '!endif',
     '!if "${SODUWORK_OPEN_APP}" == "Software\\Classes\\Applications\\SoduWork.exe"',
     '!error "Production application registration leaked into fixture"', '!endif', '',
   ].join('\n'));
@@ -288,6 +294,7 @@ test('real NSIS compiles the unique prepackaged launcher and legacy gap only tar
   await fs.mkdir(path.join(f.root, 'build'));
   await fs.copyFile(path.resolve(__dirname, '../build/launcher.nsi'), path.join(f.root, 'build/launcher.nsi'));
   await fs.copyFile(path.resolve(__dirname, '../build/launcher-progress.nsh'), path.join(f.root, 'build/launcher-progress.nsh'));
+  await fs.copyFile(path.resolve(__dirname, '../build/install-context.nsh'), path.join(f.root, 'build/install-context.nsh'));
   await fs.copyFile(path.resolve(__dirname, '../icon.ico'), path.join(f.root, 'icon.ico'));
   await f.prepareFixtureLauncher(f.root, { guid, ...names });
   assert.ok((await fs.stat(path.join(f.root, '.runtime/installer/SoduWorkLauncher.exe'))).size > 0);

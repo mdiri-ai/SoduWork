@@ -42,7 +42,7 @@ function fixture(cwd = 'C:/project', codeMirror = true) {
   }
   window.ChatOutputLinks.readPreview = file => new Promise(resolve => reads.push({ file, resolve }));
   const wb = window.ChatWorkbench; wb.bind(root, () => ({ ref, cwd }));
-  return { wb, window, reads, shows, editors, save, scroller, root, body, get textarea() { return textarea; },
+  return { wb, window, reads, shows, editors, save, scroller, root, body, sandbox, get textarea() { return textarea; },
     tabs: () => [...tabs.innerHTML.matchAll(/role="tab" data-wb-tab="([^"]+)"/g)].map(match => match[1]),
     render: (snapshot, files) => wb.render(root, snapshot, files),
     setRef: next => { ref = next; },
@@ -61,6 +61,229 @@ const journal = (name = 'report.md', cwd = 'C:/project', at = 1200) => ({
 });
 const artifact = (relative = 'report.md', extra = {}) => ({ artifactId: 'published-' + relative, relative,
   name: relative.split('/').pop(), size: 20, at: 1200, primary: true, changedInTurn: true, ...extra });
+
+const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>原图</text></svg>';
+const hash = text => require('node:crypto').createHash('sha256').update(text).digest('hex');
+const binary = text => ({ ok: true, size: Buffer.byteLength(text), data: Buffer.from(text).toString('base64') });
+
+async function referenceFixture(extra = {}, name = 'diagram.SVG', originalBytes = svg) {
+  const f = fixture(), calls = [], notices = [];
+  const file = artifact(name, { size: Buffer.byteLength(originalBytes), ...extra });
+  const input = { value: 'Existing', dispatchEvent() {}, focus() {} };
+  const panel = name => fs.readFileSync(path.join(__dirname, '../components/panels', name + '.js'), 'utf8');
+  const ctx = {};
+  Object.assign(f.sandbox, { File, Blob, TextDecoder, atob, Event });
+  Object.assign(f.window, { CustomEvent, crypto: { subtle: {
+    digest: async (_, data) => require('node:crypto').createHash('sha256').update(data).digest(),
+  } }, petSay: message => notices.push(message) });
+  vm.runInContext(panel('conversation-attachments'), f.sandbox);
+  const picker = ctx._messageAttachments = f.window.ConversationAttachments.create({});
+  const original = f.root.querySelector;
+  f.root.querySelector = selector => selector === '#nchatInput' ? input : original(selector);
+  const listeners = new Map();
+  f.root.addEventListener = (name, callback) => listeners.set(name, callback);
+  f.root.dispatchEvent = event => listeners.get(event.type)?.(event);
+  vm.runInContext(panel('chat-composer-bindings'), f.sandbox);
+  f.window.ChatComposerBindings.create(ctx)._bindWorkbenchReference(f.root);
+  const api = f.window.soduWorkAPI.conversationSession;
+  api.readOutputBinary = async (ref, target) => { calls.push([ref, target]); return binary(svg); };
+  f.render({}, [file]);
+  f.wb.openOutput(file.artifactId);
+  await f.flush();
+  f.reads.at(-1)?.resolve({ ok: true, data: 'cG5n', mimeType: 'image/png', sourceSha256: hash(originalBytes) });
+  await f.flush();
+  const reference = async () => { f.click('data-wb-reference'); await f.flush(); };
+  return { ...f, picker, input, calls, file, notices, api, reference, ctx };
+}
+
+test('an SVG reference adds original bytes to the existing composer with the current artifact ID', async () => {
+  const f = await referenceFixture();
+  await f.reference();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls)), [['chat-a', { artifactId: f.file.artifactId }]]);
+  assert.match(f.input.value, /^Existing\n请查看工作区文件「diagram.SVG」：diagram.SVG$/);
+  const [ref] = await f.picker.refs({});
+  assert.equal(ref.type, 'image/svg+xml');
+  assert.equal(Buffer.from(ref.data).toString(), svg);
+  await f.reference();
+  assert.equal(f.picker.files().length, 1);
+  assert.equal(f.input.value.split('\n').length, 2);
+  f.picker.clear();
+  const plain = await referenceFixture({}, 'notes.md');
+  await plain.reference();
+  assert.equal(plain.calls.length, 0);
+  assert.equal(plain.picker.has(), false);
+  assert.match(plain.input.value, /请查看工作区文件「notes.md」/);
+});
+
+test('a remote SVG refreshes the authorized task ticket and sends bytes without exposing the ticket', async () => {
+  const f = await referenceFixture({ taskId: 'task', attachmentId: 'remote', artifactId: 'task-output:task:remote' });
+  const url = '/api/v1/attachments/remote?ticket=fresh';
+  f.window.SoduWorkAPI = { listAttachments: async id => {
+    f.calls.push(id);
+    return [{ id: 'remote', role: 'output', filename: f.file.name, url, sha256: hash(svg) }];
+  }, attachmentUrl: row => 'https://hub.invalid' + row.url };
+  f.window.soduWorkAPI.readAttachmentBinary = async payload => { f.calls.push(payload.url); return binary(svg); };
+  await f.reference();
+  assert.deepEqual(f.calls, ['task', 'https://hub.invalid' + url]);
+  assert.doesNotMatch(f.input.value, /ticket|hub\.invalid/);
+  assert.equal(Buffer.from((await f.picker.refs({}))[0].data).toString(), svg);
+  f.picker.clear();
+});
+
+test('verified archived SVG references use only a complete authorized read and reject a partial snapshot', async () => {
+  const bytes = Buffer.from('\ufeff' + svg, 'utf16le');
+  const f = await referenceFixture({ archivedReadOnly: true, versionId: 'v1', versionHash: hash(bytes) }, 'diagram.svg', bytes);
+  let tooBig = false;
+  f.api.artifactAction = async (...args) => { f.calls.push(args); return { ...binary(bytes), tooBig }; };
+  await f.reference();
+  assert.deepEqual(f.calls, [['chat-a', f.file.artifactId, 'svg-source']]);
+  assert.deepEqual(Buffer.from((await f.picker.refs({}))[0].data), bytes);
+  assert.equal((await f.picker.analysis())[0].text, svg);
+  f.picker.clear();
+  tooBig = true;
+  await f.reference();
+  assert.equal(f.picker.has(), false);
+  assert.match(f.notices.at(-1), /无法读取/);
+});
+
+test('SVG references reject same-size replacements and ignore delayed responses after a conversation switch', async () => {
+  const f = await referenceFixture();
+  f.api.readOutputBinary = async () => binary(svg.replace('原图', '新图'));
+  await f.reference();
+  assert.match(f.notices.at(-1), /已变化/);
+  assert.equal(f.picker.has(), false);
+  const delayed = Promise.withResolvers();
+  f.api.readOutputBinary = () => delayed.promise;
+  await f.reference();
+  f.setRef('chat-b');
+  delayed.resolve(binary(svg));
+  await f.flush();
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.picker.has(), false);
+  assert.equal(f.input.value, 'Existing');
+});
+
+test('a file-list SVG reference rechecks the already previewed revision', async () => {
+  const f = await referenceFixture();
+  f.api.readOutputBinary = async () => binary(svg.replace('原图', '新图'));
+  f.click('data-wb-reference-file', { wbReferenceFile: f.file.artifactId });
+  await f.flush();
+  assert.equal(f.picker.has(), false);
+  assert.match(f.notices.at(-1), /已变化/);
+});
+
+test('a list reference requires the original Hub output, current account and an attachment-capable composer', async () => {
+  const f = await referenceFixture({ taskId: 'task', attachmentId: 'remote', artifactId: 'task-output:task:remote' });
+  const request = Promise.withResolvers();
+  let account = 'owner', rows = [];
+  f.window.SoduWorkAPI = { taskStorageKey: () => account, listAttachments: () => rows,
+    attachmentUrl: row => 'https://hub.invalid' + row.url };
+  f.window.soduWorkAPI.readAttachmentBinary = async () => { f.calls.push('read'); return binary(svg); };
+  const click = async () => {
+    f.click('data-wb-reference-file', { wbReferenceFile: f.file.artifactId });
+    await f.flush();
+  };
+  await click();
+  assert.match(f.notices.at(-1), /无法读取/);
+  rows = request.promise;
+  await click();
+  account = 'other';
+  const authorized = [{ id: 'remote', filename: f.file.name, role: 'output', url: '/attachments/remote?ticket=fresh' }];
+  request.resolve(authorized);
+  await f.flush();
+  assert.equal(f.calls.length, 0);
+  account = 'owner';
+  rows = authorized;
+  f.window.ChatStatus = { canSendHistoryDraft: () => true };
+  await click();
+  assert.match(f.notices.at(-1), /不支持引用附件/);
+  assert.equal(f.picker.has(), false);
+  assert.equal(f.input.value, 'Existing');
+  f.window.ChatStatus.canSendHistoryDraft = () => false;
+  await click();
+  assert.equal(Buffer.from((await f.picker.refs({}))[0].data).toString(), svg);
+  f.picker.clear();
+});
+
+test('a Markdown code delivery keeps its two source modes and preserves the same draft across copy and save', async () => {
+  const f = fixture(), snapshot = journal(), file = artifact('report.md', { primary: false });
+  Object.assign(snapshot.fileChanges.files[0], { action: 'modified', before: { text: 'Earlier draft' } });
+  const writes = [], copied = [];
+  f.window.navigator = { clipboard: { writeText: async text => copied.push(text) } };
+  f.window.soduWorkAPI.conversationSession.writeOutput = async (ref, target, text) => {
+    writes.push([ref, target, text]); return { ok: true };
+  };
+  f.render(snapshot, [file]); f.wb.openOutput(file.artifactId); await f.flush();
+  const setView = async view => { f.click('data-wb-code-view', { wbCodeView: view }); await f.flush(); };
+  assert.match(f.body.innerHTML, /data-wb-code-view="diff" aria-pressed="true"/);
+  assert.match(f.body.innerHTML, /ncw-diff-surface/);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-view="preview"/);
+  assert.equal(f.reads.length, 0, 'the change journal already contains the source');
+  await setView('code');
+  const draft = '# Unsaved\n\n**Revision**';
+  f.editors.at(-1).edit(draft);
+  await setView('diff'); await setView('code');
+  assert.equal(f.editors.at(-1).getValue(), draft);
+  f.click('data-wb-code-copy'); await f.flush();
+  assert.deepEqual(copied, [draft]);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-save disabled/);
+  f.click('data-wb-code-save'); await f.flush();
+  assert.deepEqual(writes, [['chat-a', 'report.md', draft]]);
+  await setView('code');
+  assert.equal(f.editors.at(-1).getValue(), draft, 'the stale journal cannot replace the saved revision');
+  assert.match(f.body.innerHTML, /data-wb-code-save disabled/);
+  f.render({ messages: [], tools: [] }, [{ ...file, size: 80 }]); await f.flush();
+  assert.equal(f.reads.at(-1).file.artifactId, file.artifactId);
+  f.reads.at(-1).resolve({ ok: true, text: '# Updated on disk' }); await f.flush();
+  assert.equal(f.editors.at(-1).getValue(), '# Updated on disk');
+});
+
+test('created Markdown opens in source while ordinary code and read snapshots keep their original tools', async () => {
+  const f = fixture(), name = 'guide.md', file = artifact(name, { primary: false });
+  f.render(journal(name), [file]); f.wb.openOutput(file.artifactId); await f.flush();
+  assert.match(f.body.innerHTML, /data-wb-code-view="code" aria-pressed="true"/);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-view="preview"/);
+  assert.equal(f.editors.at(-1).getValue(), '# Original');
+  const script = artifact('app.js', { primary: false });
+  f.render(journal('app.js'), [script]); f.wb.openOutput(script.artifactId); await f.flush();
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-view="preview"/);
+  f.wb.openPath(name, { readSnapshot: { id: 'transcript-read', text: '# Snapshot' } }); await f.flush();
+  assert.match(f.body.innerHTML, /data-read-snapshot/);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-view|data-wb-code-save/);
+});
+
+test('a truncated Markdown journal loads the file and keeps a partial file preview read-only', async () => {
+  const f = fixture('C:/project', false), snapshot = journal(), file = artifact('report.md', { primary: false });
+  Object.assign(snapshot.fileChanges.files[0].after, { text: 'Journal prefix', textTruncated: true });
+  f.render(snapshot, [file]); f.wb.openOutput(file.artifactId); await f.flush();
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.reads[0].file.artifactId, file.artifactId);
+  f.reads[0].resolve({ ok: true, text: '# Actual file prefix', tooBig: true }); await f.flush();
+  assert.equal(f.textarea.value, '# Actual file prefix');
+  assert.equal(f.textarea.readOnly, true);
+  assert.match(f.body.innerHTML, /ncw-truncated/);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-save(?![^>]*hidden)|data-wb-code-view="preview"/);
+});
+
+test('a delayed Markdown save preserves later edits and leaves another conversation untouched', async () => {
+  const f = fixture(), file = artifact('report.md', { primary: false }), writes = [], notices = [];
+  f.window.soduWorkAPI.conversationSession.writeOutput = (ref, target, text) =>
+    new Promise((resolve, reject) => writes.push({ ref, target, text, resolve, reject }));
+  f.window.petSay = notice => notices.push(notice);
+  f.render(journal(), [file]); f.wb.openOutput(file.artifactId); await f.flush();
+  f.editors.at(-1).edit('First draft'); f.click('data-wb-code-save');
+  f.editors.at(-1).edit('Next draft');
+  f.click('data-wb-code-view', { wbCodeView: 'diff' }); await f.flush();
+  f.click('data-wb-code-view', { wbCodeView: 'code' }); await f.flush();
+  assert.equal(f.editors.at(-1).getValue(), 'Next draft');
+  f.click('data-wb-code-save');
+  assert.equal(writes.length, 1, 'switching modes cannot submit a concurrent save');
+  writes[0].resolve({ ok: true }); await f.flush();
+  assert.equal(f.save.disabled, false, 'a newer draft still needs saving');
+  f.click('data-wb-code-save'); assert.equal(writes[1].text, 'Next draft');
+  f.setRef('other-session'); writes[1].reject(Error('Previous save failed')); await f.flush();
+  assert.deepEqual(notices, ['文件已保存']);
+});
 
 test('journal then published artifact keeps one tab; two turns produce two tabs', () => {
   const f = fixture(), first = journal(); f.render(first, []); const original = f.tabs();
@@ -212,4 +435,49 @@ test('an obsolete indexed identity for the same unique workspace path reuses the
   assert.deepEqual(f.tabs(), first);
   f.wb.openOutput('current-index-id'); await f.flush();
   assert.deepEqual(f.tabs(), first);
+});
+
+test('a retained website uses its journal revision even after the original workspace moves', async () => {
+  const old = '/Users/fixture/Library/Application Support/SoduWork/temp/old';
+  const name = 'site/index.html', hash = 'a'.repeat(64), turn = 'submission-a';
+  const { limitSnapshot } = require('../main/pi-session/snapshot-window');
+  const transcript = journal(name, old);
+  transcript.messages.unshift({ role: 'user' }, { role: 'assistant' }, { role: 'user' }, { role: 'assistant' });
+  transcript.messages.push({ role: 'assistant', done: true, blocks: [{ kind: 'text', text: 'Created the site.' }] });
+  transcript.tools[0].after = 4;
+  Object.assign(transcript.fileChanges, { turnId: turn, userMessageIndex: 4 });
+  Object.assign(transcript.fileChanges.files[0].after, { path: name, hash });
+  const snapshot = { ...limitSnapshot(transcript, { messageLimit: 2 }), localReplica: true };
+  assert.deepEqual(snapshot.history.messageIndices, [4, 5]);
+  for (const mode of ['turn', 'native-index', 'legacy-hash', 'wrong-turn', 'wrong-path', 'wrong-hash', 'ambiguous']) {
+    const f = fixture('/new-workspace');
+    f.wb.restoreConversation(snapshot, false);
+    f.render(snapshot, []);
+    assert.equal(f.wb.openOutput(old + '/' + name), true);
+    await f.flush();
+    const tabs = f.tabs();
+    assert.deepEqual(f.shows, [], 'passive history never opens the journal path as a local file');
+    const archived = artifact(mode === 'wrong-path' ? 'other/index.html' : name, { artifactId: 'v1', versionId: 'v1',
+      archivedReadOnly: true, kind: 'website', turnId: turn, userMessageIndex: 4 });
+    if (mode === 'native-index') archived.turnId = 'pi-history:restored:4';
+    if (mode === 'wrong-turn') archived.turnId = 'different-submission';
+    if (mode.endsWith('hash')) Object.assign(archived, { turnId: 'pi-archive:legacy', userMessageIndex: undefined,
+      versionHash: mode === 'legacy-hash' ? hash : 'b'.repeat(64) });
+    const files = [archived, artifact(name, { artifactId: 'current-working-copy' })];
+    if (mode === 'ambiguous') files.push({ ...archived, artifactId: 'v2', versionId: 'v2' });
+    f.render(snapshot, files); await f.flush();
+    assert.deepEqual(f.tabs(), tabs, mode);
+    const supported = ['turn', 'native-index', 'legacy-hash'].includes(mode);
+    assert.equal(f.shows.at(-1)?.artifactId, supported ? 'v1' : undefined, mode);
+    f.click('data-wb-tab-close', { wbTabClose: tabs[0] });
+    const followUp = limitSnapshot({ ...transcript, messages: [...transcript.messages,
+      { role: 'user', at: 2000, text: 'Explain the site' }] }, { messageLimit: 3 });
+    f.render(followUp, files); await f.flush();
+    assert.equal(f.wb.state().open, false, 'a new user turn cannot reopen the old journal automatically');
+    assert.equal(f.wb.openOutput(old + '/' + name), supported, 'only the verified historical link can reopen: ' + mode);
+    if (supported) {
+      await f.flush();
+      assert.equal(f.shows.at(-1)?.artifactId, 'v1');
+    }
+  }
 });

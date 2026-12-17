@@ -3,6 +3,27 @@
  * cli_account_auth.py, codex_runtime_home.py) and the client panel compose. */
 (function (global) {
   const messages = {
+    "节点健康与接单状态": "Node health and availability",
+    "定位执行机": "Find machine",
+    "检测连接": "Test connection",
+    "暂不接单": "Not accepting work",
+    "重命名执行机": "Rename machine",
+    "执行机名称": "Machine name",
+    "同步用于本机及其 Agent，留空恢复默认名称。": "Used for this machine and its Agents. Leave blank to restore the default name.",
+    "排队": "Queued",
+    "已检测到 DeepSeek Harness App。安装 dsh-acp 适配器后即可配置执行。": "DeepSeek Harness App detected. Install the dsh-acp adapter to configure it for tasks.",
+    "缺少适配器": "Adapter missing",
+    "安装适配器": "Install adapter",
+    "未找到命令行适配器 dsh-acp。": "The dsh-acp command-line adapter was not found.",
+    "如果你已安装 DeepSeek Harness App，还需安装命令行适配器，SoduWork 才能调用它。": "If you already have the DeepSeek Harness App, install the command-line adapter so SoduWork can run DeepSeek Harness.",
+    "无法确认 DeepSeek Harness 所选 Node 的平台和架构": "Unable to verify the platform and architecture of the Node runtime selected for DeepSeek Harness.",
+    "无法确认 DeepSeek Harness 所选 Node 的 Linux libc": "Unable to verify the Linux libc of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时清单不完整：无法确认 DeepSeek Harness 所选 Node 的平台和架构": "The DeepSeek Harness runtime manifest is incomplete: Unable to verify the platform and architecture of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时清单不完整：无法确认 DeepSeek Harness 所选 Node 的 Linux libc": "The DeepSeek Harness runtime manifest is incomplete: Unable to verify the Linux libc of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时准备失败：无法确认 DeepSeek Harness 所选 Node 的平台和架构": "DeepSeek Harness runtime preparation failed: Unable to verify the platform and architecture of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时准备失败：无法确认 DeepSeek Harness 所选 Node 的 Linux libc": "DeepSeek Harness runtime preparation failed: Unable to verify the Linux libc of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时准备失败：DeepSeek Harness 运行时清单不完整：无法确认 DeepSeek Harness 所选 Node 的平台和架构": "DeepSeek Harness runtime preparation failed. The runtime manifest is incomplete: Unable to verify the platform and architecture of the Node runtime selected for DeepSeek Harness.",
+    "DeepSeek Harness 运行时准备失败：DeepSeek Harness 运行时清单不完整：无法确认 DeepSeek Harness 所选 Node 的 Linux libc": "DeepSeek Harness runtime preparation failed. The runtime manifest is incomplete: Unable to verify the Linux libc of the Node runtime selected for DeepSeek Harness.",
     /* ---- job headers & generic job lines ---- */
     "正在修复安装": "Repairing installation",
     "修复未完成": "Repair incomplete",
@@ -101,6 +122,7 @@
     "请在 Agent 管理的 DeepSeek Harness 卡片上点「修复安装」。": "Click \"Repair installation\" on the DeepSeek Harness card in Agent Management.",
     "DeepSeek Harness 运行时清单不完整：": "The DeepSeek Harness runtime manifest is incomplete: ",
     "DeepSeek Harness 的 Windows 原生组件不完整（缺少 {value1}）。": "The Windows native components of DeepSeek Harness are incomplete (missing {value1}).",
+    "DeepSeek Harness 的当前平台原生组件不完整（缺少或损坏 {value1}）。": "The native components of DeepSeek Harness for this platform are incomplete (missing or damaged {value1}).",
     "DeepSeek Harness 存储兼容组件缺失，请更新 SoduWork": "The DeepSeek Harness storage compatibility component is missing; update SoduWork",
     "DeepSeek Harness 收到无效权限模式": "DeepSeek Harness received an invalid permission mode",
     "DeepSeek Harness 运行时临时目录必须与工作目录隔离，请调整工作目录或 Runner 数据目录": "The DeepSeek Harness runtime temp directory must be separate from the working directory; adjust the working directory or the Runner data directory",
@@ -192,7 +214,6 @@
     /* (没有这个 agent / 这个不用配 / 还没有能用的模型——… / 配好了 are above.) */
     /* ---- client panel extras ---- */
     "重装": "Reinstall",
-    "后端没给作业号": "The server did not return a job id",
     "用的模型：{value1}（走我自己的额度）": "Model in use: {value1} (on my own quota)",
     "用的模型：{value1}（走公司那把）": "Model in use: {value1} (on the company key)",
     "用的模型：{value1}": "Model in use: {value1}",
@@ -212,6 +233,7 @@
     "不用配。SoduWork 在派活那一刻把模型配置塞进它的环境变量里，不落文件——写成文件会被这台机器的透明加密弄成密文，它自己就读不了了。": "Nothing to configure. SoduWork injects the model configuration into its environment variables at dispatch time instead of writing a file — a file would be turned into ciphertext by this machine's transparent encryption and become unreadable to it.",
     "这是个人账号版。需要使用企业模型时，请安装旁边的 Codex Harness；企业网关需支持 OpenAI Responses 接口。": "This is the personal-account edition. For enterprise models, install the Codex Harness next to it; the enterprise gateway must support the OpenAI Responses interface.",
     "它自己管登录。没登录过的话，去执行机上跑一次 codex login 按提示登录（或给它环境变量 OPENAI_API_KEY）。个人登录与企业 Codex Harness 完全隔离。": "It manages its own sign-in. If you have never signed in, run codex login once on the machine and follow the prompts (or set the OPENAI_API_KEY environment variable). The personal sign-in is fully isolated from the enterprise Codex Harness.",
+    "请点击「连接 Codex」复用执行机上的个人登录，或使用独立授权。连接后点击「测一下」验证实际执行。": "Click “Connect Codex” to reuse the personal sign-in on the execution machine or authorize a separate account. Then click “Test” to verify execution.",
     "Apache-2.0 开源编码 Agent；通过 ACP 接入，支持OpenAI 兼容模型。": "Apache-2.0 open-source coding agent; connects over ACP and supports OpenAI-compatible models.",
     "SoduWork 每次派活时通过环境变量注入模型配置和密钥，明文不落盘。": "Each dispatch, SoduWork injects the model configuration and key through environment variables — no plaintext on disk.",
     "MIT 开源的 DeepSeek 官方 Agent 框架（dsh）；通过 ACP 接入，支持OpenAI 兼容模型或个人 DeepSeek Key。": "MIT-licensed official DeepSeek agent framework (dsh); connects over ACP and supports OpenAI-compatible models or a personal DeepSeek key."

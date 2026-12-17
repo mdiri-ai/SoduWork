@@ -4,18 +4,19 @@ from __future__ import annotations
 import re
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
 from .model_reference_privacy import is_local_model_reference
 from .schedule_repo_scope import resolve_repo
-from .schedule_timing import validate as validate_timing
 from .schedule_run_contracts import (
-    clean_plugin_inputs, clean_required_capabilities,
+    clean_plugin_inputs,
+    clean_required_capabilities,
     normalize_personal_plugin_snapshot,
     schedule_model_source,
 )
-
+from .schedule_timing import validate as validate_timing
 
 # A schedule declares business capabilities, never a concrete automation library.
 # The Runner passport decides whether one machine can actually accept the work.
@@ -45,13 +46,119 @@ def required_skill_names(raw) -> list[str]:
             if key in CAPABILITY_SKILLS]
 
 
+async def validate_desktop_binding(session, source, pinned, runner_id):
+    """Recheck the account and exact Runner enrollment, also when the PC is offline."""
+    from sqlalchemy import select
+
+    from ..api.desktop_capabilities import is_desktop
+    from ..automation_models import RunnerNode
+    row = (await session.execute(select(models.Client, RunnerNode).join(RunnerNode,
+        RunnerNode.client_id == models.Client.id).where(models.Client.id == pinned,
+        RunnerNode.id == runner_id).execution_options(populate_existing=True))).first()
+    if (source is None or not source.user_ref or source.auth_state != "active" or not row or
+            row.Client.auth_state != "active" or row.Client.user_ref != source.user_ref or
+            not is_desktop(row.Client) or row.RunnerNode.auth_state == "revoked" or
+            row.RunnerNode.management_state in {"retired", "pending_setup", "disabled"} or
+            row.RunnerNode.owner_user_id and row.RunnerNode.owner_user_id != source.user_ref):
+        raise ValueError("目标电脑不再属于当前账号或授权已变更，请重新选择")
+    from . import runner_hub
+    live = runner_hub.get(runner_id)
+    if live and (str(live.client_id or "") != pinned
+                 or str(live.owner_user_id or "") != str(row.RunnerNode.owner_user_id or "")):
+        raise ValueError("所选执行机绑定的电脑已变化，请重新选择")
+
+
+async def validate_device_runner(session, s, client=None):
+    """Authorize explicit selections against the enrollment even while the Runner is offline."""
+    pinned = str(getattr(s, "target_desktop_id", "") or "")
+    if pinned:
+        parts = str(s.assignee_id or "").split(":", 2)
+        if len(parts) != 3 or parts[0] != "runner" or not parts[2]:
+            raise ValueError("请选择目标电脑上的执行底座")
+        source = client or await session.get(models.Client, s.owner_client_id)
+        await validate_desktop_binding(session, source, pinned, parts[1])
+        return
+    if not getattr(s, "device_bound_runner", False):
+        return
+    aid = str(s.assignee_id or "")
+    if aid.startswith("local:") and aid[6:]:
+        return
+    if client is None:
+        client = await session.get(models.Client, s.owner_client_id)
+    from . import conversation_handoffs, runner_hub
+    from .runner_inventory_scope import scope_for
+    parts = aid.split(":", 2)
+    if not client or len(parts) != 3 or parts[0] != "runner" or not parts[2]:
+        raise ValueError("请选择当前设备可用的执行底座")
+    rid = parts[1]
+    live = runner_hub.get(rid)
+    if ((live is not None and not scope_for(client, live)) or
+            rid not in await conversation_handoffs.device_execution_runner_ids(session, client)):
+        raise ValueError("所选执行机不属于当前设备，请在原设备操作或重新选择")
+
+
+async def resolve_desktop_runner(session, client, client_id, runner_id):
+    from ..api import desktop_capabilities
+    from ..automation_models import RunnerNode
+    from .runner_access_policy import denial
+    target, runner = await desktop_capabilities.resolve(session, client, client_id)
+    if runner.id != runner_id:
+        raise HTTPException(409, "所选电脑的执行机已变更，请重新选择")
+    node = await session.get(RunnerNode, runner.id, populate_existing=True)
+    reason = denial(node, runner, "job.dispatch")
+    if reason:
+        raise HTTPException(409, reason)
+    return target
+
+
+def mobile_origin(client):
+    platform = str(getattr(client, "platform", "") or "").lower().split("/", 1)[0]
+    return (platform in {"ios", "android", "mobile", "harmony", "harmonyos"}
+            or platform == "web" and str(client.id or "").startswith("mobile-"))
+
+
+def pin_mobile_selection(schedule, client):
+    """Mobile editors send the selected Runner ID without a desktop ID."""
+    if schedule.target_desktop_id or not mobile_origin(client):
+        return
+    from . import runner_hub
+    parts = str(schedule.assignee_id or "").split(":", 2)
+    if len(parts) == 3 and parts[0] == "runner":
+        runner = runner_hub.get(parts[1])
+        if runner and runner.client_id and runner.client_id != client.id:
+            schedule.target_desktop_id = runner.client_id
+
+
+class DesktopUnavailable(HTTPException):
+    """The selected computer cannot accept a new automation."""
+
+
+async def desktop_target(session, client, runner, agent, required):
+    from . import runner_hub
+    from .schedule_device_liveness import device_available
+    target = await resolve_desktop_runner(session, client, runner.client_id, runner.id)
+    if not device_available(target):
+        raise DesktopUnavailable(409, "所选电脑离线，请重新连接原电脑")
+    if not runner.ready or not runner.inventory_ready or runner.dispatch_mode != "accepting":
+        raise DesktopUnavailable(409, "所选电脑尚未准备好执行自动化")
+    if not any(row.get("key") == agent and row.get("auth") != "unauthed" for row in runner.agents):
+        raise DesktopUnavailable(409, "所选电脑缺少指定底座或尚未完成底座登录")
+    verdict = runner_hub.capability_verdict(runner, required)
+    if not verdict.get("ok"):
+        raise HTTPException(409, _capability_remediation(runner, verdict)[1])
+    return target
+
+
 def device_model_target_error(s) -> str:
-    """Reject a device-owned model when the selected Runner is not this desktop."""
+    """Reject interactive-only runtimes and cross-device local model routes."""
+    from ..agent_catalog import DISPATCH_AGENTS as AGENTS
+    from ..agent_catalog import LOCAL_DIALOGUE_ONLY
+    assignee = str(getattr(s, "assignee_id", "") or "").strip()
+    if assignee.lower().split(":")[-1] in LOCAL_DIALOGUE_ONLY:
+        return "所选底座仅支持本机对话，不能配置自动化任务。"
     if schedule_model_source(s) != "device":
         return ""
-    assignee = str(getattr(s, "assignee_id", "") or "").strip()
     runtime = assignee.replace("local:", "", 1) if assignee.startswith("local:") else ""
-    from ..agent_catalog import AGENTS
     if runtime and AGENTS.get(runtime, {}).get("modelMode") == "managed":
         return ""
     match = re.fullmatch(r"runner:([^:]+):([a-z][a-z0-9-]{0,39})", assignee)
@@ -100,7 +207,9 @@ def capability_save_blocker(s) -> str:
     if not required:
         return ""
     from . import runner_hub
-    runner = runner_hub.for_client(str(getattr(s, "owner_client_id", "") or ""))
+    parts = str(getattr(s, "assignee_id", "") or "").split(":", 2)
+    runner = (runner_hub.get(parts[1]) if len(parts) == 3 and parts[0] == "runner" else
+              runner_hub.for_client(str(getattr(s, "owner_client_id", "") or "")))
     if runner is None:
         return ""
     verdict = runner_hub.capability_verdict(runner, required)
@@ -108,6 +217,24 @@ def capability_save_blocker(s) -> str:
         return ""
     _remedy, message = _capability_remediation(runner, verdict)
     return message
+
+
+async def _check_owner_client_org(session, s, org_ids):
+    """Ensure the owner client belongs to the authorized org scope."""
+    if org_ids is None:
+        return  # super admin or no scope restriction
+    client_id = str(getattr(s, "owner_client_id", "") or "")
+    if not client_id:
+        return
+    client = await session.get(models.Client, client_id)
+    if client is None:
+        raise ValueError("请先选择任务归属的 SoduWork")
+    # Resolve org through the client's user_ref
+    user_ref = str(getattr(client, "user_ref", "") or "")
+    if user_ref:
+        user = await session.get(models.User, user_ref)
+        if user and user.org_id and user.org_id not in org_ids:
+            raise ValueError("该 SoduWork 不在你的组织管辖范围内")
 
 
 async def validate_direct_execution(session: AsyncSession, s):
@@ -128,7 +255,7 @@ async def validate_direct_execution(session: AsyncSession, s):
 
 def _owner_desktop_model_selection(s, client) -> bool:
     """Only the original desktop may resolve a missing choice from private models."""
-    from ..agent_catalog import AGENTS
+    from ..agent_catalog import DISPATCH_AGENTS as AGENTS
     from . import runner_hub, schedule_access
     if not schedule_access.is_owner(s, client):
         return False
@@ -294,6 +421,11 @@ async def _preflight_execution(session: AsyncSession, s,
                 "message": "请先选择任务归属的 SoduWork",
                 "checks": [{"key": "runner", "state": "blocked",
                             "label": "尚未选择执行设备"}]}
+    try:
+        await validate_device_runner(session, s, client)
+    except ValueError as exc:
+        return {"state": "blocked", "mode": mode, "message": str(exc),
+                "checks": [{"key": "runner", "state": "blocked", "label": str(exc)}]}
     if getattr(s, "owner_user_id", None) and s.owner_user_id != client.user_ref:
         return {"state": "blocked", "mode": mode,
                 "message": "执行设备的登录账号已变更，请原账号登录后再执行"}
@@ -317,30 +449,36 @@ async def _preflight_execution(session: AsyncSession, s,
         return {"state": "blocked", "mode": mode, "message": detail,
                 "checks": [{"key": "model", "state": "blocked", "label": detail[:180]}]}
     import asyncio
-    from fastapi import HTTPException
+
     from . import conversation_handoffs, runner_hub
     parts = aid.split(":", 2)
     target = runner_hub.get(parts[1]) if len(parts) == 3 and parts[0] == "runner" else None
     if aid.startswith("runner:") and target is None:
         return {"state": "waiting", "mode": mode,
                 "message": "所选执行机不在线，请保持本人电脑或云端执行机在线；不会自动改派"}
-    remote = bool(target and str(target.client_id or "") != str(client.id))
+    remote = target if target is not None and str(target.client_id or "") != str(client.id) else None
     if remote and personal_key:
         return {"state": "blocked", "mode": mode,
                 "message": "云端自动化当前只支持普通会话；个人插件请选择原执行设备"}
     try:
-        if remote:
+        if remote and remote.client_id and not mobile_origin(client):
+            await desktop_target(session, client, remote, parts[2], required)
+            picked: dict | None = {"runnerId": remote.id, "host": remote.host, "cli": parts[2]}
+        elif remote:
             # Use the same target authorization as the cloud run, without dispatching.
             picked = await conversation_handoffs.destination(session, client, {
                 "assigneeId": aid, "agentId": parts[2], "model": model_name,
                 "requiredSkills": required_skill_names(required),
-            })
-            verdict = runner_hub.capability_verdict(target, required)
+            }, device_bound=bool(getattr(s, "device_bound_runner", False) and not remote.client_id))
+            verdict = runner_hub.capability_verdict(remote, required)
             if not verdict.get("ok"):
-                remedy, message = _capability_remediation(target, verdict)
+                remedy, message = _capability_remediation(remote, verdict)
                 return {"state": "waiting", "mode": mode, "message": message,
                         "requiredCapabilities": required, "remedy": remedy}
         else:
+            if aid.startswith("local:"):
+                # Native occurrences are consumed by the original desktop inbox.
+                ctx = ai_exec.with_client_runner_scope(ctx, client.id)
             picked = await asyncio.to_thread(
                 ai_exec.resolve_requested_sync, ctx, aid,
                 str(getattr(s, "assignee_type", "") or "agent"),
@@ -381,7 +519,8 @@ async def _preflight_execution(session: AsyncSession, s,
                       if policy == "pinned" else "跟随本机当前版本")
     return {
         "state": "ready", "mode": mode,
-        **({"executionMode": "soduwork.cloud-automation/v1"} if remote else {}),
+        **({"executionMode": ("soduwork.automation-conversation/v1" if remote.client_id and not mobile_origin(client)
+                              else "soduwork.cloud-automation/v1")} if remote else {}),
         "message": (("执行条件已就绪；个人插件" + plugin_message)
                     if personal_key else "执行条件已就绪"),
         "requiredCapabilities": required,
@@ -404,6 +543,7 @@ async def _preflight_execution(session: AsyncSession, s,
 async def validate_execution(session: AsyncSession, s,
                              org_ids: set[str] | None = None, *, allow_missing_model: bool = False):
     """Validate the selected immutable automation binding at save and run time."""
+    await validate_device_runner(session, s)
     normalize_conversation_schedule(s)
     validate_timing(s)
     device_error = device_model_target_error(s)
@@ -421,10 +561,12 @@ async def validate_execution(session: AsyncSession, s,
         if not str(getattr(s, "assignee_id", "") or ""):
             raise ValueError("个人插件自动化还需要选择执行 Agent")
         s.plugin_inputs = clean_plugin_inputs(getattr(s, "plugin_inputs", {}) or {})
+        await _check_owner_client_org(session, s, org_ids)
         await validate_selected_model(session, s, allow_missing_model=allow_missing_model)
         await validate_direct_execution(session, s)
         return None
     if not binding_id:
+        await _check_owner_client_org(session, s, org_ids)
         await validate_selected_model(session, s, allow_missing_model=allow_missing_model)
         await validate_direct_execution(session, s)
         return None

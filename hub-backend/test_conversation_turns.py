@@ -36,6 +36,94 @@ class ConversationTurnsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             await conversation_turns.apply(None,self.task,{**self.body,"conversationId":"other"})
 
+    def artifact_task(self):
+        from datetime import datetime, timezone
+        from app.schemas import _ms
+        now = datetime.now(timezone.utc)
+        self.task = SimpleNamespace(id="t", status="todo", owner_user_id="me", owner_client_id="device",
+            assignee_user_id="me", created_by="other", requirement_version=3, updated_at=now, project_id="p",
+            origin="local", kind="requirement", requirement_content={}, repo_id=None, ext_repo="",
+            work_routing={}, automation_schedule_id=None)
+        self.body.update(executor="native", executionChoice="native", agentId="local:pi", submissionMode="auto",
+            requirementBot=dict(requirementVersion=3, updatedAt=_ms(now), projectId="p", artifactOnly=False))
+
+    async def test_local_artifact_bot_preserves_receipt_and_rechecks_ownership_at_start(self):
+        self.artifact_task()
+        first = await self.apply("prepare")
+        self.assertEqual(first["requirementBot"], self.body["requirementBot"])
+        self.assertEqual(first, await self.apply("prepare"))
+        other = dict(self.body, turnId="second")
+        with self.assertRaises(HTTPException):
+            await conversation_turns.apply(None, self.task, other)
+        self.body.pop("requirementBot")
+        self.task.assignee_user_id = "other"
+        with self.assertRaises(HTTPException):
+            await self.apply("start")
+        task_status.mark.assert_not_called()
+        self.task.assignee_user_id = "me"
+        self.assertEqual("running", (await self.apply("start"))["state"])
+        self.assertEqual("auto", self.task.work_routing["executionSubmissionMode"])
+
+    async def test_local_artifact_bot_refuses_stale_or_routed_tasks_even_with_explicit_consent(self):
+        for changes in (dict(requirement_version=4), dict(updated_at=None), dict(project_id="other"),
+                        dict(assignee_user_id="other"), dict(assignee_user_id=None), dict(repo_id="r"),
+                        dict(work_routing={"executionContext": {"location": {"mode": "remote"}}}),
+                        dict(work_routing={"selectedStrategy": "workflow"}),
+                        dict(work_routing={"issueDelivery": {"runId": "run"}}),
+                        dict(work_routing={"outputContract": {"kind": "repository-change"}}),
+                        dict(work_routing={"conversationTurn": {"state": "failed"}})):
+            with self.subTest(changes):
+                self.artifact_task()
+                self.body["requirementBot"]["artifactOnly"] = True
+                vars(self.task).update(changes)
+                with self.assertRaises(HTTPException) as raised:
+                    await self.apply("prepare")
+                self.assertEqual(409, raised.exception.status_code)
+        task_events.record.assert_not_called()
+
+    async def test_local_artifact_bot_pins_selected_runtime_at_prepare_and_start(self):
+        self.artifact_task()
+        self.body["agentId"] = "local:qwen"
+        first = await self.apply("prepare")
+        self.assertEqual(first["botAgentId"], "local:qwen")
+        context = self.task.work_routing["executionContext"]
+        self.assertEqual(context["agent"], {"id": "local:qwen", "cli": "qwen"})
+        self.assertEqual(first, await self.apply("prepare"))
+        self.body["agentId"] = "local:pi"
+        for action in ("prepare", "start"):
+            with self.assertRaises(HTTPException):
+                await self.apply(action)
+        self.body.pop("agentId")
+        context["agent"]["id"] = "local:pi"
+        with self.assertRaises(HTTPException):
+            await self.apply("start")
+        context["agent"]["id"] = "local:qwen"
+        self.assertEqual("running", (await self.apply("start"))["state"])
+
+    async def test_local_artifact_bot_requires_matching_supported_local_agent(self):
+        self.artifact_task()
+        for agent in ("local:freehand", "local:cursor", "local:missing", "qwen", "runner:r1:qwen", None, {}):
+            with self.subTest(agent=agent):
+                self.body["agentId"] = agent
+                with self.assertRaises(HTTPException):
+                    await self.apply("prepare")
+        self.task.work_routing["executionContext"] = {"agent": {"id": "local:pi"}}
+        self.body["agentId"] = "local:qwen"
+        with self.assertRaises(HTTPException):
+            await self.apply("prepare")
+        task_events.record.assert_not_called()
+
+    async def test_local_artifact_bot_requires_explicit_file_delivery_for_issue_or_self_created(self):
+        for changes in (dict(origin="github_issue"), dict(origin="gitlab_issue"),
+                        dict(assignee_user_id=None, created_by="me")):
+            with self.subTest(changes):
+                self.artifact_task()
+                vars(self.task).update(changes)
+                with self.assertRaises(HTTPException):
+                    await self.apply("prepare")
+                self.body["requirementBot"]["artifactOnly"] = True
+                self.assertEqual("queued", (await self.apply("prepare"))["state"])
+
     async def test_runner_continuation_preserves_rework_until_admission_and_does_not_redispatch(self):
         from app.services import ai_exec
         self.task.status = "doing"
@@ -71,6 +159,59 @@ class ConversationTurnsTests(unittest.IsolatedAsyncioTestCase):
         result = await self.apply("prepare")
         self.assertEqual(result["state"], "queued")
         self.assertEqual(self.task.work_routing["executionSubmissionMode"], "auto")
+    async def test_inferred_choice_is_distinct_from_initial_manual_mode(self):
+        self.body["submissionChoice"] = "infer"
+        await self.apply("prepare")
+        self.assertEqual(self.task.work_routing.get("executionSubmissionChoice"), "infer")
+        self.assertEqual(self.task.work_routing["executionSubmissionMode"], "manual")
+        await self.apply("prepare")
+        self.assertEqual(task_events.record.call_count, 1)
+        with self.assertRaises(HTTPException):
+            await conversation_turns.apply(None, self.task, {**self.body, "submissionChoice": "manual"})
+
+    async def test_inferred_choice_cannot_override_explicit_mode_or_controlled_executor(self):
+        for extra in ({"submissionMode": "manual"}, {"executor": "dispatch"}, {"submissionChoice": "unknown"}, {"submissionChoice": {}}):
+            with self.subTest(extra=extra), self.assertRaises(HTTPException):
+                await conversation_turns.apply(None, self.task, {**self.body, "submissionChoice": "infer", **extra})
+
+    async def test_inferred_retry_retains_promoted_effective_mode(self):
+        self.body["submissionChoice"] = "infer"
+        await self.apply("prepare")
+        self.task.work_routing = {**self.task.work_routing, "executionSubmissionMode": "auto"}
+        await self.apply("prepare")
+        self.assertEqual(self.task.work_routing["executionSubmissionMode"], "auto")
+
+    async def test_legacy_manual_is_not_reinterpreted_on_followup(self):
+        self.task.work_routing = {"executionSubmissionMode": "manual"}
+        await self.apply("prepare")
+        self.assertEqual(self.task.work_routing["executionSubmissionMode"], "manual")
+        self.assertNotEqual(self.task.work_routing.get("executionSubmissionChoice"), "infer")
+
+    async def test_review_recovery_ignores_legacy_null_turn(self):
+        from app.services import approval_routing
+        self.task.work_routing = {"conversationTurn": None}
+        await approval_routing._clear_restored_review_issue(None, self.task, None, None)
+        self.assertEqual(self.task.work_routing, {"conversationTurn": None})
+
+    async def test_capture_intent_and_failure_are_recoverable_and_scoped_to_turn(self):
+        await self.apply("prepare")
+        await self.apply("start")
+        for code in ("capture_pending", "capture_failed"):
+            await conversation_turns.apply(None, self.task, {**self.body, "action": "wait",
+                "deliveryIssue": {"code": code, "reason": "Please retry delivery"}})
+            self.assertEqual(self.task.work_routing["conversationTurn"].get("deliveryIssue", {}).get("code"), code)
+            self.assertNotIn("Please retry delivery", str(self.task.work_routing))
+        await self.apply("fail")
+        self.body["turnId"] = "repair"
+        await self.apply("prepare")
+        self.assertNotIn("deliveryIssue", self.task.work_routing["conversationTurn"])
+
+    async def test_complete_clears_capture_intent_but_preserves_rejected_delivery(self):
+        for code in ("capture_pending", "invalid_delivery", "review_unassigned"):
+            self.task.work_routing = {"conversationTurn": {**self.body, "state": "waiting",
+                "deliveryIssue": {"code": code, "reason": "diagnostic"}}}
+            await self.apply("complete")
+            self.assertEqual("deliveryIssue" in self.task.work_routing["conversationTurn"], code != "capture_pending")
     async def test_completed_turn_is_not_automatic_business_acceptance(self):
         await self.apply("prepare");await self.apply("start");result=await self.apply("complete")
         self.assertEqual(result["state"],"completed")

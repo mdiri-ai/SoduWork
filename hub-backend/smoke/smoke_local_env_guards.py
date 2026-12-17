@@ -68,7 +68,7 @@ def t_codex_home() -> None:
 
 
 def t_codex_temp_boundary() -> None:
-    """Every Codex conversation gets isolated state and only imports login."""
+    """Codex account and conversation temp state have separate managed directories."""
     with tempfile.TemporaryDirectory() as temp:
         home = os.path.join(temp, "codex-source")
         data = os.path.join(temp, "soduwork-data")
@@ -88,7 +88,8 @@ def t_codex_temp_boundary() -> None:
             ok(codex_env.get("PYTHONUTF8") == "1"
                and codex_env.get("PYTHONIOENCODING") == "utf-8",
                "Runner 子进程统一使用 UTF-8，不继承 Windows 本地代码页")
-            expected = os.path.join(runtime_home, ".soduwork-tmp")
+            from app.services import codex_runtime_home
+            expected = os.path.join(data, "agents", "codex", codex_runtime_home._folder("../chat:one"), ".soduwork-tmp")
             ok(os.path.commonpath([runtime_home, data]) == os.path.abspath(data),
                "Codex 会话目录固定在 SoduWork 私有数据根内", runtime_home)
             ok(codex_env.get("TEMP") == expected
@@ -96,8 +97,9 @@ def t_codex_temp_boundary() -> None:
                and codex_env.get("TMPDIR") == expected,
                "Codex 内部临时文件与 CODEX_HOME 保持同一存储边界", codex_env.get("TEMP"))
             ok(os.path.isdir(expected), "Codex 私有临时目录已准备")
-            ok(Path(runtime_home, "auth.json").read_text(encoding="utf-8")
-               == '{"auth_mode":"test"}', "仅同步 Codex 登录状态")
+            ok(not Path(runtime_home, "auth.json").exists() and
+               Path(home, "auth.json").read_text(encoding="utf-8") == '{"auth_mode":"test"}',
+               "新建会话不导入终端登录，终端源文件保持原状")
             ok(not Path(runtime_home, "config.toml").exists(),
                "不继承个人 hooks、MCP 和运行配置")
             again = local_base._env_for(
@@ -106,7 +108,9 @@ def t_codex_temp_boundary() -> None:
             ok(again.get("CODEX_HOME") == runtime_home, "同一会话续聊复用同一 Codex 状态目录")
 
             pi_env = local_base._env_for(
-                local_base._PROFILES["pi"], {"local_workspace_root": work})
+                local_base._PROFILES["pi"], {"local_workspace_root": work,
+                    "llm": {"base": "http://model.invalid/v1", "model": "fixture",
+                            "key": "fixture-model-key"}}, runtime_ref="pi-temp-boundary")
             ok(pi_env.get("TEMP") == os.path.join(work, "temp"),
                "其他底座仍严格使用用户设定工作根下的 temp", pi_env.get("TEMP"))
         finally:
@@ -161,9 +165,13 @@ def t_remote_reinjection() -> None:
         forwarded = []
         with tempfile.TemporaryDirectory(prefix="soduwork-turn-cfg-") as store:
             for index in range(2):
-                current = {"llm": {"key": "synthetic-turn-%d" % index}}
+                current = {"llm": {"key": "synthetic-turn-%d" % index},
+                           "pluginResourceBundles": []}
                 admission = "comment:smoke-%d" % index
-                prepared = {**current, "_admissionKey": admission, "_inputImages": []}
+                # Remote follow-ups explicitly clear resources from a previous
+                # plugin turn before preparing this turn's inputs.
+                admitted = {**current, "_admissionKey": admission, "pluginResourceBundles": []}
+                prepared = {**admitted, "_inputImages": []}
                 message = {"op": "job.comment", "ref": ref, "text": "continue",
                            "turnId": "smoke-%d" % index, "cfg": current,
                            "_admitted": True, "_admissionKey": admission}
@@ -172,7 +180,7 @@ def t_remote_reinjection() -> None:
                         patch.object(local_stream, "comment_sync", return_value={"ok": True}) as comment:
                     result = asyncio.run(Runner._job(object.__new__(Runner), message))
                 forwarded.append(result.get("ok") is True and
-                    images.call_args.args == ({**current, "_admissionKey": admission},
+                    images.call_args.args == (admitted,
                                               [], os.path.join(store, "inputs")) and
                     comment.call_args.args == (prepared, ref, "continue") and
                     comment.call_args.args[0] is prepared and "_admissionKey" not in current)

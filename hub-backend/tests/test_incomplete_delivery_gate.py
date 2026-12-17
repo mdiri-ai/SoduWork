@@ -7,6 +7,7 @@ structurally truncated code without rejecting dialect or version differences.
 import json
 import unittest
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -81,6 +82,26 @@ class IncompleteTurnDeliveryTests(_Base):
         finally:
             await self._dispose(engine, session)
 
+    async def test_only_completed_primary_output_records_its_own_replacement(self):
+        engine, session, task = await self._prepared()
+        try:
+            output = []
+            await conversation_turns.deliver_artifacts(
+                session, task, conversation_id="conv-9", turn_id="turn-9",
+                files=[("docs/revised.md", b"Revised report", "text/markdown"),
+                       ("notes.md", b"Other notes", "text/markdown"),
+                       ("style.css", b"body { color: red; }", "text/css")],
+                categories={"docs/revised.md": "primary", "notes.md": "primary", "style.css": "supporting"},
+                declared_paths={"docs/revised.md", "notes.md"},
+                replacements={"docs/revised.md": ["report.md"], "style.css": ["report.md"]},
+                output_index=output)
+            rows = {row.filename: row.evidence_meta for row in output}
+            self.assertEqual(rows["docs/revised.md"]["replaces"], ["report.md"])
+            self.assertNotIn("replaces", rows["notes.md"])
+            self.assertNotIn("replaces", rows["style.css"])
+        finally:
+            await self._dispose(engine, session)
+
     async def test_completed_delivery_still_submits(self):
         """Completed turns still create candidate versions and reviews for valid output."""
         engine, session, task = await self._prepared()
@@ -102,10 +123,11 @@ class IncompleteTurnDeliveryTests(_Base):
             await self._dispose(engine, session)
 
 
-    async def test_completed_delivery_without_creator_remains_unassigned(self):
+    async def test_completed_delivery_without_independent_reviewer_remains_unassigned(self):
         engine, session, task = await self._prepared()
         try:
             task.created_by = None
+            task.requester_user_id = task.owner_user_id
             await session.commit()
             await conversation_turns.deliver_artifacts(
                 session, task, conversation_id="conv-9", turn_id="turn-9",
@@ -126,7 +148,7 @@ class IncompleteTurnDeliveryTests(_Base):
 class FailCancelsAutoReviewTests(_Base):
     """Applying a failed receipt revokes automatic pending reviews from the same turn."""
 
-    async def test_rejection_survives_late_native_files_until_executor_starts_new_turn(self):
+    async def test_rejection_preserves_its_round_and_html_resubmission_creates_one_review(self):
         from unittest.mock import AsyncMock, patch
         from app.api import approvals
         from app.realtime import hub
@@ -135,14 +157,14 @@ class FailCancelsAutoReviewTests(_Base):
         try:
             session.add(models.Client(id="review-device", user_ref="u-requester"))
             await session.commit()
-            async def deliver(name, turn="turn-9"):
+            async def deliver(name, turn="turn-9", data=b"Original report", replaces=None, mime="text/markdown"):
                 return await conversation_turns.deliver_artifacts(session, task,
                     conversation_id="conv-9", turn_id=turn, outcome="completed",
-                    files=[(name, b"Complete revised report", "text/markdown")])
+                    files=[(name, data, mime)], replacements=replaces)
             with patch.object(hub, "publish", new=AsyncMock()):
                 await deliver("report.md")
                 request = (await self._requests(session))[0]
-                await approvals.decide(request.id, {"decision": "reject", "note": "Revise report"},
+                await approvals.decide(request.id, {"decision": "reject", "note": "Change the report to HTML"},
                     await session.get(models.Client, "review-device"), session)
                 late = await deliver("late.md")
                 self.assertTrue(late["pendingRework"])
@@ -156,20 +178,147 @@ class FailCancelsAutoReviewTests(_Base):
                         await tasks.task_to_api_live(session, task))
                     self.assertEqual(api["requirementStage"], "delivering")
                     self.assertTrue(api["canContinueExecution"])
-                    self.assertEqual(api["workRouting"]["reworkPending"]["feedback"], "Revise report")
-                for action in ("prepare", "start"):
-                    await conversation_turns.apply(session, task,
-                        {"action": action, "turnId": "turn-10", "conversationId": "conv-9"})
+                    self.assertEqual(api["workRouting"]["reworkPending"]["feedback"], "Change the report to HTML")
+                preparation = {"action": "prepare", "turnId": "turn-10", "conversationId": "conv-9",
+                               "expectedReworkRequestId": "previous-approval"}
+                with self.assertRaises(HTTPException) as refused:
+                    await conversation_turns.apply(session, task, preparation)
+                self.assertEqual(refused.exception.status_code, 409)
+                self.assertEqual(task.work_routing["reworkPending"]["requestId"], request.id)
+                preparation["expectedReworkRequestId"] = request.id
+                receipt = await conversation_turns.apply(session, task, preparation)
+                self.assertEqual(receipt["reworkRequestId"], request.id)
+                self.assertEqual(receipt["reworkContext"]["feedback"], "Change the report to HTML")
+                self.assertEqual(await conversation_turns.apply(session, task, preparation), receipt)
+                await conversation_turns.apply(session, task, {**preparation, "action": "start"})
+                await conversation_turns.apply(session, task, {**preparation, "action": "fail"})
                 await session.commit()
                 self.assertNotIn("reworkPending", task.work_routing)
-                result = await deliver("revised.md", "turn-10")
+                retry = {**preparation, "turnId": "turn-11", "retryOfTurnId": "unrelated-turn"}
+                with self.assertRaises(HTTPException) as failed_retry:
+                    await conversation_turns.apply(session, task, retry)
+                self.assertEqual(failed_retry.exception.status_code, 409)
+                retry["retryOfTurnId"] = "turn-10"
+                receipt = await conversation_turns.apply(session, task, retry)
+                self.assertEqual(receipt["reworkRequestId"], request.id)
+                self.assertEqual(receipt["reworkContext"]["feedback"], "Change the report to HTML")
+                await conversation_turns.apply(session, task, {**retry, "action": "start"})
+                await session.commit()
+                revision = ("revised.html", "turn-11", b"<!doctype html><html><body><p>Revised report</p></body></html>",
+                            {"revised.html": ["report.md"]}, "text/html")
+                result = await deliver(*revision)
                 self.assertNotIn("deferred", result)
-                await deliver("revised.md", "turn-10")
+                self.assertFalse(result.get("deliveryBlocked"))
+                retry_result = await deliver(*revision)
+                self.assertTrue(retry_result["already"])
+                self.assertFalse(retry_result.get("deliveryBlocked"))
                 self.assertEqual(sorted(r.status for r in await self._requests(session)), ["pending", "rejected"])
+                pending = next(r for r in await self._requests(session) if r.status == "pending")
+                revised = await session.get(am.ArtifactVersion, pending.artifact_version_id)
+                html = next(f for f in revised.manifest["files"] if f["name"] == "revised.html")
+                self.assertEqual(html["replaces"], ["report.md"])
                 api = await tasks.task_to_api_live(session, task)
                 self.assertEqual(api["requirementStage"], "reviewing")
         finally:
             await self._dispose(engine, session)
+
+    async def test_scoped_prepare_recovers_proven_legacy_rejection_without_pending_marker(self):
+        from unittest.mock import AsyncMock, patch
+        from app.api import approvals
+        from app.realtime import hub
+        from app.services import tasks
+        engine, session, task = await self._prepared()
+        try:
+            session.add(models.Client(id="review-device", user_ref="u-requester"))
+            await session.commit()
+            with patch.object(hub, "publish", new=AsyncMock()):
+                await conversation_turns.deliver_artifacts(session, task,
+                    conversation_id="conv-9", turn_id="turn-9", outcome="completed",
+                    files=[("report.md", b"Original report", "text/markdown")])
+                request = (await self._requests(session))[0]
+                await approvals.decide(request.id, {"decision": "reject", "note": "Change the report to HTML"},
+                    await session.get(models.Client, "review-device"), session)
+                await conversation_turns.apply(session, task,
+                    {"action": "complete", "turnId": "turn-9", "conversationId": "conv-9"})
+                routing = dict(task.work_routing)
+                del routing["reworkPending"]
+                task.work_routing = routing
+                await session.commit()
+                api = await tasks.task_to_api_live(session, task)
+                self.assertEqual(api["workRouting"]["reworkPending"]["requestId"], request.id)
+                preparation = {"action": "prepare", "turnId": "turn-10", "conversationId": "conv-9",
+                               "expectedReworkRequestId": request.id}
+                for mismatch in ({"expectedReworkRequestId": "previous-approval"},
+                                 {"conversationId": "other-conversation"}, {"executor": "workflow"}):
+                    with self.subTest(mismatch=mismatch), self.assertRaises(HTTPException) as stale:
+                        await conversation_turns.apply(session, task, {**preparation, **mismatch})
+                    self.assertEqual(stale.exception.status_code, 409)
+                    self.assertNotIn("reworkPending", task.work_routing)
+                    self.assertEqual(task.work_routing["conversationTurn"]["turnId"], "turn-9")
+                receipt = await conversation_turns.apply(session, task, preparation)
+                self.assertEqual(receipt["reworkRequestId"], request.id)
+                self.assertEqual(receipt["reworkContext"]["feedback"], "Change the report to HTML")
+                self.assertTrue(receipt["requiresReworkFiles"])
+                self.assertEqual(await conversation_turns.apply(session, task, preparation), receipt)
+                await session.commit()
+                self.assertEqual((await self._event_kinds(session)).count("ai.rework_taken"), 1)
+                self.assertNotIn("reworkPending", task.work_routing)
+        finally:
+            await self._dispose(engine, session)
+
+    async def test_in_flight_legacy_rework_recovers_only_its_rejected_versions_obligation(self):
+        for case in ("missing-file", "model-failed", "manual-html", "text-only", "manual-empty", "url"):
+            with self.subTest(case=case):
+                engine, session, task = await self._prepared()
+                try:
+                    files = case in {"missing-file", "model-failed", "manual-html"}
+                    manifest = {"schemaVersion": 1, "complete": True, "problems": [],
+                                "primary": [{"name": "essay.txt"}] if files else []}
+                    if case == "text-only":
+                        manifest["text"] = "A conversational answer"
+                    elif case == "manual-empty":
+                        manifest["manual"] = True
+                    elif case == "url":
+                        manifest["url"] = "https://example.invalid/review"
+                    version = am.ArtifactVersion(task_id=task.id, kind="url" if case == "url" else "files",
+                                                 checksum="legacy", manifest=manifest)
+                    session.add(version)
+                    await session.flush()
+                    review = am.ApprovalRequest(task_id=task.id, artifact_version_id=version.id,
+                                                action="review", status="rejected")
+                    session.add(review)
+                    await session.flush()
+                    scope = {"turnId": "rework", "conversationId": "conv-9"}
+                    task.work_routing = {"executionSubmissionMode": "manual", "conversationTurn": {
+                        **scope, "state": "running", "executor": "native", "reworkRequestId": review.id}}
+                    await session.commit()
+                    if case == "model-failed":
+                        from fastapi import HTTPException
+                        failed = await conversation_turns.apply(session, task, {**scope, "action": "fail"})
+                        self.assertNotIn("deliveryIssue", failed)
+                        with self.assertRaises(HTTPException) as late:
+                            await conversation_turns.apply(session, task, {**scope, "action": "complete"})
+                        self.assertEqual(late.exception.status_code, 409)
+                        self.assertEqual(task.work_routing["conversationTurn"], failed)
+                        continue
+                    if case == "manual-html":
+                        async def deliver(name, data):
+                            return await conversation_turns.deliver_artifacts(session, task,
+                                conversation_id="conv-9", turn_id="rework", files=[(name, data, "text/html")])
+                        refused = await deliver("description.html", b"The web page is ready.")
+                        self.assertTrue(refused["deliveryBlocked"])
+                        accepted = await deliver("essay.html", b"<!doctype html><main>Revised essay</main>")
+                        self.assertTrue(accepted["pendingSubmission"])
+                        self.assertFalse(accepted.get("deliveryBlocked"))
+                    elif case != "missing-file":
+                        restored = await conversation_turns.apply(session, task, {**scope, "action": "prepare"})
+                        self.assertIs(restored["requiresReworkFiles"], False)
+                    result = await conversation_turns.apply(session, task, {**scope, "action": "complete"})
+                    self.assertIs(result["requiresReworkFiles"], files)
+                    self.assertEqual(result["state"], "failed" if case == "missing-file" else "completed")
+                    self.assertEqual([r.status for r in await self._requests(session)], ["rejected"])
+                finally:
+                    await self._dispose(engine, session)
 
     async def test_fail_cancels_pending_review_of_same_conversation(self):
         engine, session, task = await self._prepared()

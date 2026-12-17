@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { replaceFileSync } = require('./verified-file-replace.cjs');
 const capabilities = require('./local-model-capabilities.cjs');
+const { advertisedLength } = require('./conversation/context-window.js');
 const capabilityContract = require('./model-capability-contract.cjs');
 
 const SCHEMA = 2;
@@ -22,7 +23,7 @@ function secure() {
   }
 }
 function empty() { return { schema: SCHEMA, revision: 0, providers: [], models: [], keys: {}, aliases: {} }; }
-function readRaw() {
+function readRaw({ migrate = true } = {}) {
   if (!deps?.app || !deps?.safeStorage) return empty();
   let encoded;
   try { encoded = fs.readFileSync(file(), 'utf8'); }
@@ -35,7 +36,7 @@ function readRaw() {
     if (!decoded || decoded.schema !== value.schema || !Array.isArray(decoded.providers) ||
         !Array.isArray(decoded.models) || !record(decoded.keys) || !Number.isSafeInteger(decoded.revision)) throw Error();
     const normalized = normalize(decoded, { persisted: true });
-    if (decoded.schema === SCHEMA) return normalized;
+    if (decoded.schema === SCHEMA || !migrate) return normalized;
     if (normalized.revision === Number.MAX_SAFE_INTEGER) invalid('配置版本');
     // Persist the random identity once before exposing it. A failed migration
     // must not return references that a subsequent read cannot recover.
@@ -68,7 +69,7 @@ function inheritedPolicy(model, current) {
     imageRouting: row.config?.imageRouting, maxOutputTokens: row.config?.maxOutputTokens });
   return JSON.stringify(capabilityContract.stable(policy(previous))) === JSON.stringify(capabilityContract.stable(policy(model)));
 }
-function normalize(input, { persisted = false, current } = {}) {
+function normalize(input, { persisted = false, discovery = false, current } = {}) {
   if (!record(input)) invalid('配置格式');
   const storedSchemaTwo = persisted && input.schema === SCHEMA;
   const rawProviders = input.providers ?? [], rawModels = input.models ?? [], rawKeys = input.keys ?? {};
@@ -121,6 +122,19 @@ function normalize(input, { persisted = false, current } = {}) {
     // that policy is edited, while keeping all structural checks on disk reads.
     if (modality === 'chat' && !persisted && !inheritedPolicy(model, current)) {
       capabilityContract.validate(model.config || {}, model.ctxWindow || 0);
+    }
+    if (modality === 'chat') {
+      let advertised = raw.advertisedContextWindow;
+      if (current && !discovery) {
+        // Only the stored declaration for this exact connection and model can survive a user edit.
+        const before = current.providers.find(p => p.id === providerId);
+        const after = providers.find(p => p.id === providerId);
+        const same = before && before.baseUrl === after.baseUrl && before.kind === after.kind &&
+          before.authMode === after.authMode && current.keys[providerId] === rawKeys[providerId];
+        advertised = same && current.models.find(m => m.providerId === providerId && m.name === name)?.advertisedContextWindow;
+      }
+      const size = advertisedLength(advertised);
+      if (size) model.advertisedContextWindow = size;
     }
     models.push(model);
     modelSeen.add(key);
@@ -243,7 +257,9 @@ function publicCatalog(value = readRaw()) {
     const provider = value.providers.find(row => row.id === model.providerId);
     return { id: model.id, providerId: model.providerId,
       name: model.id, modelName: model.name, label: model.label,
-      modality: model.modality, config: model.config || {}, ctxWindow: model.ctxWindow || 0,
+      modality: model.modality, config: model.config || {},
+      ctxWindow: model.ctxWindow || model.advertisedContextWindow || 0,
+      ...(model.advertisedContextWindow && !model.ctxWindow ? { contextWindowSource: 'upstream' } : {}),
       ...Object.fromEntries(['capabilityProfile', 'capabilityCheck', 'imageRouting', 'input', 'maxOutputTokens', 'compatibility',
         'configRevision', 'runtimeRevision', 'visionFallbackAvailable', 'capabilityEvidenceError'].filter(key => model[key] !== undefined).map(key => [key, model[key]])),
       providerName: provider.name, keyFrom: 'local', own: true, localOnly: true };
@@ -253,7 +269,35 @@ function publicCatalog(value = readRaw()) {
     myModels: enriched.map(model => ({ ...model, localOnly: true })),
     revision: value.revision };
 }
-function get() { return publicCatalog(); }
+function get(historyChoice) {
+  const value = readRaw(), catalog = publicCatalog(value);
+  if (typeof historyChoice !== 'string' || !historyChoice) return catalog;
+  // Resolve only this saved alias against the same revision as the returned
+  // usable rows. Deleted aliases never point at a later same-name model.
+  const { imageChoice, imageKey } = require('../core/model-choice');
+  const image = imageChoice(historyChoice), id = canonicalIn(value, image?.name || historyChoice);
+  const rows = image ? catalog.mediaUsable.image : catalog.usable;
+  const row = rows.find(item => item.name === id && (!image || item.providerId === image.providerId.replace(/^device:/, '')));
+  catalog.historyChoiceName = row?.name || '';
+  if (row && image) catalog.historyChoiceName = imageKey({ name: row.name, providerId: 'device:' + row.providerId });
+  return catalog;
+}
+// A history preview needs only the display name, even when offline. Do not
+// resolve credentials, enrich capabilities, or migrate the vault on this read.
+function historyModel(choice) {
+  const image = require('../core/model-choice').imageChoice(choice);
+  const reference = image?.name || choice;
+  if (typeof reference !== 'string' || !reference.startsWith('local:')) return null;
+  if (!deps?.app || !deps?.safeStorage) return { label: '本地模型配置无法读取' };
+  let value;
+  try { value = readRaw({ migrate: false }); } catch { return { label: '本地模型配置无法读取' }; }
+  const id = canonicalIn(value, reference);
+  const model = id ? value.models.find(row => row.id === id)
+    : value.models.find(row => !OPAQUE_REF.test(row.id) && ref(row.providerId, row.name) === reference);
+  if (image) return model?.modality === 'image' && model.providerId === image.providerId.replace(/^device:/, '')
+    ? { label: '生成图片 · ' + model.label } : { label: '原本地图片模型已删除或不可用', unavailable: true };
+  return model?.modality === 'chat' ? { label: model.label } : { label: '原本地模型已删除或不可用', unavailable: true };
+}
 function save(input = {}) {
   if (!record(input)) invalid('配置格式');
   for (const name of ['providers', 'models']) {
@@ -294,13 +338,21 @@ function resolve(modelRef) {
   const provider = value.providers.find(row => row.id === model.providerId);
   if (!provider || (provider.authMode !== 'none' && !value.keys[provider.id])) return null;
   const projected = capabilities.enrich(value).find(row => row.id === model.id);
-  return { ...model, ...projected, modelRef: model.id, runtimeId: model.id, catalogRevision: value.revision, baseUrl: provider.baseUrl,
+  // Local chat authorizes only its selected service. The local catalog has no
+  // implicit image default when that service exposes several generators.
+  const images = model.modality === 'chat' && provider.kind === 'openai-compat'
+    ? value.models.filter(row => row.modality === 'image' && row.providerId === provider.id) : [];
+  const generator = images.length === 1 ? images[0] : null;
+  return { ...model, ...projected,
+    ...(generator ? { imageGeneration: { name: generator.id, providerId: generator.providerId } } : {}),
+    modelRef: model.id, runtimeId: model.id, catalogRevision: value.revision, baseUrl: provider.baseUrl,
     key: provider.authMode === 'none' ? '' : value.keys[provider.id],
     provider: provider.id, providerName: provider.name, kind: provider.kind, authMode: provider.authMode,
     localOnly: true,
     keyFrom: 'local' };
 }
 async function test(providerId, modelName, fetchImpl = global.fetch) {
+  const record = require('./agent-runtime/local-call-usage.cjs').recorder(deps?.app, 'model_check');
   const value = readRaw(), provider = value.providers.find(row => row.id === text(providerId, 48));
   if (!provider) return { ok: false, detail: '本地模型服务不存在' };
   const models = value.models.filter(row => row.providerId === provider.id);
@@ -320,8 +372,17 @@ async function test(providerId, modelName, fetchImpl = global.fetch) {
     if (response.ok) {
       const body = await response.json().catch(() => null);
       const rows = Array.isArray(body?.data) ? body.data : [];
-      const discovered = [...new Set(rows.map(row => text(row?.id, 160))
-        .filter(name => MODEL_ID.test(name) && name.isWellFormed()))].slice(0, 200);
+      const windows = new Map();
+      for (const row of rows) {
+        const name = text(row?.id, 160);
+        if (!MODEL_ID.test(name) || !name.isWellFormed() || (!windows.has(name) && windows.size >= 200)) continue;
+        const size = advertisedLength(row.context_length);
+        const previous = windows.get(name);
+        // null records conflicting declarations for a duplicate ID.
+        if (previous === undefined) windows.set(name, size);
+        else if (size && previous !== null) windows.set(name, previous && previous !== size ? null : size);
+      }
+      const discovered = [...windows.keys()];
       // The request may finish after an endpoint or credential edit. Its result
       // must never validate or populate the replacement connection.
       const latest = readRaw();
@@ -332,14 +393,21 @@ async function test(providerId, modelName, fetchImpl = global.fetch) {
         const candidates = discovered.filter(name => !existing.has(name));
         const available = Math.max(0, 200 - latest.models.length);
         limited = candidates.length > available;
-        const nextModels = latest.models.concat(candidates.slice(0, available).map(name => ({
+        const refreshed = latest.models.map(row => {
+          if (row.providerId !== provider.id || row.modality !== 'chat' || !windows.has(row.name)) return row;
+          const size = windows.get(row.name) || 0;
+          return size === (row.advertisedContextWindow || 0) ? row : { ...row, advertisedContextWindow: size };
+        });
+        const nextModels = refreshed.concat(candidates.slice(0, available).map(name => ({
           providerId: provider.id, name, label: name.slice(0, 80), modality: 'chat', config: {},
+          advertisedContextWindow: windows.get(name) || 0,
         })));
-        if (nextModels.length !== latest.models.length) {
+        if (nextModels.some((row, i) => row !== latest.models[i])) {
           if (latest.revision === Number.MAX_SAFE_INTEGER) invalid('配置版本');
-          const next = identify(normalize({ providers: latest.providers, models: nextModels, keys: latest.keys }, { current: latest }), latest);
+          const next = identify(normalize({ providers: latest.providers, models: nextModels, keys: latest.keys }, { current: latest, discovery: true }), latest);
           next.revision = latest.revision + 1;
           write(next);
+          capabilities.changed(latest, next);
         }
       }
       return { ok: true, detail: limited ? '连接通过，模型列表已达 200 项上限，部分模型未添加' :
@@ -354,8 +422,14 @@ async function test(providerId, modelName, fetchImpl = global.fetch) {
   try {
     const response = await fetchImpl(base + '/chat/completions', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: selected.name, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1 }), redirect: 'error', signal: AbortSignal.timeout(15000) });
+    if (record && response.ok) {
+      // The connectivity indicator depends only on HTTP status. Read the
+      // bounded receipt separately so a slow body cannot delay that indicator.
+      void require('./model-response-json.cjs').boundedJSON(response).then(
+        data => record(selected.id, data?.usage), () => record(selected.id, null));
+    }
     if (!matches(readRaw())) return stale;
     return response.ok ? { ok: true, detail: '连接通过，已使用「' + selected.name + '」测试' } : { ok: false, detail: 'HTTP ' + response.status };
   } catch (error) { return { ok: false, detail: '连接失败：' + String(error?.message || error).slice(0, 120) }; }
 }
-module.exports = { configure, get, save, resolve, test, publicCatalog, normalize, ref, canonicalReference, referenceAliases, _readRaw: readRaw };
+module.exports = { configure, get, historyModel, save, resolve, test, publicCatalog, normalize, ref, canonicalReference, referenceAliases, _readRaw: readRaw };

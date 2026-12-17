@@ -1,8 +1,11 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { createReadStream } = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { decodePrefix, truncateText } = require('./material-text.cjs');
+const svg = require('./svg-source.cjs');
 
 const MAX_TOTAL_TEXT = 240000;
 const MAX_FILE_BYTES = 12 * 1024 * 1024;
@@ -58,6 +61,21 @@ async function readPrefix(file, limit) {
   } finally { await handle.close(); }
 }
 
+async function readText(file, limit, signal) {
+  const hash = crypto.createHash('sha256');
+  const prefix = [];
+  let bytes = 0, kept = 0;
+  for await (const chunk of createReadStream(file, { signal, highWaterMark: 64 * 1024 })) {
+    bytes += chunk.length;
+    hash.update(chunk);
+    if (kept < limit) {
+      const part = chunk.subarray(0, limit - kept);
+      prefix.push(part); kept += part.length;
+    }
+  }
+  return { prefix: Buffer.concat(prefix, kept), bytes, hash: hash.digest('hex') };
+}
+
 async function readMaterials(snapshot, options = {}) {
   const signal = options.signal;
   throwIfAborted(signal);
@@ -65,6 +83,7 @@ async function readMaterials(snapshot, options = {}) {
   const includeImageBytes = options.includeImageBytes === true;
   const maxImageBytes = Number.isFinite(options.maxImageBytes) ? Math.max(0, options.maxImageBytes) : 1024 * 1024;
   const totalLimit = Number.isFinite(options.maxTotalText) ? Math.max(0, options.maxTotalText) : MAX_TOTAL_TEXT;
+  const textLimit = Number.isFinite(options.maxTextPerFile) ? Math.max(0, options.maxTextPerFile) : totalLimit;
   const fileLimit = Number.isFinite(options.maxFileBytes) ? Math.max(0, options.maxFileBytes) : MAX_FILE_BYTES;
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -85,17 +104,21 @@ async function readMaterials(snapshot, options = {}) {
         materials.push({ ...base, status: 'excluded', reason: 'untrusted-or-unstaged' }); continue;
       }
       const ext = path.extname(name).toLowerCase();
+      const isSvg = svg.isSvgAttachment(entry);
       try {
-        if (TEXT_EXTENSIONS.has(ext)) {
-          const bytes = await fs.readFile(file, { signal: controller.signal });
-          const hash = crypto.createHash('sha256').update(bytes).digest('hex');
-          let text = bytes.toString('utf8').replace(/^\uFEFF/, '');
-          const available = Math.max(0, totalLimit - totalText);
-          const partial = text.length > available || bytes.length > fileLimit;
-          if (bytes.length > fileLimit) text = bytes.subarray(0, fileLimit).toString('utf8').replace(/^\uFEFF/, '');
-          if (text.length > available) text = text.slice(0, available);
+        if (isSvg || TEXT_EXTENSIONS.has(ext)) {
+          const available = Math.min(textLimit, Math.max(0, totalLimit - totalText));
+          // Keep enough Unicode bytes for the character budget and an optional BOM;
+          // hashing still covers the complete source, without retaining it.
+          const { prefix, bytes, hash } = await readText(file,
+            Math.floor(Math.min(fileLimit, available * 4 + 3)), controller.signal);
+          let text = isSvg ? svg.decode(prefix, bytes > prefix.length) : decodePrefix(prefix, bytes > prefix.length);
+          const partial = text.length > available || bytes > prefix.length;
+          if (text.length > available) text = truncateText(text, available);
           totalText += text.length;
-          materials.push({ ...base, status: partial ? 'partial' : 'read', kind: 'text', hash, text, bytes: bytes.length, sourceRanges: sourceRanges(text) });
+          materials.push({ ...base, status: partial ? 'partial' : 'read', kind: 'text', hash, text, bytes,
+            ...(isSvg ? { mime: 'image/svg+xml', svgPrefixHash: svg.prefixHash(prefix) } : {}),
+            sourceRanges: sourceRanges(text) });
         } else if (IMAGE_EXTENSIONS.has(ext)) {
           const stat = await fs.stat(file);
           const item = { ...base, status: 'read', kind: 'image', mime: entry.mime || `image/${ext.slice(1)}`, bytes: stat.size, visualUnderstanding: false };
@@ -112,8 +135,8 @@ async function readMaterials(snapshot, options = {}) {
           if (typeof reader !== 'function') { materials.push({ ...base, status: 'unreadable', reason: 'reader-unavailable' }); continue; }
           const result = await withAbort(Promise.resolve(reader({ ...entry, path: file, name }, { signal: controller.signal, maxBytes: fileLimit })), controller.signal);
           const text = typeof result === 'string' ? result : String(result?.text || '');
-          const available = Math.max(0, totalLimit - totalText);
-          const clipped = text.slice(0, available); totalText += clipped.length;
+          const available = Math.min(textLimit, Math.max(0, totalLimit - totalText));
+          const clipped = truncateText(text, available); totalText += clipped.length;
           const bytes = await fs.readFile(file);
           const hash = crypto.createHash('sha256').update(bytes).digest('hex');
           materials.push({ ...base, status: clipped.length < text.length ? 'partial' : 'read', kind: ext === '.pdf' ? 'pdf' : 'office', text: clipped, bytes: stat.size, hash, sourceRanges: sourceRanges(clipped), metadata: result?.metadata });

@@ -60,22 +60,47 @@ test('the rendered Chinese usage copy uses 用量 consistently for records, tool
   const pulse = await mount(t, screen, { privateExports: ['Pulse'], exportName: 'Pulse', dependencies: dependencies({}), props: {
     data: { days: 90, summary: { tokens: 1000, sessions: 6819, requests: 100 }, users: [] },
   } })
+  assert.deepEqual(pulse.nodes(node => node.type?.name === 'Metric').map(node => node.props.label), ['Token 总用量', '活跃成员', 'AI 活跃时长'])
   const metric = pulse.nodes(node => node.type?.name === 'Metric')[0]
   assert.equal(metric.props.note, '近 90 天 · 6,819 条用量记录')
   assert.equal(metric.props.unit, 'Tokens')
-  const member = await mount(t, screen, { privateExports: ['MemberLedger'], exportName: 'MemberLedger', dependencies: dependencies({}), props: {
-    rows: [{ userId: 'one', label: '客户用药研发项目', sessions: 2, tokens: 1000 }], total: 1000, selected: '', onSelect: () => {},
+  const member = await mount(t, screen, { privateExports: ['UsageDetails'], exportName: 'UsageDetails', dependencies: dependencies({}), props: {
+    data: { users: [{ userId: 'one', label: '客户用药研发项目', sessions: 2, tokens: 1000 }],
+      byAgent: [{ agent: 'pi', model: 'test', tokens: 1000, costMicrousd: 12340000 }] }, total: 1000,
   } })
   assert.equal(textOf(member.nodes(node => node.type === 'th').at(-1)), '用量占比')
-  assert.ok(member.nodes(node => node.type === 'b').some(node => textOf(node) === '客户用药研发项目'), 'authored business names are not globally replaced')
+  assert.equal(member.nodes(node => node.type === 'td').length, 4)
+  member.act(() => member.nodes(node => node.props.id === 'ugc-tab-members')[0].props.onClick())
+  assert.equal(textOf(member.nodes(node => node.type === 'th').at(-1)), '用量占比')
+  assert.equal(member.nodes(node => node.type === 'td').length, 4)
+  assert.ok(member.nodes(node => node.type === 'button').some(node => textOf(node) === '客户用药研发项目'), 'authored business names are not globally replaced')
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
   const trend = await mount(t, chart, { exportName: 'TrendPanel', dependencies: dependencies({}), props: {
     days: 1, points: [{ key: today, tokens: 1000, sessions: 141 }],
   } })
+  assert.deepEqual(trend.nodes(node => node.type === 'button').map(textOf), ['Token 用量', '模型请求'])
   trend.act(() => trend.nodes(node => node.type === 'svg' && node.props.onFocus)[0].props.onFocus())
   const tooltip = trend.nodes(node => node.props.className?.includes('ugc-chart-tip'))[0]
   assert.match(textOf(tooltip), /141 条用量记录/)
   assert.doesNotMatch(textOf(tooltip), /用药|代币/)
+})
+
+test('usage pagination uses a complete phrase for each locale and separates the action from the ledger name', async t => {
+  t.after(() => setLocale('zh-CN'))
+  for (const [locale, summary, next] of [
+    ['zh-CN', '共 25 条模型组合 · 第 1 / 3 页', '模型组合下一页'],
+    ['en-US', 'Model combinations · 25 total · Page 1 / 3', 'Model combinations – Next page'],
+    ['ja-JP', 'モデルの組み合わせ 全25件 · 1 / 3 ページ', 'モデルの組み合わせの次のページ'],
+    ['ko-KR', '모델 조합 총 25건 · 1 / 3페이지', '모델 조합 다음 페이지'],
+  ]) {
+    setLocale(locale)
+    const pager = await mount(t, screen, {
+      privateExports: ['Pager'], exportName: 'Pager', dependencies: dependencies({}),
+      props: { page: 1, pages: 3, total: 25, label: tx('模型组合') },
+    })
+    assert.equal(textOf(pager.nodes(node => node.type === 'span')[0]), summary)
+    assert.equal(pager.nodes(node => node.type === 'button')[1].props['aria-label'], next)
+  }
 })
 
 for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR']) {
@@ -100,8 +125,38 @@ for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR']) {
     const recent = await mount(t, screen, { privateExports: ['RecentLedger'], exportName: 'RecentLedger', dependencies: dependencies({}), props: {
       rows: [{ id: 'one', title: '客户用药研发项目', sourceType: 'task', sourceLabel: '需求执行', agent: 'pi', model: '客户模型', tokens: 1000 }],
     } })
+    assert.equal(recent.nodes(node => node.type === 'th').length, 5)
+    assert.equal(recent.nodes(node => node.type === 'td').length, 5)
     assert.ok(recent.nodes(node => node.type === 'small').some(node => textOf(node) === tx('需求执行')))
     assert.ok(recent.nodes(node => node.type === 'b').some(node => textOf(node) === '客户用药研发项目'))
     assert.ok(recent.nodes(node => node.type === 'b').some(node => textOf(node) === 'Pi'))
   })
 }
+
+test('usage reports known model cost in dollars, distinguishes unknown and free, and counts active members once', async t => {
+  const props = knownUsd => ({ data: {
+    costQuality: { currency: 'USD', knownUsd, knownMicrousd: knownUsd > 1 ? 12340000 : 0 },
+    users: [{ userId: 'a', tokens: 7 }, { userId: 'a', tokens: 4 }, { userId: 'b', tokens: 0 }],
+  } })
+  const pulse = await mount(t, screen, {
+    privateExports: ['Pulse'], exportName: 'Pulse', dependencies: dependencies({}), props: props(2),
+  })
+  const metrics = () => pulse.nodes(node => node.type?.name === 'Metric').map(node => node.props.value)
+  assert.equal(metrics()[1], '12.34')
+  assert.equal(metrics()[2], '1')
+  pulse.render(props(1))
+  assert.equal(metrics()[1], '0.00')
+  pulse.render(props(0))
+  assert.equal(metrics()[1], '—')
+})
+
+test('coverage tones use raw ratios while percentages stay localized', async t => {
+  const footer = await mount(t, screen, {
+    privateExports: ['QualityFooter'], exportName: 'QualityFooter', dependencies: dependencies({}),
+    props: { quality: { reported: 8, reconciled: 1, estimated: 1 } },
+  })
+  const tone = () => footer.nodes(node => node.props.className?.startsWith('ugc-coverage'))[0].props.className
+  assert.equal(tone(), 'ugc-coverage good')
+  footer.render({ quality: { reported: 8, estimated: 2 } })
+  assert.equal(tone(), 'ugc-coverage partial')
+})

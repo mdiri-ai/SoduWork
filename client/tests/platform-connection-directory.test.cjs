@@ -61,6 +61,11 @@ function dataFixture() {
  vm.runInNewContext(source,{window,Date:{now:()=>clock}});
  return {api:window.SoduWorkPlatformDirectory,calls,setHandler(fn){handler=fn;},advance(n){clock+=n;},get actions(){return actions;}};
 }
+test('企业微信普通授权说明区分插件访问与手机远程任务', () => {
+ const wecom = dataFixture().api.entries().find(row => row.key === 'wecom');
+ assert.match(wecom.description, /对话和插件/);
+ assert.match(wecom.description.split('。')[0], /手机远程对话.*绑定任务/);
+});
 test('数据目录只读查询并缓存，连续加载单飞且显式重查可用',async()=>{
  const f=dataFixture();let done;const waiting=new Promise(resolve=>done=resolve);
  f.setHandler(async key=>{await waiting;return{ok:true,provider:key,state:'needs_setup'};});
@@ -112,6 +117,16 @@ test('失效弹窗上下文不发布状态，飞书计数继续对个人注册�
  assert.equal(f.api.connectedCount({personal:[{id:'soduwork-feishu-fixture',enabled:true}]}),0);
  active=false;f.actions.onState({provider:'feishu',state:'disconnected',disconnected:true});
  assert.equal(f.api.entries().find(row=>row.key==='feishu').connected,true);
+});
+
+test('Feishu recovery leaves a possibly stale Hub registration available for manual management',async()=>{
+ const f=dataFixture(), row={id:'soduwork-feishu-fixture',name:'feishu',enabled:true};
+ const state={ok:true,provider:'feishu',state:'error',added:true,recoveryRequired:true};
+ f.setHandler(key=>Promise.resolve(key==='feishu'?state:{ok:true,provider:key,state:'needs_setup'}));
+ await f.api.load();
+ assert.equal(f.api.ownsRegistration(f.api.entries().find(x=>x.key==='feishu'),row),false);
+ f.api.open('feishu',{});f.actions.onState({provider:'feishu',state:'disconnected',disconnected:true});
+ assert.equal(f.api.ownsRegistration(f.api.entries().find(x=>x.key==='feishu'),row),true);
 });
 
 test('仅安装运行环境而从未授权的平台不计入我的连接',async()=>{

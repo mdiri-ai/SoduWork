@@ -34,7 +34,7 @@ function skillDir(root, name = 'frontend-design') {
   const dir = path.join(root, name);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'SKILL.md'),
-    '---\nname: ' + name + '\ndescription: Design polished interfaces for real users.\n---\n',
+    '---\nname: ' + name + '\ndescription: >-\n  Design polished interfaces\n  for real users.\n---\nGuide body for ' + name + '\n',
     'utf8');
   return dir;
 }
@@ -46,6 +46,17 @@ test('Codex Harness sends complete Skill metadata and rejects malformed Skills',
     const broken = path.join(root, 'broken');
     fs.mkdirSync(broken);
     fs.writeFileSync(path.join(broken, 'SKILL.md'), '---\nname: broken\n---\n', 'utf8');
+    const legacy = skillDir(root, 'legacy');
+    const source = '---\ndescription: >-\n  Create images\n  on demand.\n---\n';
+    fs.writeFileSync(path.join(legacy, 'SKILL.md'), source);
+    assert.deepEqual(_skillRows([legacy]), [{ name: 'legacy', description: 'Create images on demand.', path: legacy }]);
+    assert.throws(() => require('../main/conversation/skill-frontmatter').parse(source), /name/);
+    const manual = skillDir(root, 'manual-only');
+    const file = path.join(manual, 'SKILL.md');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('name: manual-only',
+      'name: manual-only\ndisable-model-invocation: true'));
+    assert.deepEqual(_skillRows([manual]), []);
+    assert.equal(_skillRows([manual], true)[0].name, 'manual-only');
     assert.deepEqual(_skillRows([valid, broken]), [{
       name: 'frontend-design',
       description: 'Design polished interfaces for real users.',
@@ -59,6 +70,9 @@ test('Codex Harness sends complete Skill metadata and rejects malformed Skills',
 test('Runner stages byte-only image attachments for non-Pi runtimes', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-runner-byte-attachment-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'selected-project');
+  fs.mkdirSync(cwd);
+  const app = { getPath: name => path.join(root, name) };
   const alias = 'byte-attachment';
   const ref = _uuidV5(NAMESPACE, 'chat:' + alias + ':qwen');
   const calls = [];
@@ -70,13 +84,13 @@ test('Runner stages byte-only image attachments for non-Pi runtimes', async t =>
     } };
     return { ok: true, data: { ok: true } };
   } };
-  const adapter = createRunnerRuntimeAdapter({ runtimeSpec: runtimeCatalog.runtime('qwen'),
+  const adapter = createRunnerRuntimeAdapter({ runtimeSpec: runtimeCatalog.runtime('qwen'), app,
     runnerRuntime: runtime,
     modelConfig: { fetchModel: async () => ({ ok: true, model: {
       id: 'fixture', baseUrl: 'http://fixture.invalid', key: 'secret', input: ['text', 'image'],
     } }) } });
   const session = await adapter.createSession({ runtimeId: 'test', identity: { clientId: 'test' },
-    native: { runner: { openOptions: { ref, cwd: root } } } });
+    native: { runner: { openOptions: { ref, cwd } } } });
   t.after(() => session.dispose());
   const sent = session.send({ text: '分析下', attachments: [{
     name: '人才盘点封面.png', type: 'image/png', size: 4,
@@ -86,6 +100,8 @@ test('Runner stages byte-only image attachments for non-Pi runtimes', async t =>
   const dispatch = calls.find(row => row.op === 'job.dispatch');
   assert.equal(dispatch.payload.localFiles.length, 1);
   assert.equal(dispatch.payload.localFiles[0].contentType, 'image/png');
+  assert.deepEqual(fs.readdirSync(cwd), []);
+  assert.deepEqual(fs.readFileSync(dispatch.payload.localFiles[0].path), Buffer.from([137, 80, 78, 71]));
   assert.ok(path.isAbsolute(dispatch.payload.localFiles[0].path));
   assert.match(dispatch.payload.localFiles[0].path, /\.soduwork-inputs[\\/]/);
   assert.equal(session.snapshot().messages[0].attachments[0].name, '人才盘点封面.png');
@@ -102,6 +118,63 @@ test('conversation IPC exposes only safe model metadata and guards optional cont
   assert.match(source, /typeof s\.continueGoal !== 'function'/);
   assert.match(source, /typeof s\.pauseGoal === 'function'/);
   assert.match(source, /typeof s\.disableGoal === 'function'/);
+});
+
+test('Runner detection retries an explicitly busy probe without reporting a missing runtime', async () => {
+  const busy = { ok: false, code: 'RUNNER_RPC_BUSY', retryable: true, uncertain: false };
+  for (const [id, first, retry] of [
+    ['codex', busy, true],
+    ['qwen', busy, true],
+    ['codex', { ...busy, uncertain: true }, false],
+    ['codex', { ...busy, retryable: false }, false],
+    ['codex', { ...busy, code: 'RUNNER_STOPPED' }, false],
+  ]) {
+    const calls = [];
+    const adapter = createRunnerRuntimeAdapter({ runtimeSpec: runtimeCatalog.runtime(id),
+      runnerRuntime: { async rpc(op, packet, timeout) {
+        calls.push({ op, packet, timeout });
+        return calls.length === 1 ? first : { ok: true, data: { installed: true, state: 'ready' } };
+      } },
+    });
+    const result = await adapter.detect();
+    assert.equal(result.state, retry ? 'ready' : 'error');
+    assert.equal(result.ok, retry);
+    assert.equal(calls.length, retry ? 2 : 1);
+    for (const call of calls) {
+      assert.equal(call.op, 'runtime.detect');
+      assert.deepEqual(call.packet, { key: id });
+    }
+    if (retry) assert.ok(calls[1].timeout < calls[0].timeout);
+  }
+});
+
+test('a persistently busy Runner returns a probe error after bounded retries', async () => {
+  let attempts = 0;
+  const adapter = createRunnerRuntimeAdapter({ runtimeSpec: runtimeCatalog.runtime('codex'),
+    runnerRuntime: { async rpc(op) {
+      assert.equal(op, 'runtime.detect');
+      attempts++;
+      return { ok: false, code: 'RUNNER_RPC_BUSY', retryable: true, uncertain: false };
+    } },
+  });
+  const result = await adapter.detect();
+  assert.equal(attempts, 5);
+  assert.equal(result.ok, false);
+  assert.equal(result.state, 'error');
+});
+
+test('an installed dual-source CLI remains selectable without enterprise models when the Runner advertises its account route', async () => {
+  for (const [specSupported, detected, installed, expected] of [
+    [true, true, true, true], [false, true, true, false], [true, false, true, false], [true, true, false, false],
+  ]) {
+    const adapter = createRunnerRuntimeAdapter({
+      runtimeSpec: { ...runtimeCatalog.runtime('copilot'), vendorModels: specSupported },
+      runnerRuntime: { rpc: async () => ({ ok: true, data: { installed, state: 'nollm', vendorModels: detected } }) },
+    });
+    const result = await adapter.detect();
+    assert.equal(result.ok, expected);
+    assert.equal(Boolean(result.vendorAccountOnly), expected);
+  }
 });
 
 test('Runner substrate is selectable only when installation and authentication are ready', async () => {
@@ -122,9 +195,49 @@ test('Runner substrate is selectable only when installation and authentication a
   }
 });
 
+test('account-only runtimes require a usable vendor account while managed and CLI-configured routes stay selectable', async () => {
+  const specs = runtimeCatalog.runnerRuntimes();
+  const accountOnly = specs.filter(item => item.modelMode === 'account' && !item.cliModelConfig);
+  assert.deepEqual(accountOnly.map(item => item.id).sort(), ['antigravity', 'codex', 'cursor', 'devin', 'traecli']);
+  for (const runtimeSpec of specs) {
+    const required = accountOnly.includes(runtimeSpec);
+    const data = { installed: true, state: 'ready', authStatus: 'unauthed' };
+    const adapter = createRunnerRuntimeAdapter({ runtimeSpec, runnerRuntime: { rpc: async () => ({ ok: true, data }) } });
+    if (runtimeSpec.id === 'freehand') {
+      assert.equal((await adapter.detect()).state, 'unsupported', 'an older Runner cannot authorize FreeHand');
+      data.accessControl = runtimeSpec.accessControl;
+      if (process.platform === 'win32') {
+        assert.equal((await adapter.detect()).state, 'unsupported', 'native Windows is not supported');
+        continue;
+      }
+    }
+    assert.equal((await adapter.detect()).ok, !required, runtimeSpec.id);
+    data.authStatus = 'authed';
+    assert.equal((await adapter.detect()).ok, true, runtimeSpec.id);
+    if (runtimeSpec.id === 'codex') continue;
+    data.authStatus = 'unknown';
+    assert.equal((await adapter.detect()).ok, !required, runtimeSpec.id + ' unresolved account check');
+    delete data.authStatus;
+    assert.equal((await adapter.detect()).ok, true, runtimeSpec.id + ' older CLI without a status command');
+    Object.assign(data, { setupState: 'bad', probe: { ok: false, historical: false } });
+    assert.equal((await adapter.detect()).ok, !required, runtimeSpec.id + ' current account failure');
+    data.probe.failureKind = 'account_auth_required';
+    assert.equal((await adapter.detect()).ok, runtimeSpec.modelMode !== 'account', runtimeSpec.id + ' tested auth failure');
+    data.probe.historical = true;
+    assert.equal((await adapter.detect()).ok, true, runtimeSpec.id + ' stale account failure');
+    data.probe.requiresAccountVerification = true;
+    const unresolved = await adapter.detect();
+    assert.equal(unresolved.ok, runtimeSpec.modelMode !== 'account', runtimeSpec.id + ' rejected route awaiting retest');
+    if (!unresolved.ok) assert.equal(unresolved.state, 'unknown');
+    data.authStatus = 'authed';
+    assert.equal((await adapter.detect()).ok, true, runtimeSpec.id + ' currently verified account');
+  }
+});
+
 test('Codex Harness queues follow-ups FIFO, keeps transcript order and supports cancellation', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-harness-runtime-'));
   const skill = skillDir(root);
+  const imageSkill = skillDir(root, 'imagegen');
   const alias = 'queue-contract';
   const expectedRef = _uuidV5(NAMESPACE, 'chat:' + alias + ':codex-harness');
   const calls = [];
@@ -161,18 +274,18 @@ test('Codex Harness queues follow-ups FIFO, keeps transcript order and supports 
       runtimeId: 'test',
       identity: { clientId: 'test' },
       native: { runner: { openOptions: {
-        ref: alias, cwd: root, identity: { clientId: 'test' }, skillDirs: [skill],
+        ref: alias, cwd: root, identity: { clientId: 'test' }, skillDirs: [skill, imageSkill],
       } } },
     });
     const screenshot = path.join(root, '证据.png');
     fs.writeFileSync(screenshot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-    const first = session.send({ text: '第一轮', attachments: [{
+    const first = session.send({ text: '创建 HTML 网页', attachments: [{
       name: '证据.png', mimeType: 'image/png', size: 4, path: screenshot,
     }] });
     await until(() => calls.some((row) => row.op === 'job.session'));
     const followup = path.join(root, '补充.txt');
     fs.writeFileSync(followup, '补充材料', 'utf8');
-    const second = session.send({ text: '第二轮', attachments: [{
+    const second = session.send({ text: '生成一张图片', attachments: [{
       name: '补充.txt', mimeType: 'text/plain', size: 4, path: followup,
     }] });
     const removed = session.send({ text: '取消这一轮' });
@@ -186,7 +299,7 @@ test('Codex Harness queues follow-ups FIFO, keeps transcript order and supports 
     const cancelled = details.handle.cancelQueued(removed.queueId);
     assert.equal(cancelled.ok, true);
     assert.deepEqual(await removed.completion, { ok: true, cancelled: true, queued: true });
-    assert.deepEqual(session.snapshot().execution.queue.map((row) => row.text), ['第二轮']);
+    assert.deepEqual(session.snapshot().execution.queue.map((row) => row.text), ['生成一张图片']);
 
     const dispatched = calls.find((row) => row.op === 'job.dispatch');
     assert.equal(dispatched.payload.localFiles[0].contentType, 'image/png',
@@ -195,9 +308,11 @@ test('Codex Harness queues follow-ups FIFO, keeps transcript order and supports 
     assert.deepEqual(dispatched.payload.cfg.llm.input, ['text', 'image']);
     assert.equal(dispatched.payload.cfg.llm.imageRouting, 'native');
     assert.match(dispatched.payload.task.note, /不要把每条消息默认当成任务/);
-    assert.match(dispatched.payload.task.note, /【用户原话】\s*第一轮/);
+    assert.match(dispatched.payload.task.note, /【用户原话】\s*创建 HTML 网页/);
     assert.match(dispatched.payload.task.note, /<soduwork-conversation-input-understanding>/);
     assert.match(dispatched.payload.task.note, /证据\.png/);
+    assert.doesNotMatch(dispatched.payload.task.note, /Guide body for frontend-design/);
+    assert.doesNotMatch(dispatched.payload.task.note, /Guide body for imagegen/);
     assert.equal(dispatched.payload.ctx.skills[0].description,
       'Design polished interfaces for real users.');
     releaseFirst({ ok: true, data: {
@@ -208,24 +323,28 @@ test('Codex Harness queues follow-ups FIFO, keeps transcript order and supports 
     assert.equal((await timeout(second.completion)).ok, true);
 
     const commented = calls.find((row) => row.op === 'job.comment');
-    assert.equal(commented.payload.text, '第二轮');
+    assert.equal(commented.payload.text, '生成一张图片');
     assert.equal(commented.payload.localFiles[0].contentType, 'text/plain',
       'follow-up attachments must preserve staged mimeType too');
     assert.match(commented.payload.promptText, /不要把每条消息默认当成任务/);
-    assert.match(commented.payload.promptText, /【用户原话】\s*第二轮/);
+    assert.match(commented.payload.promptText, /【用户原话】\s*生成一张图片/);
+    assert.doesNotMatch(commented.payload.promptText, /Guide body for imagegen/);
+    assert.doesNotMatch(commented.payload.promptText, /Guide body for frontend-design/);
+    assert.ok(!commented.payload.promptText.includes(skill), 'irrelevant paths stay out of the follow-up prompt');
+    assert.deepEqual(commented.payload.cfg.skillSelection, dispatched.payload.ctx.skills);
     assert.equal(commented.payload.cfg.local_cli, 'codex-harness');
     assert.deepEqual(commented.payload.cfg.llm, {
       base: 'http://model.invalid', key: 'secret', model: 'fixture-coding-large-model',
-      maxOutputTokens: 65536,
+      maxOutputTokens: 16384,
       input: ['text', 'image'], imageRouting: 'native',
       contextWindow: 128000, contextWindowKnown: true,
       contextWindowEstimated: true, contextWindowSource: 'safe-default',
     });
     assert.deepEqual(calls.filter((row) => row.op === 'job.comment')
-      .map((row) => row.payload.text), ['第二轮']);
+      .map((row) => row.payload.text), ['生成一张图片']);
     assert.deepEqual(session.snapshot().messages.map((row) =>
       row.role === 'user' ? row.text : row.blocks[0].text),
-    ['第一轮', '第一轮完成', '第二轮', '第二轮完成']);
+    ['创建 HTML 网页', '第一轮完成', '生成一张图片', '第二轮完成']);
     assert.deepEqual(session.snapshot().messages[0].attachments, [{
       name: '证据.png', type: 'image/png', size: 4,
       previewRef: attachmentContract.previewRef(screenshot),
@@ -285,10 +404,14 @@ test('Runner admission queue is tracked as live work until resources start the A
     const sent = session.send({ text: '即使忙也要先接住' });
     await until(() => session.snapshot().status === 'queued');
     const queued = session.snapshot();
-    assert.equal(queued.running, true);
+    assert.equal(queued.running, false);
+    assert.equal(queued.execution.running, false);
+    assert.equal(queued.execution.active, true);
+    assert.equal(queued.execution.waitingForStart, true);
+    assert.equal(getRunnerSessionDetails(session).handle.inFlight(), true);
     assert.equal(queued.execution.queuePosition, 2);
     assert.equal(queued.execution.queueClass, 'interactive');
-    assert.match(queued.statusText, /前面 2 项/);
+    assert.match(queued.statusText, /第 2 项/);
     const result = await timeout(sent.completion, 4000);
     assert.equal(result.ok, true);
     assert.equal(polls, 3);
@@ -443,6 +566,35 @@ test('Codex Harness turns proxy JSON failures into a product error, not an answe
   assert.match(result.reason, /\u5f53\u524d\u6a21\u578b\u4e0d\u80fd\u76f4\u63a5\u8bfb\u53d6\u56fe\u7247/);
   assert.equal(snapshot.status, 'unreachable');
   assert.deepEqual(snapshot.messages.map((row) => row.role), ['user']);
+});
+
+test('a queued Runner admission remains cancellable without claiming model execution', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'soduwork-admission-cancel-'));
+  const alias = 'queued-cancel', expectedRef = _uuidV5(NAMESPACE,'chat:'+alias+':codex-harness');
+  const calls = [];
+  const adapter = createRunnerRuntimeAdapter({
+    modelConfig:{fetchModel:async()=>({ok:true,model:{id:'fixture',key:'synthetic'}})},
+    runnerRuntime:{async rpc(op) {
+      calls.push(op);
+      if(op==='job.dispatch')return {ok:true,data:{ref:expectedRef,state:'queued',queued:true}};
+      if(op==='job.session')return {ok:true,data:{ok:true,status:'queued',executionStartedAt:0,queuePosition:1,items:[]}};
+      if(op==='job.stop')return {ok:true,data:{ok:true,state:'cancelled'}};
+      throw Error('Unexpected fixture operation: '+op);
+    }},
+  });
+  let session;
+  try {
+    session=await adapter.createSession({native:{runner:{openOptions:{cwd:root,ref:alias}}}});
+    const sent=session.send({text:'Wait for admission'});
+    await until(()=>session.snapshot().status==='queued');
+    assert.equal(session.snapshot().execution.running,false);
+    assert.equal(session.snapshot().execution.active,true);
+    assert.deepEqual(session.cancel(),{ok:true});
+    assert.equal((await timeout(sent.completion)).cancelled,true);
+    await until(()=>calls.includes('job.stop'));
+    assert.equal(calls.filter(op=>op==='job.stop').length,1);
+    assert.equal(session.snapshot().status,'aborted');
+  } finally {await session?.dispose();fs.rmSync(root,{recursive:true,force:true});}
 });
 
 test('Codex Harness exposes the same long-tool and stall signals as Pi', async () => {
@@ -714,7 +866,7 @@ test('Codex Harness restores its in-memory model grant after Runner restart', as
       requiredCapabilities: ['terminal', 'files'],
       llm: {
         base: 'http://model.invalid', key: 'secret', model: 'dev-think-large-agent-soduwork',
-        maxOutputTokens: 65536,
+        maxOutputTokens: 16384,
         contextWindow: 128000, contextWindowKnown: true,
         contextWindowEstimated: true, contextWindowSource: 'safe-default',
       },
@@ -742,6 +894,8 @@ for (const runtimeSpec of runtimeCatalog.runnerRuntimes()) {
     const runtime = {
       async rpc(op, payload) {
         calls.push({ op, payload });
+        if (op === 'runtime.detect') return require('./fixture/runner-access.cjs').runnerDetected(payload.key);
+        if (op === 'runtime.models') return { ok: true, data: { ok: true, catalogAvailable: true, models: [{ id: 'account-model' }] } };
         if (op === 'job.dispatch') return { ok: true, data: { ref: expectedRef } };
         if (op === 'job.session') return { ok: true, data: {
           ok: true, status: 'done', round: 1,
@@ -767,7 +921,8 @@ for (const runtimeSpec of runtimeCatalog.runnerRuntimes()) {
     try {
       session = await adapter.createSession({
         runtimeId: 'test', identity: { clientId: 'test' },
-        native: { runner: { openOptions: { ref: alias, cwd: root } } },
+        native: { runner: { openOptions: { ref: alias, cwd: root,
+          ...require('./fixture/runner-access.cjs').interactiveGrant(runtimeSpec.id, root) } } },
       });
       assert.equal((await timeout(session.send({ text: 'RUN' }).completion)).ok, true);
       const dispatched = calls.find((row) => row.op === 'job.dispatch').payload;

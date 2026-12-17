@@ -1,12 +1,15 @@
 """Plugin registration, immutable versions, trust approval, and project bindings."""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import func, inspect as sa_inspect, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import automation_models as am, models
@@ -22,6 +25,11 @@ from .plugin_bindings import (
     _SECRET_WORD, _secret_path, _task_user_id, resolve_binding,
     public_inputs, public_workflow_node, available_bindings,
 )
+
+
+class PackageStorageError(RuntimeError):
+    """The Hub could not persist the uploaded archive."""
+
 
 def _ms(dt):
     from .release_control import _ms as stamp
@@ -197,7 +205,7 @@ async def plugin_health(session: AsyncSession, plugin_id: str,
 _POLICY_UNSET = object()
 
 async def plugin_api(session: AsyncSession, p: am.Plugin, detail: bool = False,
-                     catalog_policy=_POLICY_UNSET) -> dict:
+                     catalog_policy=_POLICY_UNSET, *, manage_recommendations=False) -> dict:
     out = {
         "id": p.id, "orgId": p.org_id, "key": p.key, "name": p.name,
         **plugin_identity.public(p),
@@ -207,7 +215,8 @@ async def plugin_api(session: AsyncSession, p: am.Plugin, detail: bool = False,
     }
     if catalog_policy is _POLICY_UNSET:
         catalog_policy = await plugin_marketplace.get(session, p.id)
-    out["catalogPolicy"] = plugin_marketplace.public_policy(catalog_policy)
+    out["catalogPolicy"] = plugin_marketplace.public_policy(
+        catalog_policy, include_cover=manage_recommendations)
     versions = list((await session.execute(select(am.PluginVersion).where(
         am.PluginVersion.plugin_id == p.id
     ).order_by(am.PluginVersion.created_at.desc(), am.PluginVersion.id.desc()))).scalars().all())
@@ -219,6 +228,8 @@ async def plugin_api(session: AsyncSession, p: am.Plugin, detail: bool = False,
             audience_counts.get(row.id, 0))
         for index, row in enumerate(versions)
     ]
+    if manage_recommendations:
+        out.update(plugin_marketplace.recommendation_info(versions))
     out["latestVersion"] = version_rows[0] if version_rows else None
     out["versionCount"] = len(versions)
     if detail:
@@ -291,13 +302,44 @@ async def list_plugins(session: AsyncSession, org_ids: set[str] | None = None) -
     return out
 
 
-async def install(session: AsyncSession, data: bytes, user, org_id: str | None = None, *,
+async def management_catalog(session: AsyncSession, org_ids: set[str] | None) -> list[dict]:
+    items = await list_plugins(session, org_ids)
+    if not items:
+        return items
+    install = am.PluginInstallation
+    evaluation = am.PluginEvaluationRun
+    installs = select(install.plugin_id, func.count()).where(
+        install.plugin_id.in_([item["id"] for item in items]), install.enabled.is_(True))
+    reviews = select(evaluation.version_id, evaluation.verdict, func.count()).where(
+        evaluation.version_id.in_([item["latestVersion"]["id"] for item in items if item["latestVersion"]]),
+        evaluation.state == "completed", evaluation.verdict.in_(("passed", "failed")))
+    if org_ids is not None:
+        installs = installs.join(models.User, models.User.id == install.user_id).where(
+            models.User.org_id.in_(org_ids))
+        reviews = reviews.where(evaluation.org_id.in_(org_ids))
+    counts = dict((await session.execute(installs.group_by(install.plugin_id))).all())
+    results = {(version_id, verdict): total for version_id, verdict, total in
+               await session.execute(reviews.group_by(evaluation.version_id, evaluation.verdict))}
+    for item in items:
+        item["activeInstallCount"] = counts.get(item["id"], 0)
+        version = item["latestVersion"]
+        if version:
+            passed = results.get((version["id"], "passed"), 0)
+            version["reviewedEvaluations"] = {
+                "passed": passed, "total": passed + results.get((version["id"], "failed"), 0),
+            }
+    return items
+
+
+async def install(session: AsyncSession, data, user, org_id: str | None = None, *,
                   visibility: str = plugin_audience.ORGANIZATION,
                   audience_user_ids=None, audience_org_unit_ids=None,
                   source_channel: str = "admin-import", source_name: str = "",
                   publisher_candidate: dict | None = None,
-                  source_plugin_id: str = "") -> dict:
-    parsed = plugin_packages.parse(data)
+                  source_plugin_id: str = "", parsed_package: dict | None = None) -> dict:
+    from . import file_io
+
+    parsed = parsed_package if parsed_package is not None else await file_io.run(plugin_packages.parse, data)
     if source_plugin_id:
         from . import plugin_access
         source = await session.get(am.Plugin, str(source_plugin_id))
@@ -354,7 +396,6 @@ async def install(session: AsyncSession, data: bytes, user, org_id: str | None =
         raise plugin_identity.PluginVersionConflict(
             "同一个版本号的插件内容已经变化，请提升版本号后再导入")
 
-    path = plugin_packages.store(parsed)
     capability_report = dict(parsed["capabilities"] or {})
     capability_report["sourceKind"] = parsed["sourceKind"]
     version = am.PluginVersion(
@@ -363,15 +404,35 @@ async def install(session: AsyncSession, data: bytes, user, org_id: str | None =
         capability_report=capability_report,
         provenance=_provenance(
             parsed, user, source_channel, source_name, signature_proof, candidate),
-        package_path=path,
         trust_state="quarantined", visibility=mode, enabled=False, created_by=uid)
     version, created = await plugin_identity.insert_version_once(session, version)
     if not created:
         return await reuse_version(version)
-    await plugin_audience.replace(
-        session, version, mode, selected_users, org_id=org_id, created_by=uid,
-        org_unit_ids=selected_orgs)
-    await session.commit()
+    version_id = version.id
+    path = None
+    try:
+        await plugin_audience.replace(
+            session, version, mode, selected_users, org_id=org_id, created_by=uid,
+            org_unit_ids=selected_orgs)
+        await session.flush()
+        try:
+            path = await file_io.run(plugin_packages.store, parsed, version_id=version_id)
+        except OSError as exc:
+            raise PackageStorageError(
+                "Could not save the plugin package. Check free space, write permissions "
+                "and support for atomic file operations in the Hub data directory."
+            ) from exc
+        version.package_path = path
+        await session.commit()
+    except BaseException as exc:
+        await session.rollback()
+        # A lost connection or cancellation during COMMIT can precede the
+        # server's decision. A new reader cannot prove rollback in that case.
+        uncertain = isinstance(exc, asyncio.CancelledError) or (
+            isinstance(exc, DBAPIError) and exc.connection_invalidated)
+        if path is not None and not uncertain and await session.get(am.PluginVersion, version_id) is None:
+            Path(path).unlink(missing_ok=True)
+        raise
     return {"created": created, "versionId": version.id,
             "plugin": await plugin_api(session, plugin, True)}
 
@@ -384,6 +445,7 @@ async def approve_version(session: AsyncSession, version: am.PluginVersion, enab
             if not version.package_path or not os.path.isfile(version.package_path):
                 raise ValueError("签名插件的原始包已缺失，不能发布")
             from . import file_io
+
             parsed = await file_io.run(plugin_packages.parse_file, version.package_path)
             if parsed.get("checksum") != version.checksum:
                 raise ValueError("插件包内容与不可变版本不一致")
@@ -549,10 +611,11 @@ async def delete_plugin(session: AsyncSession, plugin: am.Plugin,
 async def save_binding(session: AsyncSession, plugin: am.Plugin, body: dict,
                        binding: am.PluginBinding | None = None, *,
                        commit: bool = True, flush: bool = True,
-                       verify_readiness: bool = True) -> am.PluginBinding:
+                       verify_readiness: bool = True, managed_org_id: str | None = None) -> am.PluginBinding:
     return await plugin_bindings.save_binding(
         session, plugin, body, binding, commit=commit, flush=flush,
-        verify_readiness=verify_readiness, readiness_check=binding_readiness)
+        verify_readiness=verify_readiness, readiness_check=binding_readiness,
+        managed_org_id=managed_org_id)
 
 
 async def bootstrap_example(session: AsyncSession) -> None:

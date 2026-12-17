@@ -10,20 +10,21 @@ import zipfile
 from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
-from test_handoff_target_diagnostics import TargetDiagnosticsTests as _Base, WORK
+from handoff_test_support import HandoffFixture
 from app import db, models
 from app.api import cloud_environments as api
 from app.automation_models import ExecutionSession, RunnerNode
 from app.conversation_handoff_models import ConversationHandoff
 from app.services import ai_exec, ai_remote, conversation_handoffs, runner_hub, runner_registry, storage
+from app.services.runner_content_store import Store
 from sqlalchemy import select
 
 
-class CloudEnvironmentsTests(_Base):
+class CloudEnvironmentsTests(HandoffFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.app.include_router(api.router)
-        storage._LOCAL_DIR = str(WORK / "isolated-uploads")
+        self.enterContext(patch.object(storage, "_LOCAL_DIR", str(self.work / "isolated-uploads")))
 
     async def manager(self):
         async with db.SessionLocal() as session:
@@ -168,8 +169,19 @@ class CloudEnvironmentsTests(_Base):
         archive = out.getvalue()
         return archive, hashlib.sha256(archive).hexdigest()
 
+    def live_content_runner(self, name):
+        node = self.live(name)
+        store = Store(str(self.work / node.id / "content"))
+
+        async def send_json(packet):
+            reply = await asyncio.to_thread(store.handle, packet)
+            node.resolve(packet["id"], reply)
+
+        node.ws = SimpleNamespace(send_json=send_json)
+        return node
+
     async def test_automatic_matching_capacity_and_pinned_retry(self):
-        owned = self.live("owned")
+        owned = self.live_content_runner("owned")
         await self.enroll_personal(owned)
         # Saturated execution slots still accept work while the task queue has room.
         owned.busy, owned.max_concurrent = 1, 1
@@ -231,6 +243,9 @@ class CloudEnvironmentsTests(_Base):
             row = await session.get(ConversationHandoff, conversation_handoffs.identity(self.client_id, "auto-pinned"))
             self.assertEqual(row.options["assigneeId"], target)
             self.assertEqual(row.phase, "prepared")
+            archive_ref = row.options["archiveRef"]
+            self.assertEqual(archive_ref["runnerId"], owned.id)
+            self.assertEqual(archive_ref["sha256"], digest)
         # Free shared/colleague nodes and another own desktop are never a fallback.
         no_capacity = await self.http.get(endpoint + "/targets?agentId=codex")
         self.assertEqual(no_capacity.json()["targets"], [])
@@ -242,7 +257,7 @@ class CloudEnvironmentsTests(_Base):
         self.assertEqual(no_agent.json()["diagnostics"]["nodes"][0]["code"], "agent_unavailable")
 
     async def test_two_prepared_handoffs_still_reserve_capacity_at_commit(self):
-        node = self.live("one-slot")
+        node = self.live_content_runner("one-slot")
         await self.enroll_personal(node)
         node.max_concurrent, node.task_queue_capacity = 1, 1
         archive, digest = self.snapshot()
@@ -259,7 +274,8 @@ class CloudEnvironmentsTests(_Base):
                 raise AssertionError("capacity test did not release the Runner reply")
             return {"ok": True, "data": {"ref": data["dispatchId"], "state": "running"}}
 
-        async def dispatch(task_id, body, client, session):
+        async def dispatch(task_id, body, client, session, *, handoff_claim):
+            self.assertTrue(handoff_claim)
             task = SimpleNamespace(id=task_id)
             result = await asyncio.to_thread(ai_remote.dispatch_sync,
                 {"allowedOrgs": [], "allowedClients": [], "allowedRunners": [node.id],

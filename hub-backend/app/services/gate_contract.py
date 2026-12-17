@@ -6,6 +6,7 @@ contains only typed, auditable references.
 """
 from __future__ import annotations
 
+import re
 from datetime import timezone
 
 from sqlalchemy import select
@@ -17,6 +18,7 @@ from ..schemas import attachment_to_api
 from . import task_execution_contract
 
 SCHEMA_VERSION = "soduwork.gate/1.1"
+EVIDENCE_KINDS = frozenset({"file", "url", "commit", "text", "check", "image"})
 
 _TITLES = {
     "baseline": "确认需求基线",
@@ -33,6 +35,37 @@ def _ms(value) -> int | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return int(value.timestamp() * 1000)
+
+
+def issue_criteria(task):
+    """Use explicit acceptance lists from imported Issues, never examples in code blocks."""
+    if task.origin not in {"github_issue", "gitlab_issue"}:
+        return []
+    section, fence, found = False, "", False
+    rows, checklist = [], []
+    for raw in (task.note or "").splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence):
+                fence = ""
+            continue
+        if line.startswith(("```", "~~~")):
+            fence = line[:3]
+            continue
+        if re.fullmatch(r"#{0,6}\s*(?:验收标准|验收要求|完成标准|acceptance criteria|definition of done)[:：]?",
+                        line, re.I):
+            section, found = True, True
+            continue
+        if line.startswith("#"):
+            section = False
+        bullet = re.fullmatch(r"(?:[-*+]|\d+[.)、])\s+(\[[ xX]\]\s+)?(.+)", line)
+        if bullet and (section or bullet[1]):
+            (rows if section else checklist).append(bullet[2].strip())
+        elif section and rows and line and raw[:1].isspace():
+            rows[-1] += " " + line
+    labels = list(dict.fromkeys(rows if found else checklist))
+    # Never silently truncate a long checklist to a passing subset.
+    return labels if len(labels) <= 30 and all(0 < len(s) <= 500 for s in labels) else []
 
 
 def _criterion_lines(context: dict, artifact: am.ArtifactVersion,
@@ -129,6 +162,18 @@ def _declared_attachment_ids(context: dict) -> set[str]:
     return out
 
 
+async def references_attachment(session: AsyncSession, row: models.Attachment) -> bool:
+    """Check the task's fixed versions and approval evidence before withdrawing an input."""
+    if (row.evidence_meta or {}).get("gateRequestId"):
+        return True
+    versions = await session.scalars(select(am.ArtifactVersion).where(am.ArtifactVersion.task_id == row.task_id))
+    if any(row.id in _manifest_attachment_ids(version) for version in versions):
+        return True
+    contexts = await session.scalars(select(am.ApprovalRequest.context).where(am.ApprovalRequest.task_id == row.task_id))
+    return any(row.id in _declared_attachment_ids(context or {})
+               or row.id in ((context or {}).get("gate") or {}).get("evidenceRefs", []) for context in contexts)
+
+
 def belongs_to_artifact(row, artifact: am.ArtifactVersion) -> bool:
     """A reused execution source cannot widen a frozen file delivery to older rounds."""
     if artifact.kind not in {"files", "manual", "output", "text", "url"}:
@@ -151,6 +196,11 @@ async def prepare_context(session: AsyncSession, task: models.Task,
                           environment_id: str, context: dict | None) -> dict:
     """Freeze the gate declaration before an ApprovalRequest is persisted."""
     base = dict(context or {})
+    if action == "review" and not (base.get("acceptanceCriteria") or base.get("criteria")
+                                   or task.acceptance_criteria or _criterion_lines(base, artifact, {})):
+        criteria = issue_criteria(task)
+        if criteria:
+            base["acceptanceCriteria"] = criteria
     env = await session.get(am.Environment, environment_id) if environment_id else None
     refs = _manifest_attachment_ids(artifact)
     refs.update(_declared_attachment_ids(base))
@@ -246,7 +296,7 @@ async def packet(session: AsyncSession, task: models.Task,
     rows = attachment_rows if attachment_rows is not None else \
         list((await session.execute(select(models.Attachment).where(
             models.Attachment.task_id == task.id
-        ).order_by(models.Attachment.created_at))).scalars().all())
+        ).order_by(*models.Attachment.chronological_order()))).scalars().all())
     evidence = _artifact_evidence(artifact)
     for row in rows:
         meta = dict(getattr(row, "evidence_meta", None) or {})

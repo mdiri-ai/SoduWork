@@ -21,6 +21,32 @@ const safeMarkup = content => DOMPurify.sanitize(marked.parse(content || ''), {
   ALLOWED_ATTR: ['start', 'colspan', 'rowspan']
 })
 
+async function readPublicationState(kind) {
+  const result = await api.legalDocument(kind)
+  if (Array.isArray(result.currentLocales)) return result
+  const current = result.history?.find(row => row.id === result.currentId)
+  if (Array.isArray(current?.locales)) return { ...result, currentLocales: current.locales }
+  // For older Hubs, read the active languages from the public client endpoint.
+  try {
+    const response = await api.publicLegalDocuments()
+    const locales = response.documents.filter(row => row.key === kind).map(row => row.locale)
+    return { ...result, currentLocales: locales.length ? locales : null }
+  } catch {
+    return { ...result, currentLocales: null }
+  }
+}
+
+function LanguageImpact({ current, draft, scheduled, localeName }) {
+  if (!Object.keys(draft.translations).length) return null
+  const missing = current?.filter(code => !Object.hasOwn(draft.translations, code))
+  if (missing?.length === 0) return null
+  return <p className="legal-language-impact" role="status">
+    {missing ? tx('与当前客户端生效版本相比，本次发布内容将移除 {0} 个语言版本（{1}）。',
+      [missing.length, missing.map(localeName).join(' / ')]) : tx('未能核对客户端当前生效的语言，请在发布前确认。')}
+    {scheduled && <> {tx('定时发布生效前，客户端的生效版本可能变化。')}</>}
+  </p>
+}
+
 function Preview({ draft, locale }) {
   const content = draft.translations[locale]
   if (!content) return <p className="muted">{tx('导入协议文档后，即可核对和编辑正文')}</p>
@@ -56,7 +82,7 @@ function LegalEditor({ uiLocale }) {
     const stamp = ++attempt.current
     setBusy(true); setError(''); setDialog(null); setHistoryVersion(null)
     try {
-      const result = await api.legalDocument(kind)
+      const result = await readPublicationState(kind)
       if (stamp !== attempt.current) return
       setState(result); setDraft({ ...blank, ...result.draft, version: '' }); setDirty(false); setReviewed([])
       setSourceLocale(result.draft.defaultLocale || Object.keys(result.draft.translations)[0] || '')
@@ -147,7 +173,12 @@ function LegalEditor({ uiLocale }) {
     setBusy(true); setError('')
     try {
       await api.publishLegalDocument(kind, { revision: state.revision, effectiveAt: effectiveAt ? new Date(effectiveAt).toISOString() : null })
-      toast(tx('协议版本已发布')); await load(); setPanel('history')
+      // A successful publication invalidates the draft revision and history together.
+      // Keep the reload action available if the follow-up read fails.
+      setState(null)
+      setPanel('history')
+      toast(tx('协议版本已发布'))
+      await load()
     } catch (e) { setError(e.message); setDialog(null) }
     finally { operation.current = false; setBusy(false) }
   }
@@ -194,6 +225,21 @@ function LegalEditor({ uiLocale }) {
     if (dirty || !state?.revision) { if (await save()) visit('preview'); return }
     if (!ready) { visit('preview', locales.find(code => !reviewed.includes(code))); return }
     if (!validTime()) return
+    if (operation.current) return
+    operation.current = true
+    setBusy(true)
+    const stamp = attempt.current
+    let currentLocales = null
+    try {
+      currentLocales = (await readPublicationState(kind)).currentLocales
+    } catch {
+      // Keep publication available if the lookup fails and show a warning at confirmation.
+    } finally {
+      operation.current = false
+      if (stamp === attempt.current) setBusy(false)
+    }
+    if (stamp !== attempt.current) return
+    setState(old => ({ ...old, currentLocales }))
     setDialog({ publish: true, title: tx('确认发布'), text: tx('发布后正文不可覆盖。后续修改将生成新版本，历史原文保持不变。'), label: tx('确认发布'), confirm: publish })
   }
   function continueReview() {
@@ -205,13 +251,15 @@ function LegalEditor({ uiLocale }) {
   }
   const nextAction = tx(!complete ? '补全内容' : dirty || !state?.revision ? '保存并继续核对' : !ready ? '核对正文' : '核对发布')
   return <section className="legal-manager">
-    <aside className="legal-sidebar" aria-label={tx('协议与隐私政策')}>
-      {Object.entries(names).map(([key, label]) => <button type="button" className={'legal-document-card' + (key === kind ? ' active' : '')} key={key}
-        disabled={busy} aria-pressed={key === kind} onClick={() => { if (key !== kind) discard(() => setKind(key)) }}>{tx(label)}</button>)}
-      <p>{tx('保存草稿后，客户端内容保持不变。发布后按生效时间更新。')}</p>
-    </aside>
-    <main className="legal-main" aria-busy={busy}>
-      <header className="legal-heading"><h2>{tx(names[kind])}</h2><button className="btn btn-ghost" disabled={busy} onClick={() => discard(load)}>{tx('重新加载')}</button></header>
+    <header className="legal-heading">
+      <h2 id="legal-document-title">{tx(names[kind])}</h2>
+      <div className="legal-switch" role="group" aria-label={tx('协议与隐私政策')}>
+        {Object.entries(names).map(([key, label]) => <button type="button" className="legal-document-card" key={key}
+          disabled={busy} aria-pressed={key === kind} onClick={() => { if (key !== kind) discard(() => setKind(key)) }}>{tx(label)}</button>)}
+      </div>
+      <button className="btn btn-ghost" disabled={busy} onClick={() => discard(load)}>{tx('重新加载')}</button>
+    </header>
+    <section className="legal-main" aria-labelledby="legal-document-title" aria-busy={busy}>
       <nav className="legal-tabs" aria-label={tx('协议管理')}>
         {Object.entries(panels).map(([key, label]) => <button className={'btn btn-ghost' + (panel === key ? ' active' : '')} aria-pressed={panel === key} key={key}
           disabled={busy || !state} onClick={() => visit(key)}>{tx(label)}</button>)}
@@ -220,8 +268,10 @@ function LegalEditor({ uiLocale }) {
       {!state && <p className="muted" role="status">{tx(busy ? '加载中…' : '加载失败，请重试')}</p>}
       {state && <fieldset className="legal-fields" disabled={busy}>
         {panel === 'edit' && <>
-          <LegalDocumentImport key={kind} disabled={busy} translations={draft.translations} onApply={importDocument} localeName={localeName} Preview={Preview} />
-          {locales.length > 1 ? <label className="legal-language-select">{tx('正文语言')}<SelectMenu className="f-in" aria-label={tx('正文语言')} disabled={busy} value={sourceLocale} onChange={e => setSourceLocale(e.target.value)}>{locales.map(code => <option key={code} value={code}>{localeName(code)}</option>)}</SelectMenu></label> : text && <p className="legal-source-language">{tx('正文语言')} · <b>{localeName(sourceLocale)}</b></p>}
+          <div className="legal-source-tools">
+            <LegalDocumentImport key={kind} disabled={busy} translations={draft.translations} onApply={importDocument} localeName={localeName} Preview={Preview} />
+            {locales.length > 1 ? <label className="legal-language-select">{tx('正文语言')}<SelectMenu className="f-in" aria-label={tx('正文语言')} disabled={busy} value={sourceLocale} onChange={e => setSourceLocale(e.target.value)}>{locales.map(code => <option key={code} value={code}>{localeName(code)}</option>)}</SelectMenu></label> : text && <p className="legal-source-language">{tx('正文语言')} · <b>{localeName(sourceLocale)}</b></p>}
+          </div>
           {text ? <>
             <div className="legal-row"><label className="legal-grow">{tx('文档标题')}<input className="f-in" lang={sourceLocale} value={text.title} maxLength={200} onChange={e => textField('title', e.target.value)} /></label>
               <label className="legal-format">{tx('正文格式')}<SelectMenu className="f-in" aria-label={tx('正文格式')} disabled={busy} value={text.format || draft.format} onChange={e => changeFormat(e.target.value)}><option value="html">HTML</option><option value="text">{tx('纯文本')}</option><option value="markdown">Markdown</option></SelectMenu></label></div>
@@ -239,6 +289,8 @@ function LegalEditor({ uiLocale }) {
           </> : <p className="muted">{tx('导入协议文档后，即可核对和编辑正文')}</p>}
           <footer className="legal-actions"><span className="muted">{tx(dirty ? '有未保存的改动' : state.revision ? '草稿已保存' : '尚未创建草稿')}</span><button className="btn btn-primary" disabled={!dirty} onClick={save}>{tx('保存草稿')}</button></footer>
         </>}
+        {(panel === 'preview' || panel === 'publish') && <LanguageImpact current={state.currentLocales}
+          draft={draft} scheduled={!!effectiveAt} localeName={localeName} />}
         {panel === 'preview' && <>
           {locales.length > 1 ? <label className="legal-language-select">{tx('正文语言')}<SelectMenu className="f-in" aria-label={tx('正文语言')} disabled={busy} value={sourceLocale} onChange={e => setSourceLocale(e.target.value)}>{locales.map(code => <option key={code} value={code}>{localeName(code)}</option>)}</SelectMenu></label> : text && <p className="legal-source-language">{tx('正文语言')} · <b>{localeName(sourceLocale)}</b></p>}
           <Preview draft={draft} locale={sourceLocale} />
@@ -251,15 +303,17 @@ function LegalEditor({ uiLocale }) {
         </>}
         {panel === 'publish' && <>
           <div className="legal-auto-version"><span>{tx('版本号')}</span><b>{tx('发布时自动生成')}</b><small>{tx('按文档依次生成 v1、v2…；保存草稿不占用版本号。')}</small></div>
-          {kind === 'privacy' ? <div className="legal-fixed-field"><span>{tx('更新方式')}</span><p>{tx('通知用户，无需重新同意')}</p></div> :
+          <div className="legal-publish-fields">
+            {kind === 'privacy' ? <div className="legal-fixed-field"><span>{tx('更新方式')}</span><p>{tx('通知用户，无需重新同意')}</p></div> :
             <label>{tx('更新方式')}<SelectMenu className="f-in" aria-label={tx('更新方式')} disabled={busy} value={draft.action} onChange={e => change({ ...draft, action: e.target.value })}>
               <option value="notice">{tx('通知用户，无需重新同意')}</option><option value="accept">{tx('需要重新同意用户协议')}</option></SelectMenu></label>}
+            <label>{tx('生效时间')}<input ref={effectiveInput} className="f-in" type="datetime-local" value={effectiveAt} onChange={e => { setEffectiveAt(e.target.value); setDialog(null); setError('') }} /></label>
+          </div>
           {kind === 'privacy' && <p className="muted">{tx('特定处理目的的授权需在对应功能单独取得，政策发布不会代替该授权。')}</p>}
           {kind === 'terms' && draft.action === 'accept' && <p className="muted">{tx('发布前请确认用户已升级到支持重新确认的客户端。')}</p>}
-          <label>{tx('生效时间')}<input ref={effectiveInput} className="f-in" type="datetime-local" value={effectiveAt} onChange={e => { setEffectiveAt(e.target.value); setDialog(null); setError('') }} /></label>
           <p className="muted">{tx('留空即发布时生效；填写时间按当前设备时区处理。')}</p>
           <section className="legal-checklist" aria-label={tx('发布前核对')}>
-            <h3>{tx('发布前核对')}</h3><p className="muted">{tx('完成下列步骤后即可发布，版本号由系统生成。')}</p>
+            <h3>{tx('发布前核对')}</h3>
             {!locales.length && <div className="legal-checklist-row"><span>{tx('请先导入协议文档')}</span><button className="btn btn-ghost xs" onClick={() => visit('edit')}>{tx('导入文档')}</button></div>}
             {!!locales.length && !draft.defaultLocale && <div className="legal-checklist-row"><span>{tx('请设置默认原文')}</span><button className="btn btn-ghost xs" onClick={() => visit('edit', locales[0])}>{tx('补全内容')}</button></div>}
             {locales.map(code => <div className="legal-checklist-row" key={code}>
@@ -283,11 +337,12 @@ function LegalEditor({ uiLocale }) {
             }}>{tx('以此版本创建草稿')}</button></>}
         </>}
       </fieldset>}
-    </main>
-    {dialog && <Modal title={tx(dialog.title)} icon={dialog.danger ? 'alert' : 'file'} size="compact" className="legal-dialog" onClose={() => { if (!busy) setDialog(null) }}
-      foot={<><button className="btn btn-ghost" disabled={busy} onClick={() => setDialog(null)}>{tx('取消')}</button>
+    </section>
+    {dialog && <Modal title={tx(dialog.title)} icon={dialog.danger ? 'alert' : 'file'} size="compact" className="legal-dialog" busy={busy} onClose={() => setDialog(null)}
+      foot={dismiss => <><button className="btn btn-ghost" disabled={busy} onClick={dismiss}>{tx('取消')}</button>
         <button className={'btn ' + (dialog.danger ? 'btn-danger' : 'btn-primary')} disabled={busy} onClick={dialog.confirm}>{tx(busy ? '处理中…' : dialog.label)}</button></>}>
       <p>{tx(dialog.text)}</p>{dialog.detail && <p className="legal-dialog-detail" translate="no">{dialog.detail}</p>}
+      {dialog.publish && <LanguageImpact current={state.currentLocales} draft={draft} scheduled={!!effectiveAt} localeName={localeName} />}
       {dialog.publish && <dl className="legal-publication-details">
         <dt>{tx('文档')}</dt><dd>{tx(names[kind])}</dd><dt>{tx('版本号')}</dt><dd>{tx('发布时自动生成')}</dd>
         <dt>{tx('正文语言')}</dt><dd>{locales.map(localeName).join(' / ')}</dd>

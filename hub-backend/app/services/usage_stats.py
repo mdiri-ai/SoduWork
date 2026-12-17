@@ -9,27 +9,36 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import automation_models as am, models
+from .. import automation_models as am
+from .. import models
+from ..timestamps import iso_utc
+from .usage_values import normalize_usage
 
-_NUM_KEYS = ("input", "output", "total", "turns", "steps")
+_NUM_KEYS = {"input": "input_tokens", "output": "output_tokens",
+             "total": "total_tokens", "turns": "turns", "steps": "steps"}
 
 
 def merge_usage(acc: dict, usage: dict | None) -> dict:
     """Accumulate one session's usage into totals, handling cost separately from integer counters.
 
     """
-    u = dict(usage or {})
+    snapshot = dict(usage or {})
+    # Older snapshots can store the legacy counters as decimal strings.
+    # Preserve their previous read behavior without changing the stored receipt.
     for key in _NUM_KEYS:
-        try:
-            v = int(u.get(key) or 0)
-        except (TypeError, ValueError):
-            v = 0
+        if isinstance(snapshot.get(key), str):
+            try:
+                snapshot[key] = int(snapshot[key])
+            except ValueError:
+                pass
+    u = normalize_usage(snapshot)
+    if not u["input_includes_cache"]:
+        u["input_tokens"] += u["cache_read_tokens"] + u["cache_write_tokens"]
+    for key, source in _NUM_KEYS.items():
+        v = u[source]
         if v:
             acc[key] = int(acc.get(key) or 0) + v
-    try:
-        cost = float(u.get("cost") or 0)
-    except (TypeError, ValueError):
-        cost = 0.0
+    cost = u["cost_microusd"] / 1_000_000
     if cost:
         acc["cost"] = round(float(acc.get("cost") or 0.0) + cost, 6)
     return acc
@@ -63,8 +72,8 @@ def _session_brief(row: am.ExecutionSession) -> dict:
     return {
         "ref": row.ref, "runnerId": row.runner_id or "", "host": row.host or "",
         "cli": row.engine or "", "model": row.model or "", "state": row.state or "",
-        "startedAt": row.started_at.isoformat() if row.started_at else "",
-        "finishedAt": row.finished_at.isoformat() if row.finished_at else "",
+        "startedAt": iso_utc(row.started_at) if row.started_at else "",
+        "finishedAt": iso_utc(row.finished_at) if row.finished_at else "",
         "durationMs": _duration_ms(row), "usage": dict(meta.get("usage") or {}),
     }
 
@@ -164,7 +173,7 @@ async def runner_usage(session: AsyncSession, days: int = 30, *,
             "host": item["host"] or (node.host if node else ""),
             "online": rid in online or rid == "backend-local",
             "dispatchMode": node.dispatch_mode if node else "",
-            "lastSeenAt": node.last_seen_at.isoformat() if node and node.last_seen_at else "",
+            "lastSeenAt": iso_utc(node.last_seen_at) if node and node.last_seen_at else "",
         })
         out.append(item)
     out.sort(key=lambda x: (not x["online"], -(x["usage"].get("total") or

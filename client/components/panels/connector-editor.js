@@ -10,6 +10,10 @@
       type:template?'stdio':'http',templateKey:template?.key||'',url:'',headers:{},env:{},
       description:template?.description||String(options.description||''),enabled:false,
       startupTimeoutSeconds:10,toolTimeoutSeconds:60,enabledTools:[],disabledTools:[]};
+    if (!initial && template && options.draft) {
+      for (const key of ['name','enabledTools','disabledTools','startupTimeoutSeconds','toolTimeoutSeconds'])
+        value[key] = options.draft[key];
+    }
     const local = value.type === 'stdio';
     const brand = global.SoduWorkConnectorBrand?.image(template || value) || ctx.warnIcon || '';
     const fields = template?.connectionFields || [];
@@ -18,14 +22,23 @@
       fields.some(other => other.key === field.key.replace(/_PORT$/, '_HOST')));
     const hostKey = port && port.key.replace(/_PORT$/, '_HOST');
     const redis = bundled && template.key === 'connector-redis';
+    const writeHints = {
+      MYSQL_INSERT_TABLES: '连接器每次向指定表新增一行。表上的 INSERT 触发器会照常执行，可能连带修改其他数据。',
+      REDIS_INSERT_PREFIXES: '只允许在指定键前缀下新增文本。已有记录不能覆盖或删除。',
+      MONGO_INSERT_COLLECTIONS: '只允许向指定集合新增文档。修改和删除均不支持。',
+    };
+    const scopeField = bundled && fields.find(field => field.key.includes('_INSERT_'));
+    const writeHint = scopeField
+      ? writeHints[scopeField.key] || '只允许向上方列出的表新增记录。修改和删除均不支持。'
+      : '仅在你需要创建、修改或发送内容时开启';
     const fieldMarkup = field => {
       const raw = value.env?.[field.key];
       const fallback = (field === port || redis) && !field.secret ? field.default : '';
       const saved = String(raw === undefined || raw === null || raw === '' ? fallback ?? '' : raw);
       const tls = redis && field.key === 'REDIS_TLS';
       if (tls || field.type === 'boolean') {
-        const hint = tls ? '本机未启用 TLS 时可关闭。远程连接或使用 CA 证书时须开启。'
-          : field.key === 'ALLOW_WRITES' ? '仅在你需要创建、修改或发送内容时开启' : '';
+        const hint = tls ? '关闭后使用明文连接。使用 CA 证书时须开启。'
+          : field.key === 'ALLOW_WRITES' ? writeHint : '';
         const checked = saved === 'true' || (tls && Boolean(value.env?.REDIS_CA_PEM));
         return '<label class="cap-confirm"><input data-connector-field="'+h(field.key)+'" type="checkbox"'+(checked?' checked':'')+'><span>'+h(tls?'使用 TLS':field.label)+(hint?'<small>'+h(hint)+'</small>':'')+'</span></label>';
       }
@@ -68,7 +81,7 @@
     layer._mcpEditorView = marker;
     const save = layer.querySelector('#capMcpSave'), check = layer.querySelector('#capMcpCheck'), draft = layer.querySelector('#capMcpDraft');
     const probe = layer.querySelector('#capMcpProbe');
-    const sameOwner = () => !api.taskStorageKey || api.taskStorageKey('ops') === owner;
+    const sameOwner = () => (!api.taskStorageKey || api.taskStorageKey('ops') === owner) && (!options.isCurrent || options.isCurrent());
     const current = () => layer.isConnected !== false && !layer.hidden && layer._mcpEditorView === marker
       && layer.querySelector('#capMcpSave') === save && sameOwner() && (!ctx.viewRevision || ctx.viewRevision() === revision);
     let saving = false, pending = false, ticket = 0, verified = '', started = '', lastResult = null, quickRows = null;
@@ -172,10 +185,9 @@
         layer.querySelector('[data-connector-field="'+port.key+'"]')?.focus();
         throw Error('端口必须是 1 到 65535 之间的整数');
       }
-      if (redis && spec.env.REDIS_TLS === 'false' && (spec.env.REDIS_CA_PEM ||
-          !['localhost','127.0.0.1','::1'].includes(String(spec.env.REDIS_HOST).toLowerCase()))) {
+      if (redis && spec.env.REDIS_TLS === 'false' && spec.env.REDIS_CA_PEM) {
         layer.querySelector('[data-connector-field="REDIS_TLS"]')?.focus();
-        throw Error('远程 Redis 或使用 CA 证书的连接需要启用 TLS');
+        throw Error('使用 CA 证书的连接需要启用 TLS');
       }
       if (redis && spec.env.REDIS_USER && !spec.env.REDIS_PASSWORD) {
         layer.querySelector('[data-connector-field="REDIS_PASSWORD"]')?.focus();
@@ -240,14 +252,15 @@
         const canFinish=()=>sameOwner() && layer.isConnected!==false && layer._mcpEditorView===marker &&
           layer.querySelector('#capMcpSave')===save && (!ctx.viewRevision || ctx.viewRevision()===after);
         const state=global.SoduWorkConnectorConfig.status(lastResult,commercial);
-        say(saveDraft?'配置已保存，暂未启用':state.state==='ok'?'已连接，可直接使用':'配置已保存并启用，业务授权待验证');
+        const status = saveDraft?'配置已保存，暂未启用':state.state==='ok'?'已连接，可直接使用':'配置已保存并启用，业务授权待验证';
+        say(status);
         try {
           const catalog=await api.capabilityCatalog();
           if (!canFinish()) return;
           ctx.setState(result,catalog);ctx.render();
         } catch(e) { if (canFinish()) say('连接已经保存；目录暂未更新，可稍后刷新'); }
         if (canFinish() && typeof options.onSaved==='function') {
-          try {await options.onSaved(result);} catch(e) {if(canFinish()) say('连接已保存；'+errorText(e,'后续操作暂未完成'));}
+          try {await options.onSaved(result,status,!saveDraft);} catch(e) {if(canFinish()) say('连接已保存；'+errorText(e,'后续操作暂未完成'));}
         }
       } catch(e) {
         if (current() && id===ticket) show('bad','连接未完成',errorText(e,'请检查授权或执行设备后重试'));
@@ -263,7 +276,11 @@
     save.addEventListener('click',()=>connect());
     check.addEventListener('click',()=>connect(true));
     draft.addEventListener('click',()=>connect(false,true));
-    form('capMcpAnother')?.addEventListener('click',()=>{if(current()&&!saving&&!pending)ctx.openMcpEditor(null,template);});
+    form('capMcpAnother')?.addEventListener('click', () => {
+      if (!current() || saving || pending) return;
+      if (ctx.createConnection) ctx.createConnection(template);
+      else ctx.openMcpEditor(null, template);
+    });
     return {layer};
   }
   function kvText(v) {return Object.entries(v||{}).map(([k,x])=>k+'='+x).join('\n');}

@@ -13,6 +13,7 @@ log = logging.getLogger("uvicorn.error")
 _NL = chr(10)          # Join prompt lists with a literal newline to avoid fragile escaped source edits.
 
 from .. import models
+from ..pagination import Page, list_result, select_rows
 from ..realtime import hub
 from ..schemas import task_to_api
 from .task_parse_contract import _PARSE_SYSTEM, _apply_scene, _extract_json, _sanitize_parsed, _language_prompt
@@ -38,6 +39,73 @@ _FIELD_MAP = {
 # Keep content concurrency checks independent of execution progress.
 _REQ_CONTENT_KEYS = {"title", "note", "description", "acceptanceCriteria",
                      "kind", "priority", "tags", "deps"}
+_VALID_RECUR = {"daily", "weekly", "monthly"}
+_TAG_MAX = 20
+_DUE_MIN_MS = 0  # 1970-01-01
+_DUE_MAX_MS = 4102444800000  # 2100-01-01
+
+
+def _validate_tags(tags) -> list[str]:
+    """Deduplicate and cap task tags."""
+    if not isinstance(tags, list):
+        raise HTTPException(status_code=400, detail="tags 必须是数组")
+    seen = set()
+    result = []
+    for t in tags:
+        if not isinstance(t, str):
+            continue
+        t = t.strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        result.append(t)
+    if len(result) > _TAG_MAX:
+        result = result[:_TAG_MAX]
+    return result
+
+
+def _validate_due(ms):
+    """Validate a due timestamp in milliseconds."""
+    if ms is None:
+        return None
+    try:
+        val = int(ms)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="due 必须是数字")
+    if val < _DUE_MIN_MS:
+        raise HTTPException(status_code=400, detail="due 不能早于 1970-01-01")
+    if val > _DUE_MAX_MS:
+        raise HTTPException(status_code=400, detail="due 不能晚于 2100-01-01")
+    return val
+
+
+def _validated_recur(value):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="recur 必须是 daily、weekly 或 monthly")
+    value = value.strip().lower()
+    if value not in _VALID_RECUR:
+        raise HTTPException(status_code=400, detail="recur 必须是 daily、weekly 或 monthly")
+    return value
+
+
+async def _validate_assignee(session: AsyncSession, owner_id: str, value):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="assigneeUserId 必须是字符串")
+    uid = value.strip()
+    target = await session.get(models.User, uid)
+    client = await session.get(models.Client, owner_id)
+    owner = await session.get(models.User, client.user_ref) if client and client.user_ref else None
+    if target is None or not target.is_active or owner is None:
+        raise HTTPException(status_code=400, detail="接收人不存在或已停用")
+    from . import rbac
+    scope = await rbac.subtree_org_ids(session, owner.org_id) if owner.org_id else set()
+    if target.org_id not in scope:
+        raise HTTPException(status_code=403, detail="接收人不在当前组织范围内")
+    return uid
 
 
 def stamp_progress(new_list, old_list, uid, uname):
@@ -103,18 +171,22 @@ def normalize_output_contract(t: "models.Task") -> bool:
 
 def apply_detail(t: "models.Task", data: dict) -> None:
     """Apply only supplied camelCase metadata fields to the task."""
-    if data.get("priority"):
+    if "priority" in data:
+        from .task_requirements import validate_priority
+
+        validate_priority(data["priority"])
         t.priority = data["priority"]
     if "start" in data:
         t.start_at = ms_to_dt(data.get("start"))
     if "due" in data:
-        t.due_at = ms_to_dt(data.get("due"))
+        due = _validate_due(data.get("due"))
+        t.due_at = ms_to_dt(due)
     if "actualStart" in data:
         t.actual_start_at = ms_to_dt(data.get("actualStart"))
     if "actualEnd" in data:
         t.actual_end_at = ms_to_dt(data.get("actualEnd"))
     if data.get("tags") is not None:
-        t.tags = list(data.get("tags") or [])
+        t.tags = _validate_tags(data.get("tags"))
     if data.get("assigneeUserId") is not None:
         t.assignee_user_id = data.get("assigneeUserId") or None
     if "recur" in data:
@@ -210,6 +282,7 @@ async def ai_states(session: AsyncSession, task_ids: list[str]) -> dict:
     refs: dict[str, str] = {}
     for e in rows:
         detail = e.detail or {}
+        engine = detail.get("agentCli") or detail.get("assigneeCli")
         if e.kind == ai_exec.EV_DISPATCH_STARTED:
             refs.pop(e.task_id, None)
             out[e.task_id] = {"state": "dispatching",
@@ -246,8 +319,12 @@ async def ai_states(session: AsyncSession, task_ids: list[str]) -> dict:
                 refs[e.task_id] = ref
             out[e.task_id] = {"state": "running",
                               "name": detail.get("assigneeName") or "AI"}
-        elif e.task_id in out:
-            out[e.task_id]["state"] = "done"
+        else:
+            if e.task_id in out:
+                out[e.task_id]["state"] = "done"
+            continue
+        if engine:
+            out[e.task_id]["engine"] = engine
     if refs:
         session_rows = list((await session.execute(select(am.ExecutionSession).where(
             am.ExecutionSession.ref.in_(set(refs.values()))))).scalars().all())
@@ -260,11 +337,17 @@ async def ai_states(session: AsyncSession, task_ids: list[str]) -> dict:
             # the actual execution location with list/realtime metadata so a
             # sidebar does not need to load each transcript to identify it.
             context = execution_context.public((row.metadata_ or {}).get("executionContext"))
+            engine = row.engine or (context.get("agent") or {}).get("cli")
+            if engine:
+                out[task_id]["engine"] = engine
             runner = context.get("runner") or {}
             if runner.get("clientId"):
                 out[task_id]["runnerKind"] = "work-computer"
             elif runner.get("mode") == "remote":
                 out[task_id]["runnerKind"] = "cloud"
+            if (context.get("strategy") == "workflow" and context["location"]["mode"] == "remote"
+                    and runner.get("runnerId") and runner["runnerId"] == row.runner_id and row.workflow_run_id):
+                out[task_id]["workflowRunId"] = row.workflow_run_id
             state = execution_sessions.canonical_state(row.state, "running")
             out[task_id]["executionState"] = state
             if state in {"done", "running", "queued", "dispatching", "working", "streaming"}:
@@ -291,7 +374,7 @@ async def task_to_api_live(session: AsyncSession, task) -> dict:
 
 
 async def list_tasks(session: AsyncSession, owner_id: str,
-                     *, include_related: bool = False) -> list[dict]:
+                     *, include_related: bool = False, page: Page | None = None):
     """Executors list local tasks; employees also see tasks they participate in. Automation tasks
     appear in automation history and task details, outside the ordinary requirement pool. Hub
     retains them for single-task APIs and execution receipts."""
@@ -310,12 +393,8 @@ async def list_tasks(session: AsyncSession, owner_id: str,
         from . import task_requirements
         condition = await task_requirements.visible_clause(session, client)
         condition = condition & ~automation
-    res = await session.execute(
-        select(models.Task)
-        .where(condition)
-        .order_by(models.Task.created_at.desc())
-    )
-    rows = list(res.scalars().all())
+    query = select(models.Task).where(condition).order_by(models.Task.created_at.desc(), models.Task.id)
+    rows, total = await select_rows(session, query, page)
     out = [task_to_api(t) for t in rows]
     # Include AI state so cards identify automated work and its progress.
     ai = await ai_states(session, [t["id"] for t in out])
@@ -329,7 +408,7 @@ async def list_tasks(session: AsyncSession, owner_id: str,
         out = await task_access.decorate_many(session, rows, out, client)
         from . import task_requirements
         out = await task_requirements.decorate_many(session, client, rows, out)
-    return out
+    return list_result(out, total)
 
 
 async def get_task(session: AsyncSession, owner_id: str, tid: str,
@@ -449,24 +528,32 @@ async def create_task(
     from . import task_status, work_catalog
 
     data = await work_catalog.enrich_task_data(session, owner_id, data)
+    if "recur" in data:
+        data["recur"] = _validated_recur(data.get("recur"))
+    if data.get("assigneeUserId"):
+        data["assigneeUserId"] = await _validate_assignee(
+            session, owner_id, data.get("assigneeUserId"))
     status = str(data.get("status") or "todo")
     if status not in task_status.VALID:
         raise HTTPException(status_code=400, detail="需求状态不正确")
+    title = str(data.get("title") or "")
+    if not title.strip():
+        raise HTTPException(status_code=400, detail="请填写需求标题")
     identity = {"id": task_id} if task_id else {}
     t = models.Task(
         **identity,
         owner_client_id=owner_id,
-        title=data.get("title") or "未命名",
-        source=data.get("source") or "",
-        note=data.get("note") or "",
+        title=title[:500],
+        source=(data.get("source") or "")[:500],
+        note=(data.get("note") or "")[:50000],
         status=status,
         urgent=data.get("urgent"),
         important=data.get("important"),
-        handler=data.get("handler") or "me",
-        result=data.get("result") or "",
+        handler=(data.get("handler") or "me")[:200],
+        result=(data.get("result") or "")[:100000],
         origin=origin,
-        external_id=data.get("externalId"),
-        external_url=data.get("externalUrl"),
+        external_id=(data.get("externalId") or "")[:200],
+        external_url=(data.get("externalUrl") or "")[:2000],
     )
     from . import task_requirements
     data = dict(data)
@@ -538,7 +625,7 @@ async def put_local_task(session: AsyncSession, owner_id: str, tid: str, data: d
     if current is not None:
         if not task_access.is_owner(current, client) or current.origin != "local":
             return None
-        return await update_task(session, owner_id, tid, data)
+        return await update_task(session, owner_id, tid, data, preserve_sync_text=True)
     try:
         return await create_task(session, owner_id, data, origin="local", task_id=tid)
     except IntegrityError:  # Another window may have inserted this ID during concurrent PUT replay.
@@ -551,13 +638,15 @@ async def put_local_task(session: AsyncSession, owner_id: str, tid: str, data: d
             raise
         if not task_access.is_owner(current, client) or current.origin != "local":
             return None
-        return await update_task(session, owner_id, tid, data)
+        return await update_task(session, owner_id, tid, data, preserve_sync_text=True)
 
 
-async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dict) -> dict | None:
+async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dict,
+                      *, preserve_sync_text: bool = False) -> dict | None:
     from . import task_access
     await task_access.reserve_task_write(session, tid, owner_id)
     client = await session.get(models.Client, owner_id)
+    patch = dict(patch or {})
     t = (await session.execute(select(models.Task).where(
         models.Task.id == tid, task_access.owner_clause(client)
     ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
@@ -568,12 +657,21 @@ async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dic
         from . import task_requirements
         if candidate is None or client is None or not await task_requirements.can_read(session, client, candidate):
             return None
-        return await task_requirements.update_shared(session, client, candidate, dict(patch or {}))
+        if "recur" in patch:
+            patch["recur"] = _validated_recur(patch.get("recur"))
+        if patch.get("assigneeUserId"):
+            patch["assigneeUserId"] = await _validate_assignee(
+                session, owner_id, patch.get("assigneeUserId"))
+        return await task_requirements.update_shared(session, client, candidate, patch)
     prev_status = t.status
     from . import requirement_timeline
     previous_definition = requirement_timeline.definition(t)
     previous_definition_version = int(t.requirement_version or 1)
-    patch = dict(patch or {})
+    if "recur" in patch:
+        patch["recur"] = _validated_recur(patch.get("recur"))
+    if patch.get("assigneeUserId"):
+        patch["assigneeUserId"] = await _validate_assignee(
+            session, owner_id, patch.get("assigneeUserId"))
     from . import task_requirements
     if patch.get("status") == "cancel" and t.status != "cancel":
         from . import task_maintenance
@@ -583,7 +681,8 @@ async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dic
     requirement_edit = "requirementVersion" in patch
     from . import requirement_projects
     await requirement_projects.prepare_update(session, client, t, patch)
-    edit_facts = await task_requirements.apply(session, client, t, patch)
+    edit_facts = await task_requirements.apply(session, client, t, patch,
+                                              preserve_title=preserve_sync_text)
     if requirement_edit and t.requirement_content:
         content = dict(t.requirement_content)
         for key in {"title", "note"}.intersection(patch):
@@ -621,7 +720,7 @@ async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dic
         if k == "start":
             t.start_at = ms_to_dt(v)
         elif k == "due":
-            t.due_at = ms_to_dt(v)
+            t.due_at = ms_to_dt(_validate_due(v))
         elif k == "actualStart":
             t.actual_start_at = ms_to_dt(v)
         elif k == "actualEnd":
@@ -631,7 +730,7 @@ async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dic
         elif k == "remindAt":
             t.remind_at = ms_to_dt(v); t.reminded = False
         elif k == "tags":
-            t.tags = list(v or [])
+            t.tags = _validate_tags(v or [])
         elif k == "deps":
             t.deps = list(v or [])
         else:
@@ -668,6 +767,11 @@ async def update_task(session: AsyncSession, owner_id: str, tid: str, patch: dic
             assignment_notice = await task_assignment_notifications.transition(
                 session, t, owner_uid, "assign",
                 {"fromUserId": prev_assignee, "toUserId": t.assignee_user_id}, actor_name)
+    elif prev_assignee and not t.assignee_user_id:
+        # Clearing the assignee ends a self-claim, even if the owner later
+        # assigns it back to themselves (which sends no assignment notice).
+        from . import task_events
+        task_events.record(session, t.id, "unassign", {"fromUserId": prev_assignee})
     from . import task_notifications
     task_notifications.enqueue(session, t, "task.updated", arrival=event_arrival,
         by=event_by, assignee=t.assignee_user_id, previous_org=previous_org,
@@ -705,14 +809,29 @@ async def purge_task_children(
     """
     if not tids:
         return {}, []
-    from sqlalchemy import delete as _del, update as _update
+    from sqlalchemy import delete as _del
+    from sqlalchemy import update as _update
+
     from .. import automation_models as am
+    from ..conversation_handoff_models import ConversationHandoff
 
     task_ids = list(dict.fromkeys(str(item) for item in tids if item))
     attachments = list((await session.execute(
         select(models.Attachment).where(models.Attachment.task_id.in_(task_ids))
     )).scalars().all())
     storage_refs = [(row.storage_key, row.backend) for row in attachments if row.storage_key]
+    # Retain each transfer's idempotency receipt, but end its ownership of the
+    # deleted task's archive in the same transaction as the attachment rows.
+    handoffs = await session.scalars(select(ConversationHandoff).where(
+        ConversationHandoff.task_id.in_(task_ids)).with_for_update())
+    for handoff in handoffs:
+        if handoff.storage_key:
+            storage_refs.append((handoff.storage_key, handoff.backend))
+            handoff.storage_key, handoff.backend = "", ""
+        pending = (handoff.options or {}).get("legacyBlob")
+        if isinstance(pending, dict) and pending.get("key") and pending.get("backend"):
+            # Content migration keeps this receipt until it completes post-commit cleanup.
+            storage_refs.append((pending["key"], pending["backend"]))
     run_ids = list((await session.execute(
         select(am.WorkflowRun.id).where(am.WorkflowRun.task_id.in_(task_ids))
     )).scalars().all())
@@ -724,6 +843,11 @@ async def purge_task_children(
     )).scalars().all())
 
     out: dict[str, int] = {}
+
+    # A claimed completion must not copy its former requester's snapshot onto a
+    # subsequently recreated task with the same client-provided ID.
+    jobs = models.TaskNotificationOutbox
+    await session.execute(_del(jobs).where(jobs.task_id.in_(task_ids), jobs.payload["closed"].as_boolean().is_(True)))
 
     # Keep the external Issue identity as a tombstone: polling must not recreate
     # a requirement the user deliberately deleted. Stop unsent start writeback.
@@ -782,10 +906,13 @@ async def purge_task_children(
     return out, storage_refs
 
 
-def _delete_task_storage(refs: list[tuple[str, str]]) -> None:
+async def _delete_task_storage(session: AsyncSession, refs: list[tuple[str, str]]) -> None:
     from . import storage
-    for key, backend in refs:
-        storage.delete(key, backend)
+    try:
+        await storage.delete_unreferenced_objects(session, refs)
+    except Exception as exc:
+        # Task deletion is committed. Keep the bytes if ownership cannot be checked.
+        log.warning("Task attachment cleanup deferred (%s)", type(exc).__name__)
 
 
 async def delete_task(session: AsyncSession, owner_id: str, tid: str) -> dict:
@@ -805,7 +932,7 @@ async def delete_task(session: AsyncSession, owner_id: str, tid: str) -> dict:
     task_notifications.enqueue(session, t, "task.deleted", recipients=[c.id for c in recipients],
         recipient_accounts={c.id: c.user_ref or "" for c in recipients}, previous_org=previous_org)
     await session.commit()
-    _delete_task_storage(storage_refs)
+    await _delete_task_storage(session, storage_refs)
     return {"ok": True}
 
 
@@ -832,15 +959,17 @@ async def clear_done(session: AsyncSession, owner_id: str) -> dict:
         task_notifications.enqueue(session, t, "task.deleted", recipients=[c.id for c in viewers],
             recipient_accounts={c.id: c.user_ref or "" for c in viewers})
     await session.commit()
-    _delete_task_storage(storage_refs)
+    await _delete_task_storage(session, storage_refs)
     return {"removed": len(ids)}
 
 
 async def batch_update(session: AsyncSession, owner_id: str, ids: list[str], patch: dict) -> dict:
-    count = rejected = 0
+    missing: list[str] = []
+    rejected = 0
     for tid in ids:
         result = await update_task(session, owner_id, tid, patch)
-        if result is not None:
-            count += 1
-            rejected += int(bool(result.get("statusTransition")))
-    return {"updated": count, "statusRejected": rejected}
+        if result is None:
+            missing.append(tid)
+        elif result.get("statusTransition"):
+            rejected += 1
+    return {"updated": len(ids) - len(missing), "statusRejected": rejected, "missing": missing}

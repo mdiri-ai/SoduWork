@@ -72,7 +72,20 @@
   }
   function render() {
     if (!root || !state) return;
-    const rows = filterRows(state.rows, { query: state.query, translate: t });
+    const matches = filterRows(state.rows, { query: state.query, translate: t });
+    const rows = state.category ? matches.filter(row => row.category === state.category) : matches;
+    const filters = root.querySelector('[data-shortcut-filters]');
+    if (filters) {
+      if (!filters.childElementCount) {
+        filters.innerHTML = [{ id: '', label: '全部' }, ...CATEGORIES].map(item =>
+          '<button type="button" class="sw-btn" data-category="' + item.id + '">' + esc(t(item.label)) + '<span></span></button>').join('');
+      }
+      filters.querySelectorAll('button').forEach(button => {
+        const id = button.dataset.category;
+        button.setAttribute('aria-pressed', String(state.category === id));
+        button.querySelector('span').textContent = id ? matches.filter(row => row.category === id).length : matches.length;
+      });
+    }
     root.querySelector('[data-shortcut-list]').innerHTML = rows.length ? CATEGORIES.map(category => {
       const items = rows.filter(row => row.category === category.id);
       return items.length ? '<section class="shortcut-group" aria-labelledby="shortcut-group-' + category.id + '"><h2 class="shortcut-group-title" id="shortcut-group-' + category.id + '">' + esc(t(category.label)) + '</h2>' + items.map(rowMarkup).join('') + '</section>' : '';
@@ -184,6 +197,12 @@
     if (bound || !root) return;
     bound = true;
     root.addEventListener('click', event => {
+      const filter = event.target.closest('[data-shortcut-filters] button');
+      if (filter?.dataset.category != null) {
+        state.category = filter.dataset.category;
+        state.editingId = ''; state.draft = ''; syncMenu(); render(); status();
+        return;
+      }
       const target = event.target.closest('[data-shortcut-edit],[data-shortcut-save],[data-shortcut-cancel],[data-shortcut-restore],[data-shortcut-replace],[data-shortcut-reset-all]');
       if (!target) return;
       const has = name => target.dataset[name] != null, id = target.closest('[data-shortcut-row]')?.dataset.shortcutRow;
@@ -213,7 +232,7 @@
   function open() {
     root ||= document.getElementById('shortcutsPanel');
     if (!root) return false;
-    state ||= { rows: configuredRows(), query: '', editingId: '', draft: '' };
+    state ||= { rows: configuredRows(), category: '', query: '', editingId: '', draft: '' };
     state.rows = configuredRows();
     root.hidden = false; root.classList.add('show'); bind(); render(); return true;
   }
@@ -223,14 +242,19 @@
   }
   function init() {
     root = document.getElementById('shortcutsPanel');
-    state = { rows: configuredRows(), query: '', editingId: '', draft: '' };
+    state = { rows: configuredRows(), category: '', query: '', editingId: '', draft: '' };
     bind(); syncMenu();
   }
   host.openShortcutSettings = open; host.closeShortcutSettings = close;
   host.addEventListener('soduwork-locale-change', () => { render(); status(); });
-  host.addEventListener('soduwork-store-hydrated', () => { if (state) { state.rows = configuredRows(); syncMenu(); render(); } });
+  function reloadBindings() {
+    if (!state) return;
+    state.rows = configuredRows();
+    syncMenu(); render();
+  }
+  host.addEventListener('soduwork-store-hydrated', reloadBindings);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
-  Object.assign(api, { open, close, capture, getRows: () => (state?.rows || configuredRows()).map(row => ({ ...row })),
+  Object.assign(api, { open, close, capture, reloadBindings, getRows: () => (state?.rows || configuredRows()).map(row => ({ ...row })),
     execute: id => { const row = (state?.rows || configuredRows()).find(row => row.id === id); if (row) execute(row); },
     getBinding: id => (state?.rows || configuredRows()).find(row => row.id === id)?.binding || '', isRecording: () => !!state?.editingId });
   return api;

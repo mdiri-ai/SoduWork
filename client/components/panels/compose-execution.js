@@ -6,6 +6,7 @@
   function bind(panel, onChange) {
     if (!panel || panelRoot === panel) return;
     panelRoot = panel;
+    global.FirstChatReadiness?.bind(panel);
     refresh = onChange;
     const eventRoot = panel;
     if (typeof eventRoot.addEventListener !== 'function') { paint(); return; }
@@ -41,6 +42,7 @@
   function paint() {
     if (!panelRoot) return;
     const cloud = location === 'cloud';
+    global.FirstChatReadiness?.paint();
     const mid = panelRoot.querySelector('.cp-mid');
     mid?.classList.toggle('is-cloud-compose', cloud);
     const composer = panelRoot.querySelector('.cp-box');
@@ -90,6 +92,7 @@
       requestId ||= global.crypto.randomUUID();
       const requestAgentId = selectedLocation === 'cloud' ? global.ComposeRuntime.value() : agentId;
       const result = await api.start({ requestId, agentId: requestAgentId, model: model.modelName || '',
+        ...(model.providerId ? {modelProviderId: model.providerId} : {}),
         text: [...contextPrompts, text].filter(Boolean).join('\n\n'), inputPreparation, attachments, skills: [], plugins: [] });
       if (!result?.ok) throw Error(result?.reason || '云端会话没有创建成功，原消息已保留');
       if (!current()) { requestId = ''; global.petSay?.(owner === ownerScope() ? '云端会话已创建，可从历史会话中打开' : '云端会话已创建，可切回原账号从历史会话中打开'); return false; }

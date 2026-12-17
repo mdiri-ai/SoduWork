@@ -10,7 +10,7 @@ async function create(root, options = {}) {
   signal?.throwIfAborted();
   const config = require('../../main/pi-session/model-config');
   const sessions = require('../../main/pi-session/session');
-  const cwd = path.join(root, 'workspace'), agentDir = path.join(root, 'agent');
+  const cwd = path.join(root, 'workspace'), agentDir = options.agentDir || path.join(root, 'agent');
   fs.mkdirSync(cwd, { recursive: true }); fs.mkdirSync(path.join(agentDir, 'extensions'), { recursive: true });
   const loaded = path.join(root, 'extension-loads.txt'), executed = path.join(root, 'executions.txt');
   fs.writeFileSync(path.join(agentDir, 'settings.json'), JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false } }));
@@ -32,7 +32,7 @@ export default async function(pi) {
     request.on('end', async () => {
       try {
         const body = JSON.parse(raw); requests.push(body);
-        const result = await reply(body, requests.length);
+        const result = await reply(body, requests.length, request.headers);
         if (response.destroyed) return;
         if (typeof result.respond === 'function') { await result.respond(response, body); return; }
         response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -81,7 +81,7 @@ export default async function(pi) {
   signal?.throwIfAborted();
   const model = { id: 'fixture-model', label: 'Local regression model', contextWindow: options.contextWindow || 200000,
     baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1', key: 'isolated-local-fixture',
-    proxyExpiresAt: Date.now() + 3600000 };
+    proxyExpiresAt: Date.now() + 3600000, ...options.modelOptions };
   // Keep local fault-injection traffic off any machine-wide HTTP proxy.
   config.noProxyFor(model.baseUrl);
   const modelsPath = config.writeModels(agentDir, model);

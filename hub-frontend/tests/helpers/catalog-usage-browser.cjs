@@ -70,6 +70,8 @@ async function checkCatalogUsage({ win, js, waitFor, sleep, screenshot, changeLo
     fixtures[keys[0]] = catalog; fixtures[keys[1]] = runtime; fixtures[keys[2]] = usage
     win.setSize(1280, 1000)
     await navigate('models', 'document.querySelectorAll(".model-runtime-live .model-load-card strong").length === 2 && document.querySelectorAll(".model-provider").length === 4', 'model overview fixture')
+    await js('document.querySelector(".model-runtime-overview-toggle").click()')
+    await waitFor('!document.querySelector(".model-runtime-overview-body").hidden', 'overview expanded')
     for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR']) {
       await changeLocale(locale)
       const overview = await readOverview()
@@ -89,7 +91,7 @@ async function checkCatalogUsage({ win, js, waitFor, sleep, screenshot, changeLo
       record('model dimension labels match the selected language ' + locale, JSON.stringify(overview.groups.map(group => group.label)) === JSON.stringify(groupLabels[locale]), overview.groups)
       if (locale === 'zh-CN') {
         record('Chinese model groups explain their dimensions', JSON.stringify(overview.groups.map(group => group.label)) === JSON.stringify(['目录配置', '实时负载', '近一小时请求情况']), overview.groups)
-        record('configured provider does not imply a live health probe', overview.statuses.find(item => item.name === 'Customer gateway 客户网关').status === '已配置' && overview.groups[0].text.includes('配置完整'), overview)
+        record('provider card counts catalog chat models alongside the configuration summary', overview.statuses.find(item => item.name === 'Customer gateway 客户网关').status === '可对话（3）' && overview.groups[0].text.includes('配置完整'), overview)
       }
       if (locale === 'en-US') record('model group labels have no untranslated Chinese', !/[\u3400-\u9fff]/.test(languageSnapshots[locale]), languageSnapshots[locale])
       if (locale === 'ja-JP') record('model group labels use Japanese', /[\u3040-\u30ff]/.test(languageSnapshots[locale]), languageSnapshots[locale])
@@ -117,24 +119,55 @@ async function checkCatalogUsage({ win, js, waitFor, sleep, screenshot, changeLo
     fixtures[keys[1]] = { ...runtime, running: 2, queued: 2, policy: { ...policy, globalConcurrent: 2, queueSize: 2 } }
     win.setSize(1280, 1000)
     await navigate('models', 'document.querySelector(".model-runtime-live .model-load-card strong")?.textContent === "2"', 'saturated capacity')
+    await js('document.querySelector(".model-runtime-overview-toggle").click()')
+    await waitFor('!document.querySelector(".model-runtime-overview-body").hidden', 'saturated overview expanded')
     await changeLocale('zh-CN')
     const saturated = await readOverview()
     record('full concurrent and waiting capacity has truthful bounded meters', saturated.progress.length === 2 && saturated.progress.every(item => item.value === 2 && item.max === 2), saturated)
     await resetScroll(); await screenshot('model-dimensions-full-capacity')
     fixtures[keys[1]] = { ...runtime, running: 0, queued: 0, policy: { ...policy, queueSize: 0 }, lastHour: { started: 0, waitMs: 0, timeout: 0, queueTimeout: 0, rateLimited: 0 }, groups: [] }
     await navigate('models', 'document.querySelector(".model-runtime-live .model-load-card strong")?.textContent === "0"', 'disabled queue and no requests')
+    await js('document.querySelector(".model-runtime-overview-toggle").click()')
+    await waitFor('!document.querySelector(".model-runtime-overview-body").hidden', 'empty overview expanded')
     const empty = await readOverview()
     record('disabled waiting queue is explained and no samples are not zero wait', empty.live[1].text.includes('未启用排队') && empty.recent[0]?.value === '—' && empty.recent.slice(1).every(item => item.value === '0') && !JSON.stringify(empty).includes('NaN'), empty)
     await resetScroll(); await screenshot('model-dimensions-no-queue')
 
     for (const locale of ['zh-CN', 'en-US', 'ja-JP', 'ko-KR']) {
-      await navigate('usage', 'document.querySelectorAll(".ugc-member-table tbody tr").length === 1 && !!document.querySelector(".ugc-plot svg")', 'populated usage fixture')
+      await navigate('usage', '!!document.querySelector("#ugc-tab-members") && !!document.querySelector(".ugc-plot svg")', 'populated usage fixture')
+      await js("document.querySelector('#ugc-tab-members').click()")
       await changeLocale(locale)
+      const usageCopy = {
+        'zh-CN': ['用量明细', '底座与模型', '底座', '模型', '搜索成员', '搜索底座或模型', '没有匹配的结果', '试试其他关键词', '每页条数', '每页 10 条', '模型组合'],
+        'en-US': ['Usage details', 'Agents and models', 'Agent', 'Model', 'Search members', 'Search agents or models', 'No matching results', 'Try a different search term', 'Rows per page', '10 per page', 'Model combinations'],
+        'ja-JP': ['使用量の詳細', 'エージェントとモデル', 'エージェント', 'モデル', 'メンバーを検索', 'エージェントまたはモデルを検索', '一致する結果がありません', '別のキーワードをお試しください', '1ページの表示件数', '1ページに10件', 'モデルの組み合わせ'],
+        'ko-KR': ['사용량 상세', '에이전트 및 모델', '에이전트', '모델', '구성원 검색', '에이전트 또는 모델 검색', '일치하는 결과가 없습니다', '다른 검색어를 입력하세요', '페이지당 행 수', '페이지당 10개', '모델 조합'],
+      }[locale]
+      const memberSearch = await js("document.querySelector('.ugc-detail-search input').getAttribute('aria-label')")
+      record('usage member search uses selected language ' + locale, memberSearch === usageCopy[4], memberSearch)
+      await js("document.querySelector('#ugc-tab-agents').click()")
+      const detailCopy = await js(`(() => {
+        const panel = document.querySelector('.ugc-details');
+        return [panel.querySelector('h3').textContent, document.querySelector('#ugc-tab-agents').firstChild.textContent,
+          ...[...panel.querySelectorAll('th')].slice(0, 2).map(e => e.textContent),
+          panel.querySelector('input').getAttribute('aria-label'), panel.querySelector('select').getAttribute('aria-label'),
+          panel.querySelector('option').textContent, panel.querySelector('.ugc-pager').textContent];
+      })()`)
+      record('usage details labels use selected language ' + locale,
+        JSON.stringify(detailCopy.slice(0, 7)) === JSON.stringify([usageCopy[0], usageCopy[1], usageCopy[2], usageCopy[3], usageCopy[5], usageCopy[8], usageCopy[9]]) && detailCopy[7].includes(usageCopy[10]), detailCopy)
+      await js(`(() => { const input = document.querySelector('.ugc-detail-search input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'no-matching-fixture');
+        input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+      await waitFor('!!document.querySelector(".ugc-details .ugc-empty")', 'localized empty search')
+      const emptyCopy = await js("document.querySelector('.ugc-details .ugc-empty').textContent")
+      record('usage empty search uses selected language ' + locale,
+        emptyCopy.includes(usageCopy[6]) && emptyCopy.includes(usageCopy[7]), emptyCopy)
+      await js("document.querySelector('#ugc-tab-members').click()")
       const copy = await js('(' + function () {
         return { labels: [...document.querySelectorAll('.ugc-metric-head > span')].map(e => e.textContent),
-          record: document.querySelector('.ugc-metric > p').textContent, share: document.querySelector('.ugc-member-table th:last-child').textContent,
+          record: document.querySelector('.ugc-metric > p').textContent, share: document.querySelector('.ugc-detail-table th:nth-child(4)').textContent,
           unit: document.querySelector('.ugc-metric-value > span').textContent, agent: document.querySelector('.ugc-filterbar > label:last-child > span').textContent,
-          user: document.querySelector('.ugc-member b').textContent,
+          user: document.querySelector('.ugc-detail-link').textContent,
           lang: document.documentElement.lang, translation: document.documentElement.getAttribute('translate'),
           notranslate: document.documentElement.classList.contains('notranslate'), meta: document.querySelector('meta[name="google"]')?.content }
       }.toString() + ')()')

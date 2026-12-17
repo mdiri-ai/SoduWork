@@ -37,9 +37,27 @@ My submissions retains each submitted version and its review history when a newe
 - Organization installation state follows the user's account across clients and pins the accepted version. A new version needs explicit upgrade acceptance.
 - Personal disabling/deletion does not remove a published version. Tasks and organization automations remain governed by bindings.
 
+### Plugin marketplace carousel covers
+
+In **Plugins and apps** in the Hub, choose **Recommend**. A plugin with a saved cover can be recommended directly. The Hub validates an existing link, including an approved version’s `coverUrl`, on first use. If the cover is missing or fails validation, upload an image or enter a public HTTP(S) image URL in recommendation settings. Use a standard port and a direct link that requires no redirects or sign-in.
+
+- Use a static PNG, JPEG, or WebP up to 2 MB. Width must be 800–2400 pixels, height 320–1200 pixels, and aspect ratio 16:9 to 3:1. The suggested size is 1200 × 500 pixels.
+- Choose subdued colors and keep the subject centered with space around the edges. The carousel already displays the plugin name, description, and button on the left. Small bright accents are fine, but large areas of vivid color are rejected.
+- The Hub slightly reduces saturation and saves a static preview. Clients display this image even if the remote file changes. Removing a recommendation keeps the cover for reuse.
+
+All marketplace categories share the same carousel, which shows recommendations visible to the employee in catalog order. Switching categories or selecting **Not installed** filters only the list below. Recommended plugins also appear in **All** and in their own category. Searching hides the carousel.
+
+Select a bar at the bottom of the banner to switch plugins. Select the active bar to pause or resume rotation. A single recommendation stays still. Ordinary plugins are recommended only in the marketplace. Workspace apps can still be recommended independently on the Apps page, in chat, and in the main sidebar.
+
 ## Package and version format
 
-A `.soduwork-plugin` ZIP contains root `plugin.json`, at most 10 MB and 300 files. Legacy package extensions remain import-compatible. Optional `workflow.json` may hold the workflow.
+A `.soduwork-plugin` ZIP contains root `plugin.json` and up to 300 entries. Ordinary entries and ZIP overhead have a 10 MiB compressed budget. Inline resources have an 8 MiB aggregate budget. Legacy package extensions remain import-compatible. Optional `workflow.json` may hold the workflow.
+
+For large images, audio or video shared by everyone who installs an app version, place the files beside the draft under `shared-media/`. Reference the absolute package path in the page, for example `<video controls src="/shared-media/demo.mp4"></video>`. The full ZIP may occupy up to 512 MiB. Store the media entries without ZIP compression. Supported extensions are AVIF, JPG, JPEG, GIF, PNG, WebP, MP3, OGG, WAV, M4A, MP4 and WebM. The installed version determines the media available to each authorized viewer. Playback supports byte ranges. Personal cloud records remain scoped to the user.
+
+From the installed desktop app, open its settings and submit it for review. The desktop signs the complete archive locally and streams it to Hub with the selected audience. After approval, authorized users can install the version and view its shared media.
+
+To package from a source checkout with the Hub Python environment, run `python hub-backend/pack_plugin.py --app-draft project/soduwork-plugin-draft.json --output gallery.soduwork-plugin`, then import the archive in the Hub plugin center and publish the reviewed version. The command writes each file’s hash and size to `plugin.json.sharedMedia` and checks the resulting archive. Packages without this native manifest index keep their ordinary resource handling, even when a directory is named `shared-media/`. A loose draft used for desktop installation declares each media path under `sharedMedia` with its lowercase SHA-256 and byte size. The desktop native file picker can import the loose draft or the ZIP and export an installed version for offline use on another device. Browsers with only the legacy local file picker can use Hub administration for media ZIPs over 10 MiB. Hosts behind a reverse proxy need an upload body budget that includes the ZIP and multipart framing.
 
 ```json
 {
@@ -202,6 +220,8 @@ For drafts generated in Pi or Runner conversations, the host rereads the final o
 
 When the output list is full, the host also checks nested package candidates in the workspace. Each rejected draft needs its own correction or replacement. Temporary read or worker failures leave validation pending for a later inspection. Runner keeps the original turn's file changes through hidden repairs.
 
+HTML previews are allowed while Plugin Developer is working. Reading or displaying a preview does not start a repair or install a package. When Plugin Developer is explicitly selected and the workspace has no existing plugin draft, a successful authoring completion with new or changed HTML must also provide an installable plugin, even without a delivery manifest. Newly declared or changed final deliveries have the same requirement, including changes to files referenced by an existing manifest. The host performs at most two repairs in the same logical turn and preserves the HTML preview; installation still requires the user's separate confirmation. Removing the HTML or manifest during repair does not clear the missing-package check. Summary-only replies, clarifications without generated outputs, paused/cancelled/failed turns, ordinary tasks, and unchanged existing drafts or previews do not trigger this check. The boundary is the runtime's successful completion status, not wording or punctuation in the assistant's reply. Requested HTML/report output describes what the finished plugin should do and does not replace the installable package.
+
 A version may declare at most 20 evaluations, each with instruction, credential-free inputs, criteria, and expectedOutputs. Changing them requires review. Administrators select agents/models/Runner labels and secret references; isolated runs retain immutable cases, actual execution location, sizes, and SHA-256.
 
 Contract checks still require a human acceptance decision. Rerunning a case immediately invalidates its previous conclusion. All declared evaluations must pass before enabling a version. Without evaluations, publishing requires explicit risk acceptance; the catalog distinguishes evaluated from reviewed versions.
@@ -238,11 +258,13 @@ entrypoints.automation permits scheduling a version. Schedules retain approved i
 
 ## Packaging resources
 
-Drafts may declare real templates, examples, scripts, assets, references, and UI resources next to soduwork-plugin-draft.json using relative paths. At most 64 files and 8 MB total are allowed under templates/, examples/, assets/, scripts/, references/, or ui/. Reject traversal, symlinks/junctions, key files, and obvious credentials. Credential detection is not a complete audit.
+An installed package page can display public images, audio, video and WOFF fonts from a CDN. List each final HTTPS URL in the package contribution's `source.mediaUrls` and reference that exact URL in HTML or CSS. Use stable URLs with the correct media MIME type. The host streams only declared media and sends no account cookies or authorization headers. Redirects are rejected. Use packaged assets for offline access. Personal app records remain scoped to the signed-in account.
 
-Importing a JSON draft collects declared neighboring files within its selected directory. Missing or escaping resources fail instead of being omitted. ZIP/plugin imports have a 24 MB input limit while resources retain the 8 MB cap. Updated native file selection requires a main-process restart.
+Drafts may declare real templates, examples, scripts, assets, references, and UI resources next to soduwork-plugin-draft.json using relative paths. At most 300 inline files and 8 MiB total are allowed under templates/, examples/, assets/, scripts/, references/, or ui/. Reject traversal, symlinks/junctions, key files, and obvious credentials. Credential detection is not a complete audit.
 
-Installed resources retain contents and SHA-256 per version. Portable JSON includes Base64 data; import on another device does not depend on author paths. Changed resources require a version increment. Conversation resources are prepared at .soduwork/plugins/<key>/<resource-digest>/ in the session workspace; copy templates before editing. Modified caches are not silently overwritten.
+Importing a JSON draft collects declared neighboring files within its selected directory. Missing or escaping resources fail instead of being omitted. ZIP/plugin imports with shared media can reach 512 MiB, with an 8 MiB cap on inline resources. Updated native file selection requires a main-process restart.
+
+Installed resources retain contents and SHA-256 per version. Portable JSON includes Base64 data; import on another device does not depend on author paths. Changed resources require a version increment. Desktop conversations prepare resources under `userData/runner/data/plugin-resource-cache/<session-scope>/<key>/<resource-digest>/`. The active turn receives read access to the verified package directory. Copy templates into the workspace before editing. Older project caches and their local backups stay in place. Link the verified draft or skill package in the final reply using a workspace-relative Markdown link. Installing it requires preflight and user confirmation.
 
 Uploaded organization packages carry equivalent resources under skills/<key>/. Resource bytes round-trip; this does not promise full external package semantics or byte-identical whole archives. Installation saves files without running scripts. UI resources are not automatically mounted; existing UI contributions follow host permissions. Unsupported workflow nodes block editing rather than becoming AI nodes.
 

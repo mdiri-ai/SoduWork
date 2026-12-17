@@ -3,16 +3,17 @@ retains executor routing responsibility.
 """
 from __future__ import annotations
 
-import os
 import hashlib
 import json
+import os
+from types import SimpleNamespace
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import automation_models as am
 from . import ai_exec as _exec
-from . import file_io
+from . import artifact_bytes, artifact_staging, file_io
 
 log = _exec.log
 KINDS_ARTIFACTS = _exec.KINDS_ARTIFACTS
@@ -35,7 +36,7 @@ def _read_local_artifact(wd: str, name: str) -> bytes | None:
         if os.path.commonpath([root, candidate]) != root or not os.path.isfile(candidate):
             return None
         with open(candidate, "rb") as stream:
-            return stream.read()
+            return artifact_bytes.read(stream)
     except (OSError, ValueError):
         return None
 
@@ -52,15 +53,12 @@ async def pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, re
     Remote callers must enter without unrelated database write locks: this
     service never commits an enclosing business intent before slow retrieval.
     """
-    try:
-        return await _pull_artifacts(session, tid, ctx, s, ref, settle)
-    except BaseException:
-        await session.rollback()
-        raise
+    async with artifact_staging.operation(session, tid) as objects:
+        return await _pull_artifacts(session, tid, ctx, s, ref, settle, objects)
 
 
-async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, ref: str = "",
-                          settle: bool = True) -> dict:
+async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, ref: str,
+                          settle: bool, objects: artifact_staging.ObjectList) -> dict:
     """Idempotently import AI files and URLs into the task, record ai.artifacts, and notify the
     creator for review. Adapters only provide artifact bytes.
     """
@@ -68,7 +66,14 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
     from datetime import datetime, timezone
 
     from ..models import Attachment, Task, TaskEvent
-    from . import delivery_manifest, storage, task_events
+    from . import (
+        cloud_output_content,
+        conversation_content,
+        delivery_manifest,
+        storage,
+        task_events,
+    )
+    from .runner_access_policy import content_transaction
     t = await session.get(Task, tid)
     if t is None:
         return {"files": 0, "url": ""}
@@ -99,13 +104,25 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
     _source_session = None
     if ref:
         _source_session = (await session.execute(select(am.ExecutionSession).where(
-            am.ExecutionSession.ref == ref).limit(1))).scalar_one_or_none()
+            am.ExecutionSession.ref == ref, am.ExecutionSession.task_id == tid).limit(1))).scalar_one_or_none()
     _plugin_source = dict(_route.get("plugin") or {})
     _source_run = str(getattr(_source_session, "workflow_run_id", "") or
                       _plugin_source.get("runId") or "")
     _source_node = str(getattr(_source_session, "node_run_id", "") or
                        _plugin_source.get("nodeId") or "")
     _atts = s.get("attachments") or []
+    cloud_owner = None
+    cloud_runner = ""
+    endpoint = None
+    if _atts and conversation_content.is_cloud_task(t):
+        from .conversation_handoffs import dispatch_record
+        handoff = await dispatch_record(session, tid)
+        cloud_runner = str((handoff.options.get("targetSnapshot") or {}).get("runnerId") or "") if handoff else ""
+        if (not cloud_runner or not ref or not handoff.owner_user_id or handoff.owner_user_id != t.owner_user_id
+                or actual_provider != "runner" or (_route.get("runnerId") and _route["runnerId"] != cloud_runner)
+                or (_source_session and (_source_session.task_id != tid or _source_session.runner_id != cloud_runner))):
+            raise ValueError("云端成果未匹配当前会话执行机")
+        cloud_owner = handoff.owner_user_id
     marker = str(s.get("identifier") or "")
     try:
         round_no = max(0, int(s.get("round") or 0))
@@ -137,7 +154,8 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
 
     received, valid, deliverables, evidence, ignored, invalid, known_urls = await receipts_now()
     got: list[str] = []
-    staged = []
+    staged: list[dict] = []
+    oversized = {}
     # For local execution, prefer reading the original workspace file.
     # Process-specific transparent encryption can make another uploader read encrypted bytes.
     # The authorized backend process may read the plaintext from the same path.
@@ -163,25 +181,38 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
         fn = delivery_manifest.normalize_name(a.get("filename") or "")
         if not fn or fn in received:
             continue                                  # Deduplicate within one execution only; rework outputs with the same name create a new version.
-        data = None
-        if wd:
-            data = await file_io.run(_read_local_artifact, wd, fn)
-        if data is None:
-            _fp = _ref_provider or _p(ctx)
-            # Use execution-scoped artifact retrieval whenever a ref is available.
-            # Relative paths such as index.html can repeat across concurrent tasks.
-            if ref and hasattr(_fp, "fetch_attachment_for_sync"):
-                data = await _aio.to_thread(
-                    _fp.fetch_attachment_for_sync, _cfg_of(ctx, _fp), ref, a["id"])
-            else:
-                data = await _aio.to_thread(_fp.fetch_attachment_sync, _cfg_of(ctx, _fp), a["id"])
+        if cloud_owner and endpoint is None:
+            endpoint = await conversation_content.owned_endpoint(session, SimpleNamespace(user_ref=cloud_owner), cloud_runner)
+        try:
+            data = await file_io.run(_read_local_artifact, wd, fn) if wd else None
+            if data is None:
+                _fp = _ref_provider or _p(ctx)
+                # Relative paths can repeat across executions. Prefer a scoped lookup.
+                if ref and hasattr(_fp, "fetch_attachment_for_sync"):
+                    # Cloud status and terminal settlement may already own the
+                    # writer lock. Reuse it for reads as well as capture RPCs.
+                    with content_transaction(session if cloud_owner else None):
+                        data = await _aio.to_thread(_fp.fetch_attachment_for_sync, _cfg_of(ctx, _fp),
+                            ref, a["id"], **({"runner_id": cloud_runner} if cloud_owner else {}))
+                else:
+                    data = await _aio.to_thread(_fp.fetch_attachment_sync, _cfg_of(ctx, _fp), a["id"])
+            if data is not None and len(data) > artifact_bytes.MAX_BYTES:
+                raise artifact_bytes.ArtifactTooLarge(artifact_bytes.MAX_BYTES)
+        except artifact_bytes.ArtifactTooLarge as error:
+            oversized[fn] = str(error)
+            continue
         if data is None:
             continue
         import mimetypes
         import uuid as _uuid
         ctype = mimetypes.guess_type(fn)[0] or "application/octet-stream"
         verification, digest = await file_io.run(_verify_bytes, fn, data, ctype)
-        category = delivery_manifest.classify_name(fn, role="output")
+        # A workflow can explicitly request a screenshot as the result. The
+        # reserved capture directory stays verification-only for every provider.
+        declared_image = a.get("declaredOutput") is True and ctype.startswith("image/")
+        category = delivery_manifest.classify_name(fn, role="output", meta={
+            "category": "primary" if declared_image else None,
+        })
         if verification.get("state") != "passed":
             # Keep damaged deliverables and supporting files visible as failed delivery items.
             # Reclassifying them as process evidence would hide incomplete output packages.
@@ -200,18 +231,24 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
             role = "process"
             ignored.add(fn)
             valid.add(fn)  # Explicit file contracts may accept types that generic evidence classification does not.
-        key = f"ai/{tid}/{_uuid.uuid4().hex[:8]}-{fn}"
-        backend = await _aio.to_thread(storage.put, key, data, ctype)
         # The existing receipt is the primary idempotency record. A stable
         # primary key also fences an insert racing a stale transaction snapshot.
         identity = ({"id": str(_uuid.uuid5(_uuid.NAMESPACE_URL, "soduwork:artifact:" + json.dumps(
             [tid, ref or marker, round_no, fn], ensure_ascii=False, separators=(",", ":"))))}
             if ref or marker else {})
+        content = {}
+        if cloud_owner:
+            content["outputContent"] = await cloud_output_content.save(
+                session, cloud_owner, endpoint, identity["id"], data, ref=ref, file_id=a["id"], digest=digest)
+            key, backend = "", "conversation"
+        else:
+            key = f"ai/{tid}/{_uuid.uuid4().hex}-{fn}"
+            backend = await file_io.run(objects.store, storage.put, key, data, ctype)
         staged.append(dict(**identity, task_id=tid, filename=fn, content_type=ctype, size=len(data),
                                storage_key=key, backend=backend, uploaded_by=who,
                                role=role, source_ref=ref,
                                workflow_run_id=_source_run, node_run_id=_source_node,
-                               evidence_meta={"provider": actual_provider,
+                               evidence_meta={**content, "provider": actual_provider,
                                               "sha256": digest,
                                               "identifier": marker,
                                               **({"round": round_no} if round_no else {}),
@@ -222,14 +259,14 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
         received.add(fn)
     # Downloads and object uploads finish before the first ingestion write.
     # Re-read committed facts, then let the primary key arbitrate any final race.
+    await objects.before_insert(session)
     received, valid, deliverables, evidence, ignored, invalid, known_urls = await receipts_now()
-    got, inserted, discarded = [], [], []
+    got, inserted = [], []
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
     factory = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
     for values in staged:
         if values["filename"] in received:
-            discarded.append((values["storage_key"], values["backend"]))
             continue
         statement = factory(Attachment).values(**values).on_conflict_do_nothing(index_elements=["id"])
         result = await session.execute(statement)
@@ -243,7 +280,6 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
                     or int(old_meta.get("round") or 0) != round_no
                     or old_meta.get("sha256") != values["evidence_meta"]["sha256"]):
                 raise ValueError("Conflicting artifact identity or bytes for the same execution turn")
-            discarded.append((values["storage_key"], values["backend"]))
     # A conflicting inserter committed its attachment and receipt together.
     received, valid, deliverables, evidence, ignored, invalid, known_urls = await receipts_now()
     for values in inserted:
@@ -270,13 +306,16 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
                       if a.get("filename")} - received)
     _dropped = int(s.get("artifactsDropped") or 0) + max(0, len(_atts) - _ATT_CAP)
 
-    async def cleanup_discarded():
-        for key, backend in discarded:
-            try:
-                await _aio.to_thread(storage.delete, key, backend)
-            except Exception:
-                log.warning("Unreferenced duplicate output cleanup deferred for task %s", tid)
-        discarded.clear()
+    if oversized:
+        # A rejected file may be replaced and collected on a later retry. It is
+        # never marked as received and must not poison the next valid receipt.
+        latest = await session.scalar(select(TaskEvent).where(
+            TaskEvent.task_id == tid, TaskEvent.kind == "artifact.delivery_rejected"
+        ).order_by(TaskEvent.at.desc(), TaskEvent.id.desc()).limit(1))
+        rejected = {"ref": ref, "round": round_no, "files": sorted(oversized),
+                    "reason": next(iter(oversized.values()))}
+        if latest is None or latest.detail != rejected:
+            task_events.record(session, tid, "artifact.delivery_rejected", rejected, actor=who)
 
     if got or new_url or new_url_receipt:
         # Record excluded artifact counts in the timeline so incomplete delivery remains visible.
@@ -293,10 +332,9 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
                                                "（都在执行机的工作目录里）" % (len(got), _dropped)}
                                if _dropped else {})}, actor=who)
         await session.commit()
-        await cleanup_discarded()
         # Plugin nodes retain their own review gates; only a settled ordinary
         # execution may enter the shared submission path.
-        if not settle:
+        if not settle and not oversized:
             return {"files": len(got), "url": url, "received": sorted(received),
                     "valid": sorted(valid), "deliverables": sorted(deliverables),
                     "evidence": sorted(evidence), "ignored": sorted(ignored),
@@ -308,7 +346,11 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
     mode = normalize_submission_mode((t.work_routing or {}).get("executionSubmissionMode"),
                                      fallback=default_submission_mode(t))
     submission_error = ""
-    if (settle and s.get("done") and (received or url) and not _source_run
+    if oversized:
+        invalid.extend({"name": name, "reason": reason} for name, reason in oversized.items())
+        submission_error = rejected["reason"]
+        await session.commit()
+    elif (settle and s.get("done") and (received or url) and not _source_run
             and t.status not in {"done", "cancel"} and mode == "auto"):
         from . import delivery_validation
         repaired = await delivery_validation.recheck_components(session, tid, source_ref=ref, round_no=round_no)
@@ -347,7 +389,7 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
                     log.warning("Output review unavailable for %s: %s", tid, error)
                 if candidate_ready:
                     await code_delivery.notify_reviewer(
-                        session, t, url or "?".join(sorted(deliverables)) or "??")
+                        session, t, artifact.id, url or "?".join(sorted(deliverables)) or "??")
             else:
                 submission_error = ("交付文件校验未通过：" + str(invalid[0].get("name") or "") + "（" +
                                     str(invalid[0].get("reason") or "文件校验失败") + "）" if invalid else
@@ -367,7 +409,6 @@ async def _pull_artifacts(session: AsyncSession, tid: str, ctx: dict, s: dict, r
     elif staged:
         # Release a successful no-op conflict transaction before any library RPC.
         await session.commit()
-    await cleanup_discarded()
     return {"files": len(got), "url": url, "received": sorted(received),
             "valid": sorted(valid), "deliverables": sorted(deliverables),
             "evidence": sorted(evidence), "ignored": sorted(ignored),

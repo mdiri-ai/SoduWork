@@ -16,14 +16,16 @@ import sys
 import tempfile
 
 try:
-    from . import runtime_images
+    from . import context_window, runtime_images
 except ImportError:  # Direct script entry used by the source Runner bridge.
+    import context_window
     import runtime_images
 
 SETTINGS_ENV = "QWEN_CODE_SYSTEM_SETTINGS_PATH"
 DEFAULTS_ENV = "QWEN_CODE_SYSTEM_DEFAULTS_PATH"
 MODEL_LABEL_ENV = "SODUWORK_QWEN_MODEL_LABEL"
 MODEL_LABEL = "SoduWork managed model"
+ANONYMOUS_KEY_ENV = "SODUWORK_QWEN_ANONYMOUS_KEY"
 _JSON_COMMENTS = re.compile(r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*[\s\S]*?\*/')
 
 
@@ -103,6 +105,8 @@ def settings(llm: dict, operator: dict, inherited_generation: dict | None = None
     # without imposing a smaller general task budget or editing user settings.
     model["loopProtection"] = "stop"
     generation = model.setdefault("generationConfig", {})
+    window = context_window.resolve(llm)["contextWindow"]
+    generation["contextWindowSize"] = window
     generation.setdefault("modalities", {})["image"] = image
     generation["splitToolMedia"] = True
     providers = result.setdefault("modelProviders", {})
@@ -118,12 +122,17 @@ def settings(llm: dict, operator: dict, inherited_generation: dict | None = None
 
     existing = next((row for row in rows if current_route(row)), {})
     entry_generation = copy.deepcopy(existing.get("generationConfig", inherited_generation or generation))
+    # Provider entries are sealed, so the native compactor cannot inherit the
+    # selected model's window from the top-level generation settings.
+    entry_generation["contextWindowSize"] = window
     entry_generation.setdefault("modalities", {})["image"] = image
     entry_generation["splitToolMedia"] = True
     entry = {**existing, "id": model_id, "name": MODEL_LABEL, "envKey": "OPENAI_API_KEY",
              "baseUrl": "$OPENAI_BASE_URL", "wireApi": existing.get("wireApi", "chat-completions"),
              "generationConfig": entry_generation}
     entry.pop("apiKey", None)
+    if llm.get("localOnly") is True and not llm.get("key"):
+        entry["envKey"] = ANONYMOUS_KEY_ENV
     # The managed route must precede same-name routes under custom providers.
     result["modelProviders"] = {"openai": [entry, *(row for row in rows if not current_route(row))],
                                 **{key: value for key, value in providers.items() if key != "openai"}}
@@ -161,6 +170,12 @@ def configure(env: dict, llm: dict, data_root: str, runtime_ref: str = "") -> No
     env[DEFAULTS_ENV] = str(defaults)
     env[SETTINGS_ENV] = target
     env[MODEL_LABEL_ENV] = MODEL_LABEL
+    # Qwen validates every configured provider's envKey before opening an ACP
+    # session. Keep the anonymous placeholder separate from OPENAI_API_KEY.
+    if llm.get("localOnly") is True and not llm.get("key"):
+        env[ANONYMOUS_KEY_ENV] = "soduwork-anonymous-local"
+    else:
+        env.pop(ANONYMOUS_KEY_ENV, None)
 
 
 def apply_model(client, session_config: dict) -> None:

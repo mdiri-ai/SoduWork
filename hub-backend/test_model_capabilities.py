@@ -24,6 +24,63 @@ from app.services import device_auth, model_config_guard, runtime_images, ai_exe
 
 
 class CapabilityTests(IsolatedDatabase):
+    async def test_check_durations_survive_partial_recheck_and_saved_catalog_reload(self):
+        open_response = probe.model_transport.open_response
+
+        async def delayed(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            return await open_response(*args, **kwargs)
+
+        with patch.object(probe.model_transport, "open_response", side_effect=delayed):
+            response = await self.check()
+        self.assertEqual(response.status_code, 200, response.text)
+        initial = response.json()
+        for check in initial["checks"].values():
+            self.assertGreaterEqual(check["durationMs"], 15)
+            self.assertEqual(check["status"], "passed")
+        self.assertGreaterEqual(initial["checks"]["toolCalling"]["durationMs"], 30)
+        async with self.sessions() as session:
+            saved = (await catalog.catalog(session))["models"][0]["capabilityCheck"]
+        self.assertEqual(saved["checks"], initial["checks"])
+
+        response = await self.check(checks=["streaming"])
+        self.assertEqual(response.status_code, 200, response.text)
+        updated = response.json()
+        self.assertEqual(updated["runSequence"], initial["runSequence"] + 1)
+        self.assertEqual(updated["runtimeRevision"], initial["runtimeRevision"])
+        for key in ("connection", "imageInput", "toolCalling"):
+            self.assertEqual(updated["checks"][key], initial["checks"][key])
+        self.assertGreaterEqual(updated["checks"]["streaming"]["durationMs"], 0)
+        self.assertNotEqual(updated["checks"]["streaming"]["checkedAt"], initial["checks"]["streaming"]["checkedAt"])
+        async with self.sessions() as session:
+            saved = (await catalog.catalog(session))["models"][0]["capabilityCheck"]
+        self.assertEqual(saved["checks"], updated["checks"])
+
+    async def test_creation_receipt_precedes_a_concurrent_edit_after_commit(self):
+        from app.api import admin
+        from app.services import client_domain_events
+        self.app.include_router(admin.router)
+        created = {}
+
+        async def edit_after_commit(_session):
+            async with self.sessions() as session:
+                rows = await catalog.catalog(session)
+                model = next(row for row in rows["models"] if row["id"] == "p:new")
+                created.update(id=model["id"], revision=model["revision"], configRevision=model["configRevision"],
+                               providerRevision=rows["providers"][0]["revision"])
+                saved = await model_config_guard.catalog(session, ModelDef, model["id"], model["revision"])
+                saved.ctx_window = 65536
+                await session.commit()
+
+        with patch.object(client_domain_events, "models_changed", edit_after_commit), patch.object(admin.audit, "log", new=AsyncMock()):
+            response = await self.http.put("/api/v1/admin/model-defs", headers=self.headers["admin"],
+                                           json={"providerId": "p", "name": "new", "expectedRevision": "new"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"ok": True, **created})
+        stale = await self.check(model="new", checks=["connection"], expectedConfigRevision=created["configRevision"])
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(self.requests, [])
+
     async def test_admin_model_edit_persists_capabilities_and_rejects_conflicting_limits(self):
         from app.api import admin
         self.app.include_router(admin.router)
@@ -49,6 +106,78 @@ class CapabilityTests(IsolatedDatabase):
             self.assertEqual(response.status_code, 400, response.text)
         async with self.sessions() as session:
             self.assertEqual((await session.get(ModelDef, "p:model")).ctx_window, 128000)
+
+    async def test_admin_invalid_config_types_do_not_commit_other_changes(self):
+        from app.api import admin
+        self.app.include_router(admin.router)
+        original = {"imageRouting": "auto", "capabilities": {"toolCalling": "supported"}}
+        async with self.sessions() as session:
+            model = await session.get(ModelDef, "p:model")
+            model.config = original
+            model.label = "Original label"
+            await session.commit()
+            revision = model_config_guard.revision(model)
+        for value in ([], ["config"], "invalid", True, 123):
+            with self.subTest(value=value):
+                response = await self.http.put("/api/v1/admin/model-defs", headers=self.headers["admin"],
+                    json={"providerId": "p", "name": "model", "expectedRevision": revision,
+                          "label": "Should not be saved", "enabled": False, "config": value})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.headers.get("X-Error-Code"), "model.config.invalid-object")
+                async with self.sessions() as session:
+                    model = await session.get(ModelDef, "p:model")
+                    self.assertEqual(model.config, original)
+                    self.assertEqual(model.label, "Original label")
+                    self.assertTrue(model.enabled)
+        response = await self.http.put("/api/v1/admin/model-defs", headers=self.headers["admin"],
+            json={"providerId": "p", "name": "invalid-new", "expectedRevision": "new", "config": []})
+        self.assertEqual(response.status_code, 400, response.text)
+        async with self.sessions() as session:
+            self.assertIsNone(await session.get(ModelDef, "p:invalid-new"))
+
+    async def test_admin_edit_after_legacy_read_preserves_manual_capabilities(self):
+        from app.api import admin
+        self.app.include_router(admin.router)
+        declared = {"imageInput": "unknown", "toolCalling": "supported", "streaming": "supported"}
+        for invalid in ({"thinkingFormat": "unrecognized-format"}, {"maxOutputTokens": 512}):
+            with self.subTest(invalid=invalid):
+                original = {"imageRouting": "auto", "capabilities": declared, **invalid}
+                async with self.sessions() as session:
+                    model = await session.get(ModelDef, "p:model")
+                    model.config = original
+                    await session.commit()
+                response = await self.http.get("/api/v1/admin/model-catalog", headers=self.headers["admin"])
+                self.assertEqual(response.status_code, 200, response.text)
+                view = next(row for row in response.json()["models"] if row["id"] == "p:model")
+                self.assertEqual(view["config"]["capabilities"], declared)
+                self.assertEqual(view["capabilityProfile"]["toolCalling"]["source"], "configured")
+                async with self.sessions() as session:
+                    # Reading a legacy row must never silently migrate the database.
+                    self.assertEqual((await session.get(ModelDef, "p:model")).config, original)
+                response = await self.http.put("/api/v1/admin/model-defs", headers=self.headers["admin"],
+                    json={"providerId": "p", "name": "model", "expectedRevision": view["revision"],
+                          "label": "Label-only edit", "modality": "chat", "config": view["config"]})
+                self.assertEqual(response.status_code, 200, response.text)
+                async with self.sessions() as session:
+                    model = await session.get(ModelDef, "p:model")
+                    self.assertEqual(model.config["capabilities"], declared)
+                    self.assertEqual(model.label, "Label-only edit")
+
+    async def test_admin_empty_and_null_config_keep_explicit_reset_compatibility(self):
+        from app.api import admin
+        self.app.include_router(admin.router)
+        for empty in ({}, None):
+            with self.subTest(empty=empty):
+                async with self.sessions() as session:
+                    model = await session.get(ModelDef, "p:model")
+                    model.config = {"capabilities": {"toolCalling": "supported"}}
+                    await session.commit()
+                    revision = model_config_guard.revision(model)
+                response = await self.http.put("/api/v1/admin/model-defs", headers=self.headers["admin"],
+                    json={"providerId": "p", "name": "model", "expectedRevision": revision, "config": empty})
+                self.assertEqual(response.status_code, 200, response.text)
+                async with self.sessions() as session:
+                    self.assertEqual((await session.get(ModelDef, "p:model")).config, {})
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -120,12 +249,24 @@ class CapabilityTests(IsolatedDatabase):
                 status, data = "400 Bad Request", b'{"error":{"message":"image input is not supported"}}'
             elif self.mode == "private-error":
                 status, data = "401 Unauthorized", b'{"error":{"message":"company-private secret internal response"}}'
+            elif self.mode == "plain-tools" and body.get("tools") and body.get("stream"):
+                status, data = "400 Bad Request", b'{"error":{"code":"tools_not_supported"}}'
             elif body.get("stream"):
                 content_type = "text/event-stream"
-                if body.get("tools"):
+                tool_result = next((row for row in body["messages"] if row["role"] == "tool"), None)
+                if tool_result:
+                    if self.mode == "receipt-requires-choice" and "tool_choice" not in body:
+                        status, content_type = "403 Forbidden", "application/json"
+                        data = b'{"error":{"message":"synthetic receipt policy refusal"}}'
+                    else:
+                        data = ("data: " + json.dumps({"choices": [{"index": 0, "delta": {
+                            "content": tool_result["content"]}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n").encode()
+                elif body.get("tools"):
                     if self.mode == "json-tools-only":
                         status, content_type = "400 Bad Request", "application/json"
                         data = b'{"error":{"message":"streamed tools request not accepted"}}'
+                    elif self.mode == "auto-only-tools" and isinstance(body.get("tool_choice"), dict):
+                        data = b'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
                     else:
                         value = re.search(r"value ([a-f0-9]+)", body["messages"][0]["content"])[1]
                         arguments = json.dumps({"value": value})
@@ -142,9 +283,9 @@ class CapabilityTests(IsolatedDatabase):
                             b'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
             else:
                 message = {"content": "OK"}
-                if body["messages"][-1]["role"] == "tool":
-                    result = json.loads(body["messages"][-1]["content"])
-                    message = {"content": result["receipt"]}
+                tool_result = next((row for row in body["messages"] if row["role"] == "tool"), None)
+                if tool_result:
+                    message = {"content": tool_result["content"]}
                 elif body.get("tools"):
                     value = re.search(r"value ([a-f0-9]+)", body["messages"][0]["content"])[1]
                     message = {"tool_calls": [{"id": "call-test", "type": "function", "function": {
@@ -155,7 +296,8 @@ class CapabilityTests(IsolatedDatabase):
                     self.assertNotIn(self.challenge, body["messages"][0]["content"][0]["text"])
                     wrong = str((int(self.challenge[0]) + 1) % 10) + self.challenge[1:]
                     message = {"content": self.challenge if self.mode != "wrong-image" else wrong}
-                data = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
+                finish = "tool_calls" if "tool_calls" in message else "stop"
+                data = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode()
             writer.write(("HTTP/1.1 " + status + "\r\nContent-Type: " + content_type +
                           "\r\nContent-Length: " + str(len(data)) + "\r\nConnection: close\r\n\r\n").encode() + data)
             await writer.drain()
@@ -179,10 +321,10 @@ class CapabilityTests(IsolatedDatabase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(self.requests), 5)
         tool_request = next(body for _, body in self.requests if body.get("tools"))
-        receipt_request = next(body for _, body in self.requests if body["messages"][-1]["role"] == "tool")
+        receipt_request = next(body for _, body in self.requests if any(row["role"] == "tool" for row in body["messages"]))
         self.assertTrue(tool_request["stream"])
-        self.assertFalse(receipt_request["stream"])
-        self.assertNotIn("tools", receipt_request)
+        self.assertTrue(receipt_request["stream"])
+        self.assertEqual(receipt_request["tools"], tool_request["tools"])
         self.assertNotIn("tool_choice", receipt_request)
         self.assertTrue(all("Bearer alice-private" in headers for headers, _ in self.requests))
         self.assertEqual(result["capabilityProfile"]["imageInput"]["source"], "verified")
@@ -218,6 +360,44 @@ class CapabilityTests(IsolatedDatabase):
             self.assertEqual(events[0].target_id, "p:model")
             self.assertEqual(events[0].detail, {"checks": {"connection": "passed"}})
 
+    async def test_single_check_reports_its_own_success_and_retains_other_evidence(self):
+        self.mode = "wrong-image"
+        first = (await self.check(checks=["connection", "imageInput"])).json()
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["checks"]["imageInput"]["status"], "inconclusive")
+
+        response = await self.check(checks=["connection"])
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["checks"]["connection"]["status"], "passed")
+        self.assertEqual(result["checks"]["imageInput"], first["checks"]["imageInput"])
+        self.assertTrue(result["ok"])
+
+    async def test_admin_recheck_repairs_and_persists_cached_named_tool_choice(self):
+        first = await self.check("admin", ["connection"])
+        self.assertEqual(first.status_code, 200, first.text)
+        async with self.sessions() as session:
+            row = (await session.scalars(select(AppSetting).where(
+                AppSetting.key.startswith("model-check-v1:")))).one()
+            saved = json.loads(row.value)
+            saved["compatibility"]["toolChoice"] = "named"
+            row.value = json.dumps(saved)
+            await session.commit()
+
+        self.mode = "auto-only-tools"
+        for expected_choices in (["named", "auto"], ["auto"]):
+            self.requests.clear()
+            response = await self.check("admin", ["toolCalling"])
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["capabilityProfile"]["toolCalling"]["source"], "verified")
+            self.assertEqual(result["capabilityProfile"]["toolCalling"]["state"], "supported")
+            self.assertEqual(result["compatibility"]["toolChoice"], "auto")
+            choices = ["named" if isinstance(body["tool_choice"], dict) else body["tool_choice"]
+                       for _, body in self.requests if "tool_choice" in body]
+            self.assertEqual(choices, expected_choices)
+            self.assertEqual(len(self.requests), len(expected_choices) + 1)
+
     async def test_auth_saved_scope_and_no_arbitrary_endpoint(self):
         self.assertEqual((await self.check("missing")).status_code, 401)
         self.assertEqual((await self.check(baseUrl="https://attacker.invalid")).status_code, 400)
@@ -227,6 +407,37 @@ class CapabilityTests(IsolatedDatabase):
         response = await self.http.post("/api/v1/admin/model-capabilities/check", headers={"Authorization": "Bearer " + no_permission}, json={})
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.requests, [])
+
+    async def test_queued_check_requires_the_saved_configuration_before_contacting_the_provider(self):
+        async with self.sessions() as session:
+            row = (await catalog.catalog(session))["models"][0]
+            previous = row["configRevision"]
+            provider = await session.get(ModelProvider, "p")
+            provider.api_key = "rotated-test-key"
+            await session.commit()
+        async with self.sessions() as session:
+            current = (await catalog.catalog(session))["models"][0]["configRevision"]
+        self.assertNotEqual(previous, current)
+        stale = await self.check(checks=["connection"], expectedConfigRevision=previous)
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(stale.headers.get("X-Error-Code"), "model_config_revision_changed")
+        self.assertEqual(stale.json()["detail"], "模型配置在检测期间已变更，请重新检测")
+        self.assertEqual(self.requests, [])
+        fresh = await self.check(checks=["connection"], expectedConfigRevision=current)
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        self.assertEqual(fresh.json()["checks"]["connection"]["status"], "passed")
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_receipt_probe_uses_runtime_default_choice_and_keeps_independent_stream_check(self):
+        self.mode = "receipt-requires-choice"
+        response = await self.check(checks=["connection", "toolCalling", "streaming"])
+        self.assertEqual(response.status_code, 200)
+        checks = response.json()["checks"]
+        self.assertEqual(checks["connection"]["status"], "passed")
+        self.assertEqual(checks["streaming"]["status"], "passed")
+        self.assertEqual(checks["toolCalling"]["status"], "inconclusive")
+        self.assertEqual(checks["toolCalling"]["code"], "request_rejected")
+        self.assertEqual(checks["toolCalling"]["stage"], "tool_result")
 
     async def test_json_only_tools_do_not_enable_streamed_tool_runtime(self):
         self.mode = "json-tools-only"
@@ -238,6 +449,21 @@ class CapabilityTests(IsolatedDatabase):
         self.assertEqual(result["capabilityProfile"]["toolCalling"]["state"], "unknown")
         self.assertEqual(result["checks"]["streaming"]["status"], "passed")
         self.assertTrue(self.requests[0][1]["stream"])
+
+    async def test_admin_verifies_plain_tool_round_trip_separately_from_text_streaming(self):
+        self.mode = "plain-tools"
+        response = await self.check(checks=["connection", "imageInput", "toolCalling", "streaming"])
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["capabilityProfile"]["toolCalling"]["state"], "supported")
+        self.assertEqual(report["checks"]["toolCalling"]["stage"], "tool_result")
+        self.assertTrue(all(check["status"] == "passed" for check in report["checks"].values()))
+        tool_requests = [body for _, body in self.requests if "tools" in body]
+        self.assertEqual(len(tool_requests), 3)
+        self.assertTrue(tool_requests[0]["stream"])
+        for body in tool_requests[1:]:
+            self.assertEqual(set(body), {"model", "messages", "tools"})
+        self.assertEqual([row["role"] for row in tool_requests[2]["messages"]], ["user", "assistant", "tool"])
 
     async def test_organization_evidence_follows_org_credentials_and_runtime_revision_changes(self):
         async with self.sessions() as session:
@@ -281,18 +507,24 @@ class CapabilityTests(IsolatedDatabase):
             self.assertIsNone(row["capabilityCheck"])
             self.assertEqual(row["capabilityProfile"]["imageInput"]["state"], "unknown")
 
-    async def test_timeout_unsupported_and_bad_answer_have_distinct_truthful_results(self):
+    async def test_timeout_keeps_capability_unconfirmed(self):
         self.mode = "timeout"
         with patch.object(probe, "TIMEOUT", .15):
             result = (await self.check(checks=["imageInput"])).json()
         self.assertEqual(result["checks"]["imageInput"]["status"], "inconclusive")
+        self.assertEqual(result["checks"]["imageInput"]["code"], "timeout")
         self.assertEqual(result["capabilityProfile"]["imageInput"]["state"], "unknown")
+
+    async def test_unsupported_and_bad_answer_have_distinct_truthful_results(self):
+        # Keep timeout cancellation on a separate listener from response checks.
         self.mode = "wrong-image"
         result = (await self.check(checks=["imageInput"])).json()
         self.assertEqual(result["checks"]["imageInput"]["code"], "expected_output_missing")
         self.mode = "unsupported"
         result = (await self.check(checks=["imageInput"])).json()
         self.assertEqual(result["checks"]["imageInput"]["status"], "unsupported")
+        self.assertEqual(result["capabilityProfile"]["imageInput"]["state"], "unsupported")
+        self.assertEqual(result["imageRouting"], "vision-fallback")
         self.mode = "private-error"
         response = await self.check(checks=["connection"])
         self.assertNotIn("company-private", response.text)
@@ -311,6 +543,7 @@ class CapabilityTests(IsolatedDatabase):
         with patch.object(probe, "run", side_effect=changed):
             result = await self.check(checks=["connection"])
         self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.headers.get("X-Error-Code"), "model_config_revision_changed")
 
     async def test_latest_transient_result_preserves_verified_evidence(self):
         first = (await self.check(checks=["imageInput"])).json()
@@ -321,6 +554,37 @@ class CapabilityTests(IsolatedDatabase):
         self.assertEqual(latest["verifiedChecks"]["imageInput"]["status"], "passed")
         self.assertEqual(latest["imageRouting"], "native")
         self.assertEqual(first["runtimeRevision"], latest["runtimeRevision"])
+
+    async def test_image_rejection_preserves_proven_native_route_across_catalog_reads(self):
+        first = (await self.check(checks=["imageInput"])).json()
+        original = first["checks"]["imageInput"]
+        self.assertEqual(original["status"], "passed")
+        self.mode = "unsupported"
+        for _ in range(2):
+            rejected = (await self.check(checks=["imageInput"])).json()
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["checks"]["imageInput"]["status"], "unsupported")
+            self.assertEqual(rejected["verifiedChecks"]["imageInput"], original)
+            self.assertEqual(rejected["runtimeRevision"], first["runtimeRevision"])
+            async with self.sessions() as session:
+                row = (await catalog.catalog(session))["models"][0]
+                self.assertEqual(row["input"], ["text", "image"])
+                self.assertEqual(row["imageRouting"], "native")
+                self.assertEqual(row["capabilityCheck"]["checks"]["imageInput"], rejected["checks"]["imageInput"])
+                self.assertEqual(row["capabilityCheck"]["verifiedChecks"]["imageInput"], original)
+        self.mode = "wrong-image"
+        uncertain = (await self.check(checks=["imageInput"])).json()
+        self.assertEqual(uncertain["checks"]["imageInput"]["status"], "inconclusive")
+        self.assertEqual(uncertain["verifiedChecks"]["imageInput"], original)
+        for evidence in (rejected, uncertain):
+            for declaration, expected_conflict in (("supported", True), ("unsupported", False)):
+                manual = caps.profile({"capabilities": {"imageInput": declaration}}, evidence)["imageInput"]
+                self.assertEqual(manual["state"], declaration)
+                self.assertEqual(bool(manual.get("conflict")), expected_conflict)
+        self.mode = "ok"
+        recovered = (await self.check(checks=["imageInput"])).json()
+        self.assertEqual(recovered["checks"]["imageInput"]["status"], "passed")
+        self.assertEqual(recovered["verifiedChecks"]["imageInput"], recovered["checks"]["imageInput"])
 
     async def test_older_started_run_cannot_overwrite_newer_result(self):
         old = {"configRevision": "same", "runSequence": 1, "checkedAt": "later-finish",
@@ -489,7 +753,7 @@ class CapabilityTests(IsolatedDatabase):
         self.assertEqual(before["capabilityCheck"]["checks"]["toolCalling"]["code"], "legacy_recheck_required")
         self.assertEqual(before["capabilityProfile"]["toolCalling"]["state"], "unknown")
         result = (await self.check(checks=["connection"])).json()
-        self.assertEqual(result["reportVersion"], 2)
+        self.assertEqual(result["reportVersion"], 3)
         self.assertEqual(result["verifiedChecks"]["imageInput"]["status"], "passed")
         self.assertEqual(result["imageRouting"], "native")
         self.assertNotIn("toolCalling", result["verifiedChecks"])
@@ -524,10 +788,12 @@ class CapabilityTests(IsolatedDatabase):
         async with self.sessions() as session:
             revision = model_config_guard.revision(await session.get(Client, "a"))
         response = await self.http.put("/api/v1/my-models", headers=self.headers["a"], json={
-            "expectedRevision": revision, "models": [{**definition, "label": "Renamed own", "ctxWindow": 0,
+            "expectedRevision": revision, "returnRevision": True, "models": [{**definition, "label": "Renamed own", "ctxWindow": 0,
                 "modality": "chat", "config": {"imageRouting": "auto", "capabilities": {"imageInput": "unsupported"}}}]})
         self.assertEqual(response.status_code, 200, response.text)
         own = next(row for row in response.json()["usable"] if row["name"] == "own")
+        async with self.sessions() as session:
+            self.assertEqual(response.json()["revision"], model_config_guard.revision(await session.get(Client, "a")))
         self.assertEqual(own["configRevision"], first["configRevision"])
         self.assertTrue(own["capabilityProfile"]["imageInput"].get("conflict"))
 
@@ -565,6 +831,16 @@ class CapabilityTests(IsolatedDatabase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_output_default_is_separate_from_context_and_small_capability_probe(self):
+        for config, expected in (({}, 16384), ({"maxOutputTokens": 32768}, 32768),
+                                 ({"maxOutputTokens": 65536}, 65536)):
+            cleaned = caps.clean_config(config)
+            caps.validate_limits(131072, cleaned)
+            fields = caps.runtime_fields(cleaned)
+            self.assertEqual(fields["maxOutputTokens"], expected)
+            body, _ = probe._payload({"model": "fixture", "contextWindow": 131072, **fields}, "connection")
+            self.assertEqual(body["max_tokens"], 512)
+
     def test_saved_target_generation_keys_fit_the_mapped_database_column(self):
         from app.services.model_capability_generations import generation_key
         key = generation_key("personal-provider", "synthetic-device", "synthetic-provider")

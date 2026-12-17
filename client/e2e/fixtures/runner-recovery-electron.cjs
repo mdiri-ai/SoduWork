@@ -17,11 +17,12 @@ app.setPath('userData', profile);
 app.setPath('sessionData', path.join(profile, 'session'));
 app.setPath('logs', path.join(profile, 'logs'));
 app.disableHardwareAcceleration();
+app.setAppPath(path.resolve(__dirname, '../..'));
 
 const runtime = require('../../main/runner-runtime');
 runtime.install({ app, ipcMain, identityOf: () => ({
   hub: fixture.hub, clientId: fixture.clientId, secret: fixture.secret,
-}) });
+}), sessionOf: () => fixture.session });
 const snapshots = [];
 let window;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));

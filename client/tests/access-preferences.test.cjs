@@ -16,15 +16,15 @@ function fixture(t, confirm, initialMode) {
     confirmFullAccess: async (...args) => { confirmations.push(args); return confirm ? confirm(...args) : false; } });
   return { app, root, event, wc, confirmations, notifications,
     get: (e = event) => handlers.get('access-preferences-get')(e),
-    remember: (mode, e = event) => handlers.get('access-preferences-remember')(e, { mode }),
+    handlers,
     set: (mode, revision, e = event) => handlers.get('access-preferences-set')(e, { mode, revision }),
     apply: (opts = {}, interactive = true) => preferences.forNewChat(app, opts, interactive) };
 }
 test('default modes persist locally and are applied only to new supported interactive chats', async t => {
   const f = fixture(t);
-  assert.deepEqual(f.get(), { ok: true, mode: 'full', revision: 0 });
-  assert.equal(f.apply({ adapterId: 'pi' }).accessMode, 'full');
-  assert.equal(preferences.hasFullConsent(f.app, {}), true);
+  assert.deepEqual(f.get(), { ok: true, mode: 'standard', revision: 0 });
+  assert.equal(f.apply({ adapterId: 'pi' }).accessMode, 'standard');
+  assert.equal(preferences.hasFullConsent(f.app, {}), false);
   assert.equal(fs.existsSync(path.join(f.root, 'access-preferences.json')), false);
   assert.equal((await f.set('readonly', 0)).ok, true);
   assert.equal(preferences.snapshot(f.app).mode, 'readonly');
@@ -38,15 +38,26 @@ test('default modes persist locally and are applied only to new supported intera
   assert.equal(f.confirmations.length, 0);
   assert.equal(f.notifications.length, 2);
 });
-test('explicit session choices update the remembered mode for the next new chat', async t => {
-  const f = fixture(t);
-  assert.equal((await f.remember('readonly')).ok, true);
-  assert.equal(preferences.snapshot(f.app).mode, 'readonly');
-  assert.equal((await f.remember('full')).ok, true);
-  assert.equal(preferences.snapshot(f.app).mode, 'full');
-  assert.equal(f.notifications.length, 2);
+test('only the device settings route can change the new chat default', async t => {
+  const f = fixture(t, () => true);
+  assert.equal(f.handlers.has('access-preferences-remember'), false);
+  for (const accessMode of ['readonly', 'full']) {
+    assert.equal(f.apply({ accessMode }).accessMode, accessMode);
+    assert.equal(f.apply({}).accessMode, 'standard');
+  }
+  assert.equal(f.notifications.length, 0);
 });
-test('saved standard and readonly defaults survive reload instead of inheriting the new full default', t => {
+test('legacy full requires a device-scoped confirmation, while existing chats retain their own policy', async t => {
+  const f = fixture(t, () => true);
+  fs.writeFileSync(path.join(f.root, 'access-preferences.json'), JSON.stringify({schema: 1, revision: 3, mode:'full', fullConsentVersion:1}));
+  assert.deepEqual(f.get(), { ok:true, mode:'standard', revision:3, needsDefaultConfirmation:true });
+  assert.equal(f.apply({chatId:'old'}).accessMode, undefined);
+  assert.equal(preferences.hasFullConsent(f.app, {}), false);
+  assert.equal((await f.set('full', 3)).ok, true);
+  assert.equal(f.confirmations[0][1].scope, 'default');
+  assert.equal(f.apply({}).accessMode, 'full');
+});
+test('saved standard and readonly defaults survive reload', t => {
   for (const mode of ['standard', 'readonly']) {
     const f = fixture(t, undefined, mode);
     assert.deepEqual(preferences.snapshot(f.app), { mode, revision: 0 });

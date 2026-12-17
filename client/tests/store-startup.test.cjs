@@ -36,7 +36,7 @@ test('a remote skin patch wins over an older config fetch and refreshes the orig
 });
 
 function fixture(api, seed, options) {
-  const values = new Map(Object.entries(seed || {}));
+  const values = seed instanceof Map ? seed : new Map(Object.entries(seed || {}));
   const events = [];
   const timers = [];
   const listeners = new Map();
@@ -81,6 +81,25 @@ function fixture(api, seed, options) {
     initData: vm.runInContext('initData', context),
   };
 }
+
+test('pending before initialization stays idle and login immediately hydrates and subscribes once', async () => {
+  let state = 'pending', reads = 0, connections = 0, registrations = 0;
+  const f = fixture({
+    online: true, clientAuthSnapshot: () => ({ state }),
+    registerClient: async () => { registrations++; return { ok: true, authState: state, activationRequired: state !== 'active' }; },
+    getTasksSnapshot: async () => { reads++; return { online: true, items: [] }; },
+    getConfig: async () => ({}),
+    connectWS: () => { connections++; return () => {}; },
+  });
+  await f.initData();
+  assert.equal(registrations, 0); assert.equal(reads, 0); assert.equal(f.Store._startupPromise, null);
+  assert.equal(f.timers.filter(row => row.interval).length, 0);
+  state = 'active'; f.context.dispatchEvent({ type: 'soduwork-device-auth' }); await settle();
+  assert.equal(reads, 1); assert.equal(connections, 1); assert.equal(f.Store.taskState, 'ready');
+  f.context.dispatchEvent({ type: 'soduwork-device-auth' }); await settle();
+  assert.equal(reads, 1); assert.equal(connections, 1);
+  assert.equal(f.timers.filter(row => row.interval).length, 1);
+});
 
 test('有本地缓存时首屏也不展示缓存，后台校准后就地填入同一任务数组', async () => {
   let releaseRegistration;
@@ -139,6 +158,39 @@ test('任务首屏不等待网络，断网期间保持加载态且不展示缓�
   assert.equal(f.Store.taskState, 'loading');
 });
 
+test('hydration overlays a queued edit batch without changing Hub order, shadow or permission filters', async () => {
+  const items = Array.from({ length: 2000 }, (_, index) => ({
+    id: 'batch-' + index, title: 'Hub ' + index, status: 'todo', origin: 'local',
+    readOnly: index === 10,
+  }));
+  const operations = Array.from({ length: 500 }, (_, index) => ({
+    id: 'batch-' + index, kind: 'patch', data: { title: 'Edited ' + index, status: 'doing' },
+    ...(index === 20 ? { blocked: 'HTTP 409' } : {}),
+  }));
+  operations.push({ id: 'missing', kind: 'patch', data: { title: 'Missing' } },
+    { id: 'unconfirmed', kind: 'put', data: { title: 'Unconfirmed' } });
+  const f = fixture({ online: true, getConfig: async () => ({}),
+    getTasksSnapshot: async () => ({ online: true, items }) }, {
+    soduwork_work_task_ops_v1: JSON.stringify(operations),
+  });
+  const visible = f.Store.tasks;
+  await f.Store.init();
+  assert.equal(f.Store.taskState, 'ready');
+  assert.equal(f.Store.tasks, visible);
+  assert.deepEqual(Array.from(visible, task => task.id), items.map(task => task.id));
+  for (let index = 0; index < items.length; index++) {
+    const edited = index < 500 && index !== 10 && index !== 20;
+    assert.equal(visible[index].title, (edited ? 'Edited ' : 'Hub ') + index);
+    assert.equal(visible[index].status, edited ? 'doing' : 'todo');
+    assert.equal(f.Store._shadow[items[index].id].title, 'Hub ' + index);
+    assert.equal(items[index].status, 'todo');
+  }
+  const pending = f.Store._readTaskOps();
+  assert.equal(pending.some(operation => operation.id === 'batch-10' || operation.id === 'missing'), false);
+  assert.equal(pending.find(operation => operation.id === 'batch-20').blocked, 'HTTP 409');
+  assert.equal(pending.some(operation => operation.id === 'unconfirmed'), true);
+});
+
 test('后台离线时有多少本地任务缓存都不进入任务视图', async () => {
   const api = {
     online: false,
@@ -179,6 +231,56 @@ test('saveCfg 发起即置待同步标记，后台确认送达后才摘除', asy
   await new Promise(r => setImmediate(r));
   assert.equal(putCount >= 1, true, '防抖结束后应向后台推送');
   assert.equal(f.values.get('soduwork_work_cfg_v5_sync_pending'), undefined, '送达后摘除标记');
+});
+
+test('a pending preferences save belongs to the account that edited it', async () => {
+  let user = 'alice';
+  const sent = [];
+  const f = fixture({
+    online: true, registerClient: async () => null, connectWS: () => () => {},
+    taskStorageKey: kind => user + ':' + kind,
+    getTasksSnapshot: async () => ({online: true, items: []}),
+    getConfig: async () => ({theme: user + '-theme'}),
+    syncConfig: async cfg => { sent.push([user, cfg.theme]); return true; }
+  });
+  await f.initData();
+  await f.Store._startupPromise;
+  f.Store.cfg.theme = 'alice-draft';
+  f.Store.saveCfg();
+  user = 'bob';
+  f.Store.beginEnvironmentSwitch();
+  for (const t of f.timers.filter(t => !t.interval)) t.fn();
+  await f.Store.hydrate(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  assert.equal(f.Store.cfg.theme, 'bob-theme');
+  user = 'alice';
+  f.Store.beginEnvironmentSwitch();
+  await f.Store.hydrate(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, [['alice', 'alice-draft']]);
+});
+
+test('an older acknowledgment keeps a newer same-account draft pending', async () => {
+  let acknowledge;
+  const f = fixture({
+    online: true, taskStorageKey: kind => 'alice:' + kind, registerClient: async () => null,
+    getTasksSnapshot: async () => ({online: true, items: []}), getConfig: async () => ({}),
+    connectWS: () => () => {}, syncConfig: () => new Promise(resolve => { acknowledge = resolve; })
+  });
+  await f.initData();
+  await f.Store._startupPromise;
+  f.Store.cfg.theme = 'blue';
+  f.Store.saveCfg();
+  f.Store._syncCfgToHub();
+  const pending = 'soduwork_work_cfg_v5_sync_pending';
+  const draftKey = pending + '@alice:ops';
+  const later = JSON.stringify({...JSON.parse(f.values.get(draftKey)), mute: true});
+  f.values.set(draftKey, later);
+  acknowledge(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.values.get(draftKey), later);
+  assert.equal(f.values.get(pending), '1');
 });
 
 test('有待同步修改时 hydrate 绝不用后台旧值回灌，并补推本地值', async () => {
@@ -405,6 +507,60 @@ test('a locale changed after startup is protected from a late Hub patch', async 
   f.Store._applyConfigPatch({ locale: 'en-US', theme: 'remote' });
   assert.equal(f.Store.cfg.locale, 'ja-JP');
   assert.equal(f.Store.cfg.theme, 'remote');
+});
+
+test('an unrelated save from a lagging window cannot undo a language selection', () => {
+  const key = 'soduwork_work_cfg_v5';
+  const storage = new Map([[key, JSON.stringify({ locale: 'en-US' })]]);
+  const workspace = fixture({}, storage), overlay = fixture({}, storage);
+  let receive;
+  workspace.context.soduWorkAPI = { onBroadcast(fn) { receive = fn; } };
+  for (const { context } of [workspace, overlay]) {
+    context.document.documentElement.dataset = {};
+    for (const file of ['i18n.js', 'win-bridge.js']) {
+      vm.runInContext(fs.readFileSync(path.join(__dirname, '../core', file), 'utf8'), context);
+    }
+  }
+  const i18n = workspace.context.SoduWorkI18n;
+  i18n.setLocale('ko-KR');
+  // The overlay has not processed the workspace's storage or IPC events yet.
+  assert.equal(overlay.Store.cfg.locale, 'en-US');
+  overlay.Store.cfg.petVisible = true;
+  overlay.Store.saveCfg();
+  receive('cfg');
+  assert.equal(i18n.getLocale(), 'ko-KR');
+  assert.equal(workspace.Store.cfg.petVisible, true);
+  assert.equal(JSON.parse(storage.get(key)).locale, 'ko-KR');
+
+  // Even an already stored stale snapshot must not replace the explicit mirror.
+  storage.set(key, JSON.stringify({ locale: 'en-US', petVisible: false }));
+  receive('cfg');
+  assert.equal(workspace.Store.cfg.petVisible, false);
+  assert.equal(workspace.Store.cfg.locale, 'ko-KR');
+  assert.equal(storage.get(key + '_locale'), 'ko-KR');
+  assert.deepEqual(workspace.events.filter(e => e.type === 'soduwork-locale-change').map(e => e.detail.locale),
+    ['en-US', 'ko-KR']);
+});
+
+test('a pending config retry keeps the current device language and the original unrelated edit', async () => {
+  const key = 'soduwork_work_cfg_v5', draft = key + '_sync_pending@alice:ops';
+  const sent = [];
+  const f = fixture({
+    taskStorageKey: kind => 'alice:' + kind,
+    getConfig: async () => ({}),
+    getTasksSnapshot: async () => ({ online: true, items: [] }),
+    syncConfig: async cfg => { sent.push([cfg.locale, cfg.theme]); return true; },
+  }, {
+    [key]: JSON.stringify({ locale: 'ko-KR' }),
+    [key + '_locale']: 'ko-KR',
+    [key + '_locale_explicit']: '1',
+  });
+  f.values.set(draft, JSON.stringify({ ...f.Store.cfg, locale: 'en-US', theme: 'jade' }));
+  await f.Store.init();
+  await settle();
+  assert.deepEqual(sent, [['ko-KR', 'jade']]);
+  assert.equal(f.Store.cfg.locale, 'ko-KR');
+  assert.equal(f.values.has(draft), false);
 });
 
 test('a mirror without local config does not block the first remote locale hydration', async () => {

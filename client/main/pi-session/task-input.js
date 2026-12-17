@@ -1,25 +1,39 @@
 'use strict';
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { taskPrompt } = require('./task-turn');
 const { MAX_BYTES, MAX_FILES } = require('./attachments');
 const { fetchWithDeviceAuthRetry } = require('../device-auth-request');
 
-async function request(identity, route, body) {
+async function request(identity, route, body, startingReceipt = false) {
   const response = await fetchWithDeviceAuthRetry(identity, String(identity.hub).replace(/\/+$/, '') + '/api/v1' + route, {
     method: body ? 'POST' : 'GET', redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20000),
+    ...(startingReceipt && { noAuthReplay: true }),
   });
   let data = {};
-  try { data = await response.json(); }
-  catch (_) { data = {}; }
-  if (!response.ok || data.ok === false) {
+  try { data = (await response.json()) ?? {}; }
+  catch (_) {
+    if (startingReceipt && response.ok && response.status !== 204) {
+      throw Object.assign(Error('无法读取会话确认回执'), { code: 'ACK_RESPONSE_LOST' });
+    }
+    data = {};
+  }
+  require('../requirement-diagnostics.cjs').http(identity, route, body, data, response.status);
+  if (!response.ok || data?.ok === false) {
     const status = Number(response.status) || 0;
     const error = new Error(typeof data.detail === 'string' ? data.detail
+      : typeof data.detail?.message === 'string' ? data.detail.message
       : status === 401 ? '登录已过期，请重新连接 SoduWork 服务后继续'
       : status === 403 ? '当前连接没有执行此操作的权限'
       : '需求服务暂不可用，请稍后重试');
     error.status = status;
-    error.code = typeof data.code === 'string' ? data.code : status === 401 ? 'AUTH_REQUIRED' : status === 403 ? 'PERMISSION_REQUIRED' : 'REQUEST_FAILED';
+    const validation = status === 422 && data.detail && typeof data.detail === 'object' && !Array.isArray(data.detail)
+      ? data.detail : null;
+    error.code = typeof data.code === 'string' ? data.code
+      : typeof validation?.error_code === 'string' ? validation.error_code
+      : status === 401 ? 'AUTH_REQUIRED' : status === 403 ? 'PERMISSION_REQUIRED' : 'REQUEST_FAILED';
     error.authRequired = status === 401 || error.code === 'AUTH_REQUIRED';
     error.permissionRequired = status === 403 || error.code === 'PERMISSION_REQUIRED';
     error.retryable = error.authRequired || error.permissionRequired ? false : status === 0 || status >= 500 || status === 429;
@@ -68,8 +82,12 @@ function latestDeliveryAttachments(rows) {
     .filter(file => String(file?.role || '') !== 'rework_input');
   const hasVersion = delivery.some(file => attachmentRound(file) > 0 || attachmentBatch(file) !== 'legacy');
   if (!hasVersion) return delivery;
+  const isRequirementInput = file => attachmentRound(file) === 0 &&
+    attachmentBatch(file) === 'legacy' && String(file?.role || '') === 'input';
   const batches = new Map();
   delivery.forEach((file, index) => {
+    // Later requirement uploads remain context, but cannot select a delivery batch.
+    if (isRequirementInput(file)) return;
     const key = attachmentBatch(file);
     const previous = batches.get(key) || {key, stamp: -1, index: -1, round: 0};
     previous.stamp = Math.max(previous.stamp, attachmentStamp(file, index));
@@ -84,49 +102,136 @@ function latestDeliveryAttachments(rows) {
     /* Human supplied requirement material has no delivery batch. Keep it as
        context for a correction, while old unversioned outputs must not leak
        into a versioned rework session. */
-    const legacyInput = round === 0 && batch === 'legacy' && String(file?.role || '') === 'input';
-    return legacyInput || (batch === latest.key && (round === latest.round || round === 0));
+    return isRequirementInput(file) || (batch === latest.key && (round === latest.round || round === 0));
   });
 }
 
-async function loadTaskAttachments(identity, route, selection) {
+async function loadTaskAttachments(identity, route, selection, observeList) {
   const options = Array.isArray(selection) ? {selectedIds: selection} : (selection || {});
+  const confirmed = Object.hasOwn(options, 'inputManifest');
+  const manifest = options.inputManifest;
+  const changed = name => new Error('需求附件' + (name ? '「' + String(name).slice(0, 200) + '」' : '') +
+    '自预览后已变化，请重新预览后再派发');
+  if (confirmed) {
+    if (!Array.isArray(manifest) || manifest.length > MAX_FILES) throw changed();
+    const preview = await request(identity, route + '/ai-preview', { inputManifest: manifest });
+    if (preview.carried?.confirmedDispatch !== true || !isDeepStrictEqual(manifest, preview.carried.inputManifest))
+      throw changed();
+  }
   const selectedIds = Array.isArray(options.selectedIds) ? options.selectedIds : null;
   const listed = await request(identity, route + '/attachments');
   const available = Array.isArray(listed) ? listed : listed.attachments || [];
+  if (observeList && (Array.isArray(listed) || Array.isArray(listed?.attachments))) observeList(available);
   const scoped = options.latestDelivery ? latestDeliveryAttachments(available) : available;
-  const files = selectedIds ? scoped.filter(file => selectedIds.includes(file.id)) : scoped;
+  const files = confirmed ? manifest.map(entry => scoped.find(file => file.id === entry.id))
+    : selectedIds ? scoped.filter(file => selectedIds.includes(file.id)) : scoped;
+  if (confirmed) {
+    const missing = files.findIndex(file => !file);
+    if (missing >= 0) throw changed(manifest[missing].name);
+  }
   if (Array.isArray(selectedIds) && selectedIds.some(id => !files.some(file => file.id === id)))
     throw Error('本次验收材料已变化或不可读，请刷新需求后重新分析');
   if (files.length > MAX_FILES) throw new Error('需求附件超过本轮可接收的数量，请先调整附件');
   const attachments = [];
   let bytes = 0;
   for (const file of files) {
+    const name = file.filename || file.name;
+    const expected = confirmed ? manifest[attachments.length] : null;
+    if (expected && name !== expected.name) throw changed(expected.name);
     const response = await fetch(attachmentUrl(identity, file), {
       redirect: 'error', signal: AbortSignal.timeout(30000),
     });
-    if (!response.ok) throw new Error('需求附件未能读取，请重试；本次没有开始执行');
+    if (!response.ok) {
+      if (expected) throw changed(expected.name);
+      throw new Error('需求附件未能读取，请重试；本次没有开始执行');
+    }
     const reader = response.body.getReader(), chunks = [];
+    let fileBytes = 0;
     try {
       for (;;) {
         const part = await reader.read();
         if (part.done) break;
         bytes += part.value.byteLength;
+        fileBytes += part.value.byteLength;
+        if (expected && fileBytes > expected.size) throw changed(expected.name);
         if (bytes > MAX_BYTES) throw new Error('需求附件总大小超过 256 MB');
         chunks.push(Buffer.from(part.value));
       }
     } finally { await reader.cancel().catch(() => {}); }
-    attachments.push({ name: file.filename || file.name, data: Buffer.concat(chunks),
+    const data = Buffer.concat(chunks, fileBytes);
+    if (expected && (fileBytes !== expected.size || createHash('sha256').update(data).digest('hex') !== expected.sha256))
+      throw changed(expected.name);
+    attachments.push({ name, data,
       mimeType: file.contentType || file.content_type || file.mimeType || '',
       attachmentId: String(file.id || file.attachmentId || ''), role: String(file.role || ''),
       evidenceMeta: file.evidenceMeta || {}, sourceRef: String(file.sourceRef || '') });
   }
   return attachments;
 }
+
+async function reworkFileRequirement(identity, route, task, receipt, requestId) {
+  if (typeof receipt.turn?.requiresReworkFiles === 'boolean') return receipt.turn.requiresReworkFiles;
+  if (!requestId) return false;
+  const pending = task.workRouting?.reworkPending;
+  const versionId = pending?.requestId === requestId ? pending.versionId : '';
+  const requiresFiles = (version, manifest) => version.kind === 'files' && !String(manifest?.url || version.url || '').trim() &&
+    Array.isArray(manifest?.primary) && manifest.primary.some(row => row?.name &&
+      !/(?:^|\/)\.soduwork\/evidence\/[^/.][^/]*\.(?:png|jpe?g|gif|webp)$/i.test(row.name));
+  // A current delivery projection is usable only when it identifies this rejected version.
+  for (const delivery of [receipt.task?.delivery, task.delivery]) {
+    if (versionId && delivery?.artifact?.id === versionId && delivery.manifest)
+      return requiresFiles(delivery.artifact, delivery.manifest);
+  }
+  // Older Hubs expose the immutable review target in the executor's task trace.
+  // A task attachment list can contain a different version, even in the same chat.
+  try {
+    const trace = await request(identity, route + '/trace');
+    const review = trace.approvals?.find(row => row.id === requestId && row.taskId === task.id &&
+      row.action === 'review' && row.status === 'rejected' && (!versionId || row.artifactVersionId === versionId));
+    if (!review?.artifactVersionId) return false;
+    if (trace.delivery?.artifact?.id === review.artifactVersionId && trace.delivery.manifest)
+      return requiresFiles(trace.delivery.artifact, trace.delivery.manifest);
+    const version = trace.artifacts?.find(row => row.id === review.artifactVersionId && row.taskId === task.id);
+    return Boolean(version && requiresFiles(version, version.manifest));
+  } catch { return false; }
+}
+
 async function prepare(identity, taskId, conversationId, turnId, instruction, requested = {}, runtime) {
   if (!identity || !identity.hub) throw new Error('请先连接 SoduWork 服务');
+  // Capture the confirmed route before the first Hub read, including for
+  // clients that only submitted a name. Never infer it from a different model.
+  let providerId = requested.modelProviderId;
+  if (!providerId && requested.model && !requested.reuseConversation) {
+    providerId = require('../../core/requirement-session-context').confirmedProvider(
+      requested.model, runtime?.handle?.snapshot?.()?.modelSelection);
+  }
   const route = '/tasks/' + encodeURIComponent(taskId);
   const task = await request(identity, route);
+  const bot = requested.requirementBot;
+  const botAdapter = bot && typeof requested.agentId === 'string' && requested.agentId.startsWith('local:')
+    ? requested.agentId.slice(6) : '';
+  if (bot && (!botAdapter || requested.executionChoice !== 'native' || requested.acceptanceOnly ||
+      requested.submissionMode !== 'auto' || requested.followUp || requested.reuseConversation ||
+      task.repoId || bot.requirementVersion !== task.requirementVersion || bot.updatedAt !== task.updatedAt ||
+      bot.projectId !== (task.projectId || '')))
+    throw Error('自动处理范围已变化，请重新确认需求');
+  require('../requirement-diagnostics.cjs').record('native.prepared', {
+    ...require('../../core/requirement-diagnostics').task(task),taskId,conversationId,turnId,
+    selectedMode:requested.submissionMode,hubKey:identity.hub});
+  // This list is already required for native execution/analysis input. Reuse
+  // the authenticated full response, including a legitimate empty input list.
+  let observeList;
+  if (runtime?.app && runtime.handle?.sessionId === conversationId) {
+    try {
+      const index = require('../conversation/requirement-delivery-index.cjs');
+      const owner = require('../platform-connections/runtime.cjs').scope(identity), hub = identity.hub;
+      const before = index.read(runtime.app, hub, owner, conversationId).tasks[taskId];
+      observeList = rows => {
+        try { index.save(runtime.app, hub, owner, conversationId, taskId, rows, true, before); }
+        catch (_) { /* History metadata is recoverable on the next authorized list. */ }
+      };
+    } catch (_) { /* Legacy execution credentials may not have a local display owner. */ }
+  }
   // Review analysis reads requirement context and attachments without execution or plugin-run receipts.
   // Allow reviewer follow-ups without accidentally starting the requirement.
   if (requested.acceptanceOnly === true) {
@@ -138,20 +243,30 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
       throw new Error('需求附件超过本轮可接收的数量，请先调整附件');
     const attachments = bundle
       ? [await require('./acceptance-bundle').load(identity, route, bundle)]
-      : await loadTaskAttachments(identity, route, acceptance.attachmentIds);
+      : await loadTaskAttachments(identity, route, acceptance.attachmentIds, observeList);
     if (bundle && extraIds.length)
-      attachments.push(...await loadTaskAttachments(identity, route, extraIds));
+      attachments.push(...await loadTaskAttachments(identity, route, extraIds, observeList));
     if (attachments.reduce((size, file) => size + file.data.byteLength, 0) > MAX_BYTES)
       throw new Error('需求附件总大小超过 256 MB');
     return { ...acceptance, attachments };
   }
   const controlled = require('./controlled-task-turn');
+  if (bot) {
+    const bound = controlled.executionSpec(task);
+    if (bound.mode !== 'native' || (bound.agentId && bound.agentId !== requested.agentId))
+      throw Error('需求已有指定执行方式，请手动安排');
+  }
   if (requested.followUp === true && ['done', 'cancel'].includes(task.status)) {
     const error = new Error('需求已经结束'); error.code = 'TASK_FINISHED'; throw error;
   }
   let spec = controlled.executionSpec(task, requested);
+  if (requested.assignmentPluginId && spec.mode !== 'native')
+    throw new Error('所选插件需要本机会话才能执行');
   const reuse = requested.reuseConversation === true;
   const reworkSession = requested.reworkSession === true;
+  const expectedReworkRequestId = reworkSession ? requested.expectedReworkRequestId : undefined;
+  const reworkScope = expectedReworkRequestId ? { expectedReworkRequestId,
+    ...(requested.retryOfTurnId ? { retryOfTurnId: requested.retryOfTurnId } : {}) } : {};
   const explicitNative = requested.executionChoice === 'native';
   const submissionMode = ['auto', 'manual'].includes(String(requested.submissionMode || ''))
     ? String(requested.submissionMode) : '';
@@ -186,6 +301,16 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
   const runnerContinuation = reuse && !explicitNative && (followUp || reworkSession) &&
     spec.mode === 'dispatch' && (/^runner:/.test(spec.agentId) ||
       task.workRouting?.conversationTurn?.executor === 'dispatch');
+  const previous = task.workRouting?.conversationTurn;
+  // A resumed rework may retain its first-send flag if the client lost the acknowledgement.
+  const recoverable = (followUp || reuse && reworkSession && !explicitNative) && previous?.executor === 'native' &&
+    previous.conversationId === conversationId && previous.turnId &&
+    (!expectedReworkRequestId || previous.reworkRequestId === expectedReworkRequestId && !task.workRouting?.reworkPending) &&
+    ['queued', 'running', 'waiting'].includes(previous.state);
+  const confirmed = Object.hasOwn(requested, 'inputManifest');
+  const confirmedRecovery = confirmed && spec.mode === 'native' && recoverable && previous.turnId === turnId;
+  if (confirmed && (runnerContinuation || spec.mode === 'workflow' || (reuse && !confirmedRecovery)))
+    throw new Error('请按当前执行方式重新预览需求附件');
   const assertNativeChoice = current => {
     const routing = current?.workRouting || {}, context = routing.executionContext || {};
     if (routing.selectedStrategy !== 'direct' || routing.workflowBindingId || routing.selectedWorkflowBindingId ||
@@ -198,6 +323,8 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
   const verifyReuse = async (refresh = false, quick = false) => {
     if (!runtime?.handle || runtime.handle.sessionId !== conversationId)
       throw new Error('无法确认原会话，请重新打开后再安排需求');
+    if (bot && !require('./task-access').supportsBotSession(runtime.handle, botAdapter))
+      throw Error('所选底座或权限已变化，请重新确认');
     if (runtime.identityOf) identity = await runtime.identityOf();
     const context = require('../conversation/requirement-context');
     context.assertOwner(runtime.app, runtime.handle, identity);
@@ -229,21 +356,38 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
   // When manually restarting rejected work, include the review feedback in the new turn.
   // Preserve the original feedback rather than relying on a short generic rework request.
   // This gives the executor the actual requested corrections from task details.
-  const rework = (followUp || reworkSession) ? ((task.workRouting || {}).reworkPending || {}) : {};
+  const pendingRework = task.workRouting?.reworkPending;
+  // A native prepare consumes the pending marker. A later attempt can use the
+  // same review instructions only from its authenticated, bound receipt.
+  const previousRework = expectedReworkRequestId && !pendingRework &&
+    previous?.reworkRequestId === expectedReworkRequestId && previous.conversationId === conversationId &&
+    (previous.turnId === requested.retryOfTurnId || previous.turnId === turnId || recoverable)
+    ? previous.reworkContext : undefined;
+  const scopedRework = !expectedReworkRequestId || pendingRework?.requestId === expectedReworkRequestId
+    ? pendingRework : previousRework;
+  const rework = (followUp || reworkSession) ? scopedRework || {} : {};
   const reworkFeedback = String(rework.feedback || '').trim();
   const text = (followUp || reworkSession) ? (String(instruction || '') + (reworkFeedback ?
     ('\n\n【验收打回意见 · ' + (String(rework.actor || '').trim() || '验收人') + '】' + reworkFeedback +
      '\n（验收人已退回上一版交付，本轮请按此意见返修现有交付并重新完整提交，不要从零重做。）') : '')) :
     taskPrompt(task, instruction);
   if (!followUp && text.length > 50000) throw new Error('需求文字超过 50000 字符，请把长材料作为附件后重试；内容没有被截断或执行');
-  let attachments = followUp || runnerContinuation ? [] : await loadTaskAttachments(identity, route,
-    reworkSession ? {latestDelivery: true} : undefined);
+  let attachments = !confirmedRecovery && (followUp || runnerContinuation) ? [] : await loadTaskAttachments(identity, route,
+    confirmed ? {inputManifest: requested.inputManifest} : reworkSession ? {latestDelivery: true} : undefined, observeList);
   const scope = { conversationId, turnId };
   const nativeReceiptScope = () => capturedModel.source === 'device'
     ? { ...scope, modelSource: 'device', modelAgentId: capturedModel.agentId } : scope;
   // Freeze receipt ownership while preparation still has an authenticated account.
   // Queue admission is not execution; only the runtime start acknowledgement records it.
   const startReceipt = spec.mode === 'native' ? runtime?.startReceipts?.forTask(identity, taskId) : null;
+  // An omitted choice on an existing task preserves its saved policy. A new
+  // native default may infer submission only after Hub validates real outputs.
+  const routing = task.workRouting || {};
+  const inferSubmission = spec.mode === 'native' && !submissionMode &&
+    !['manual', 'auto'].includes(dispatchInstructions?.submissionMode) &&
+    (Object.hasOwn(requested, 'submissionMode') && requested.submissionMode === '' ||
+      dispatchInstructions?.submissionMode === 'default' ||
+      !requested.followUp && !routing.executionSubmissionChoice && !routing.executionSubmissionMode);
   let executionStarted = false, startAcknowledged = false;
   // A turn can outlive the 30-minute device session token (long AI runs), so
   // every receipt call re-resolves the identity first; a renewal failure keeps
@@ -256,59 +400,118 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
   };
   const transition = action => freshIdentity()
     .then(id => request(id, route + '/conversation-turn', { action, ...scope, executor: spec.mode,
+      ...(bot && (action === 'prepare' || action === 'start') ? {requirementBot: bot} : {}),
       ...(capturedModel.source === 'device' ? { modelSource: 'device', agentId: capturedModel.agentId } : {}),
+      ...(action === 'prepare' ? reworkScope : {}),
       ...(action === 'prepare' && dispatchInstructions ? {dispatchInstructions} : {}),
+      ...(action === 'prepare' && inferSubmission ? {submissionChoice: 'infer'} : {}),
       ...(spec.continuationRef ? { continuationRef: spec.continuationRef } : {}),
       ...(submissionMode ? { submissionMode } : {}),
       ...(explicitNative && action === 'prepare' ? { executionChoice: 'native',
         agentId: spec.agentId, model: capturedModel.source === 'device' ? '' : spec.model } : {}) }));
   // Freeze bytes before the terminal receipt. The existing durable transport
   // queue retries uploads without re-executing the model or rereading files.
-  let settlementFailed = false;
+  let settlementFailed = false, capturedSettlement = null, settledResult = null;
+  const captureIssue = code => ({action: code === 'capture_failed' ? 'fail' : 'wait', deliveryIssue: {code,
+    reason: code === 'capture_pending' ? '执行已结束，正在收集交付文件；如收集中断，请检查工作区和交付清单后重新交付。' : '交付文件收集失败，尚未提交验收；请检查工作区文件和交付清单，修复后重新交付。'}});
+  const persistCaptured = async () => {
+    const result = await startReceipt.finish(nativeReceiptScope(), capturedSettlement.body,
+      {started: executionStarted && !startAcknowledged, delivery: capturedSettlement.delivery});
+    settlementFailed = false;
+    // Waiting is resumable. Once its receipt is durably accepted, a later
+    // completion must collect the resumed output instead of replaying wait.
+    if (capturedSettlement.body.action === 'wait') capturedSettlement = null;
+    else settledResult = result;
+    return result;
+  };
   const deliverThen = async (action, outcome) => {
     // Controlled executors publish their own artifacts. Scanning this handle's
     // unrelated local cwd can neither collect nor replace those remote results.
     if (spec.mode !== 'native') return transition(action);
+    if (settledResult) return settledResult;
+    // A transport persistence failure is not a model failure. Retry exactly
+    // the frozen completion, including when the turn queue reports failed.
+    if (capturedSettlement && startReceipt) return persistCaptured();
     if (settlementFailed) {
-      // The queue reports a capture failure separately from model completion.
-      // Release the execution receipt so a repair is possible; never mark it complete.
-      if (action !== 'fail') return;
-      return startReceipt ? startReceipt.finish(nativeReceiptScope(), {action:'fail'},
+      return startReceipt ? startReceipt.finish(nativeReceiptScope(), captureIssue('capture_failed'),
         {started:executionStarted && !startAcknowledged}) : transition('fail');
     }
     try {
-      const delivery = await require('./task-delivery.cjs').capture(runtime?.handle, outcome);
+      // A crash during asynchronous capture leaves a durable, scoped waiting
+      // receipt. Restart only reports this interruption; it never rescans a
+      // changed workspace or reruns the completed model.
+      if (startReceipt && action === 'complete') await startReceipt.finish(nativeReceiptScope(),
+        captureIssue('capture_pending'), {started:executionStarted && !startAcknowledged});
+      const contract = (receipt.task?.workRouting || task.workRouting || {}).outputContract || {};
+      const localFileDelivery = requiresReworkFiles || !['repository-change', 'production-release'].includes(contract.kind) &&
+        !String(receipt.task?.artifactUrl || task.artifactUrl || '').trim();
+      const requiresFiles = requiresReworkFiles || localFileDelivery &&
+        [contract.deliverables, contract.expectedArtifacts, contract.outputs].some(rows =>
+          Array.isArray(rows) && rows.some(row => row && typeof row === 'object' &&
+            (typeof row.path === 'string' && row.path.trim() || typeof row.entry === 'string' && row.entry.trim())));
+      const feedback = reworkFeedback || task.workRouting?.reworkPending?.feedback;
+      const texts = feedback || followUp ? [feedback, instruction] : [
+        task.acceptanceCriteria, task.outputRequirements, task.deliverables, task.note, task.description, instruction,
+      ];
+      const paths = localFileDelivery && outcome === 'completed'
+        ? require('./task-output-paths.cjs').outputPaths(contract, texts) : undefined;
+      const requestedFormat = feedback && require('../conversation/delivery-selection').requestedExtension(feedback, {explicitOnly:true});
+      const delivery = await require('./task-delivery.cjs').capture(runtime?.handle, outcome, {taskId,...scope},
+        {requiresFiles, paths, requestedFormat});
+      require('../requirement-diagnostics.cjs').record('native.capture', {taskId,...scope,outcome,
+        fileCount:delivery?.files?.length || 0});
+      // Recovery can reuse a business receipt or mint a new one for the same
+      // visible submission. Freeze that display anchor alongside the bytes.
+      if (delivery && turnId !== scope.turnId && /^[A-Za-z0-9_-]{1,64}$/.test(turnId)) {
+        delivery.submissionId = turnId;
+      }
+      capturedSettlement = {body: {action, ...(submissionMode ? {submissionMode} : {})}, delivery};
       return startReceipt
-        ? await startReceipt.finish(nativeReceiptScope(), {action, ...(submissionMode ? {submissionMode} : {})},
-          {started: executionStarted && !startAcknowledged, delivery})
-        : (delivery && await require('./task-delivery.cjs').send(await freshIdentity(), route, scope, delivery),
+        ? await persistCaptured()
+        : (delivery && await require('./task-delivery.cjs').send(await freshIdentity(), route, scope, delivery, runtime?.app),
           await transition(action));
     } catch (error) {
       settlementFailed = true;
+      require('../requirement-diagnostics.cjs').record('native.capture', {taskId,...scope,ok:false,errorKey:String(error.message || error)});
       throw error;
     }
   };
-  const previous = task.workRouting?.conversationTurn;
-  // A resumed rework may retain its first-send flag if the client lost the acknowledgement.
-  const recoverable = (followUp || reuse && reworkSession && !explicitNative) && previous?.executor === 'native' &&
-    previous.conversationId === conversationId && previous.turnId &&
-    ['queued', 'running', 'waiting'].includes(previous.state);
   const recoveryToken = recoverable ? await runtime?.handle?.claimInterruptedTask?.(taskId) : null;
   const releaseRecovery = typeof recoveryToken === 'string' && recoveryToken
     ? () => runtime.handle.releaseInterruptedTask(taskId, recoveryToken) : null;
+  // A confirmed recovery may use only the original claimed receipt.
+  if (confirmedRecovery && !releaseRecovery) throw new Error('原派发轮次暂不可恢复，请重新打开原会话查看状态');
   if (releaseRecovery) scope.turnId = previous.turnId;
   const receipt = releaseRecovery ? { turn: previous, task } : await transition('prepare');
   if (!releaseRecovery && receipt.turn.state !== 'queued') throw new Error('这项需求已经执行，请刷新后查看结果');
+  if (bot && receipt.turn.requirementBot?.requirementVersion !== bot.requirementVersion) {
+    await transition('cancel').catch(() => {});
+    throw Error('服务端未确认自动处理，请更新 Hub 后重试');
+  }
+  const requireSubmissionAck = inferSubmission &&
+    (Object.hasOwn(requested, 'submissionMode') || dispatchInstructions?.submissionMode === 'default');
+  if (!releaseRecovery && requireSubmissionAck && receipt.task?.workRouting?.executionSubmissionChoice !== 'infer') {
+    await transition('cancel').catch(() => {});
+    throw Error('服务端未确认本次提交方式，请更新 Hub 并刷新需求后重新安排执行。');
+  }
   if (explicitNative) {
     try { assertNativeChoice(receipt.task); }
     catch (error) { await transition('cancel').catch(() => {}); throw error; }
   }
+  const requiresReworkFiles = spec.mode === 'native' && await reworkFileRequirement(identity, route, task, receipt,
+    expectedReworkRequestId || (reworkSession && task.workRouting?.reworkPending?.requestId));
   return {
     text, attachments, task: receipt.task || task,
     executor: spec.mode,
     ...(spec.mode === 'native' && !reuse ? { modelName: capturedModel.source === 'device'
       ? capturedModel.name : String(spec.model || '') } : {}),
+    // Keep a named Hub choice stable if the active provider changes while
+    // preparing attachments. Device references resolve through the local store.
+    ...(spec.mode === 'native' && !reuse && capturedModel.source === 'managed' && spec.model &&
+      requested.model === spec.model && typeof providerId === 'string'
+      ? { modelProviderId: providerId } : {}),
     controlled: spec.mode === 'native' ? null : controlled.create({ task: receipt.task || task, spec, scope,
+      connectorUserText: String(instruction || ''),
       request: async (route, body) => request(await freshIdentity(), route, body) }),
     ...(startReceipt ? { onStarted: async () => {
       executionStarted = true;
@@ -325,6 +528,7 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
           const turn = current.workRouting?.conversationTurn;
           if (turn?.conversationId !== scope.conversationId || turn?.turnId !== scope.turnId ||
               turn?.executor !== 'native' || !['queued', 'running', 'waiting'].includes(turn?.state) ||
+              (expectedReworkRequestId && turn.reworkRequestId !== expectedReworkRequestId) ||
               ['done', 'cancel'].includes(current.status)) throw Error('需求执行状态已变化，请重新打开需求后继续');
           // Runtime interruption proof cannot preserve permissions that changed
           // while the client was offline or waiting to resume this requirement.
@@ -339,24 +543,30 @@ async function prepare(identity, taskId, conversationId, turnId, instruction, re
       }
     },
     beforeRetry: async turn => {
+      if (confirmedRecovery) throw new Error('请重新预览需求附件后安排新的执行轮次');
       // Mint a fresh receipt attempt, but retain this conversation's context.
       // Queue admission freezes a model independently of later picker changes.
       const nextModel = captureModelSource(true, turn?.modelName);
       const next = { conversationId: scope.conversationId, turnId: 'recovery-' + require('node:crypto').randomUUID() };
       const receipt = await request(await freshIdentity(), route + '/conversation-turn',
         { action: 'prepare', ...next, executor: spec.mode,
+          ...(expectedReworkRequestId ? { expectedReworkRequestId, retryOfTurnId: scope.turnId } : {}),
           ...(nextModel.source === 'device' ? { modelSource: 'device', agentId: nextModel.agentId } : {}),
           ...(dispatchInstructions ? {dispatchInstructions} : {}),
+          ...(inferSubmission ? {submissionChoice: 'infer'} : {}),
           ...(spec.continuationRef ? { continuationRef: spec.continuationRef } : {}),
           ...(submissionMode ? { submissionMode } : {}) });
       if (receipt.turn.state !== 'queued') throw new Error('需求状态已变化，请刷新后查看结果');
       scope.turnId = next.turnId;
       capturedModel = nextModel;
       settlementFailed = false;
+      capturedSettlement = null;
+      settledResult = null;
       executionStarted = false;
       startAcknowledged = false;
     },
     afterTurn: status => {
+      require('../requirement-diagnostics.cjs').record('native.terminal', {taskId,...scope,outcome:status});
       const action = { completed: 'complete', failed: 'fail', waiting: 'wait', stopped: 'cancel' }[status] || 'fail';
       return deliverThen(action, status === 'completed' ? 'completed' : 'incomplete');
     },

@@ -17,6 +17,38 @@ function remoteRequirement() {
   location:{mode:'remote'},runner:{runnerId:'isolated-cloud'}}}};
 }
 
+test('an abandoned review cannot navigate after a delayed task lookup', async () => {
+  let release, active = true;
+  const f = fixture({SoduWorkAPI:{getTask:id=>new Promise(resolve=>{release=()=>resolve({id});})}});
+  const open = f.api.open('review','',{source:'acceptance',chatId:'original'},()=>active);
+  active = false;
+  release();
+  assert.equal(await open,false);
+  assert.deepEqual(f.calls,[]);
+});
+
+test('an assigned review-only viewer can open the matching standalone review session', async () => {
+ const f=fixture({SoduWorkAPI:{getTask:async()=>({id:'review',canViewExecution:false,canReview:true})},
+   soduWorkAPI:{conversationSession:{history:async()=>({chats:[{id:'discussion',acceptanceReview:{
+     taskRef:'review',approvalId:'gate',acceptanceMode:'manual'}}]})}}});
+ await f.api.open('review','',{source:'acceptance',acceptanceSession:true,approvalId:'gate'});
+ assert.equal(f.calls[0].payload.chatId,'discussion');
+ assert.equal(f.calls[0].payload.acceptanceSession,true);
+});
+
+test('acceptance intent supersedes an overlapping ordinary navigation for the same task', async () => {
+ let finish, reads=0;
+ const f=fixture({SoduWorkAPI:{getTask:id=>++reads===1 ? new Promise(r=>finish=r) : Promise.resolve({id})}});
+ const ordinary=f.api.open('req','',{source:'task-list'});
+ const review=f.api.open('req','',{source:'acceptance',acceptanceSession:true,acceptanceMode:'auto',approvalId:'gate'});
+ finish({id:'req'});
+ assert.equal(await review,true);
+ assert.equal(await ordinary,false);
+ assert.equal(f.calls.length,1);
+ assert.equal(f.calls[0].payload.acceptanceMode,'auto');
+ assert.equal(f.calls[0].payload.approvalId,'gate');
+});
+
 test('fresh navigation reuses only the persisted matching review and approval',async()=>{
  const rows=[
   {id:'execution',taskId:'req',title:'Same'},
@@ -37,6 +69,17 @@ test('remote requirement viewing bypasses local review history and stale task ma
  assert.equal(f.calls[0].payload.chatId,'task-execution:remote-req');
  assert.equal(f.calls[0].payload.forceNew,false);
  assert.equal(f.calls[0].payload.navigation,true);
+});
+test('an automatically dispatched Issue opens its workflow chat without creating a local conversation', async () => {
+ const task = { id: 'issue-task', kind: 'requirement', status: 'doing', canViewExecution: true,
+  workRouting: { issueDelivery: { state: 'started', runId: 'issue-workflow' } } };
+ const f = fixture({ SoduWorkAPI: { getTask: async () => task },
+  NativeChat: { sessionInfo: () => ({ sessionId: 'empty-local-chat', taskIds: [task.id] }) },
+  soduWorkAPI: { conversationSession: { history: async () => assert.fail('must use the workflow execution') } } });
+ assert.equal(await f.api.open(task.id, 'Issue', { source: 'requirement', navigation: true }), true);
+ assert.equal(f.calls[0].payload.chatId, 'task-execution:issue-task');
+ assert.equal(f.calls[0].payload.forceNew, false);
+ assert.equal(f.calls[0].payload.navigation, true);
 });
 test('remote navigation does not replace explicit review, dispatch, or local execution',()=>{
  const f=fixture(),task=remoteRequirement();
@@ -250,6 +293,34 @@ test('provenance lookup failure or an account switch must not authorize a replac
  const pending=late.api.preferredConversation({id:'task',createdBy:'me',assigneeUserId:'me'});
   await new Promise(setImmediate);late.listeners['soduwork-data-scope-changed']();resolve({ok:true,sessionId:'origin'});
  await assert.rejects(pending);
+});
+
+test('an active or cached standalone review cannot change its native acceptance mode', async () => {
+  for (const away of [false, true]) {
+    let info = {};
+    const f = fixture({ NativeChat: { sessionInfo: () => info },
+      SoduWorkAPI: {getTask: async id => ({id, status:'done'})},
+      WorkspaceHost: {open: async (_, payload) => {
+        f.calls.push(payload);
+        info = {sessionId: payload.chatId || 'review-' + payload.acceptanceMode, acceptanceSession: true,
+          acceptanceMode: payload.acceptanceMode, acceptanceTaskId:'a', acceptanceApprovalId:'gate'};
+        return true;
+      }},
+    });
+    const open = acceptanceMode => f.api.open('a','Delivery',{source:'acceptance',acceptanceSession:true,approvalId:'gate',acceptanceMode});
+    await open('manual');
+    if (away) info = {};
+    await open('auto');
+    assert.equal(f.calls[1].chatId, '');
+    assert.equal(f.calls[1].forceNew, true);
+    await open('manual');
+    assert.equal(f.calls[2].chatId, 'review-manual');
+    assert.equal(f.calls[2].forceNew, false);
+    f.api.forgetAcceptance('a', 'gate');
+    info = {};
+    await open('auto');
+    assert.equal(f.calls[3].forceNew, true);
+  }
 });
 
 test('验收会话语义变化时不复用旧的本地去重缓存', async () => {

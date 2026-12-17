@@ -33,12 +33,14 @@ if (typeof electron === 'string') {
     keychain: process.platform === 'darwin' ? 'Chromium test keychain' : 'Platform safeStorage backend',
     boundary: 'Actual Electron model page, api.js, production local-model IPC and safeStorage encryption API; macOS test keychain, synthetic loopback Hub, native pointer clicks and Chromium typing. No real account, user profile, provider or model call; no system keychain permission validation.' };
   const key = 'synthetic-local-model-key', hubWrites = [], blocked = [], requests = [];
-  const managed = { revision: 'fixture-1', providers: ['company-first', 'company-second'].map(id => ({
+  const managed = { revision: 'fixture-1', defaultModels: { pi: 'shared-model' }, providers: ['company-first', 'company-second'].map(id => ({
     id, name: id, baseUrl: 'https://fixture.invalid/v1', kind: 'openai-compat', keySet: true,
     modelNames: ['shared-model'], modelDefs: [{ name: 'shared-model', label: 'Shared model', modality: 'chat' }],
   })), myModels: [], usable: ['company-first', 'company-second'].map(providerId => ({
     providerId, name: 'shared-model', label: 'Shared model', keyFrom: 'org' })), mediaUsable: {} };
-  let win, server, hub, localId, holdLocalSaves = false, failedHubWrites = 0;
+  managed.providers.push({id:'custom-personal-fixture', name:'Personal Hub service', personal:true,
+    baseUrl:'https://personal.example.invalid/v1', kind:'openai-compat', modelNames:[], modelDefs:[]});
+  let win, composer, server, hub, localId, holdLocalSaves = false, failedHubWrites = 0;
   const pendingLocalSaves = [];
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const js = code => win.webContents.executeJavaScript(code, true);
@@ -63,6 +65,11 @@ if (typeof electron === 'string') {
       if(e.disabled||!e.contains(document.elementFromPoint(x,y)))throw Error('Target is not clickable');return{x,y};})()`);
     for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
     await delay(40);
+  }
+  const selectedTab = () => js(`document.querySelector('button[data-model-tab][aria-selected="true"]')?.dataset.modelTab`);
+  async function selectTab(name) {
+    if (await selectedTab() !== name) await click('button[data-model-tab="' + name + '"]');
+    assert.equal(await selectedTab(), name);
   }
   async function fill(selector, value) {
     await click(selector);
@@ -123,6 +130,7 @@ if (typeof electron === 'string') {
     ipcMain.handle('fixture-before-local-save', () => holdLocalSaves
       ? new Promise(resolve => pendingLocalSaves.push(resolve)) : undefined);
     const store = require('../main/local-model-store.cjs');
+    ipcMain.on('fixture-models-changed', () => composer?.webContents.send('models-changed'));
     const preload = path.join(temp, 'preload.cjs');
     fs.writeFileSync(preload, `const {contextBridge,ipcRenderer}=require('electron'); let closeDeskWindowCalls=0;
       contextBridge.exposeInMainWorld('soduWorkAPI',{
@@ -130,9 +138,11 @@ if (typeof electron === 'string') {
         localModels:{get:()=>ipcRenderer.invoke('local-models-get'),save:async input=>{
           await ipcRenderer.invoke('fixture-before-local-save');return ipcRenderer.invoke('local-models-save',input)},
           test:(id,name)=>ipcRenderer.invoke('local-models-test',id,name)},
+        broadcast:domain=>{if(domain==='models')ipcRenderer.send('fixture-models-changed')},
+        onModelsChanged:fn=>{ipcRenderer.on('models-changed',fn);return ()=>ipcRenderer.removeListener('models-changed',fn)},
         closeDeskWindow:()=>{closeDeskWindowCalls++},
         getCloseDeskWindowCalls:()=>closeDeskWindowCalls});`);
-    const styles = ['theme/variables.css', 'components/panels/panels-schedules.css', 'components/panels/panels-agents.css',
+    const styles = ['theme/variables.css', 'theme/buttons.css', 'components/panels/panels-schedules.css', 'components/panels/panels-agents.css',
       'components/panels/panels-connections.css', 'components/panels/model-capabilities.css',
       'components/workspace/workspace-shell.css', 'components/workspace/workspace-page-layout.css', 'desk-window.css',
       'theme/workspace-experience.css', 'theme/workspace-page-heads.css'];
@@ -148,8 +158,15 @@ if (typeof electron === 'string') {
       preload, sandbox: true, contextIsolation: true, nodeIntegration: false, offscreen: true, backgroundThrottling: false,
       partition: 'local-model-catalog-' + require('node:crypto').randomUUID() } });
     const desk = pathToFileURL(path.join(client, 'desk.html')).href;
+    const composeUrl = desk + '?view=compose';
+    const composeHtml = '<!doctype html><meta charset="utf-8"><div class="cp-modelwrap">' +
+      '<button id="cpModelBtn"><span id="cpModelName"></span></button><div id="cpModelPop"></div></div>' +
+      ['core/api-work-plugins.js', 'api.js', 'core/model-choice.js', 'components/panels/panels-compose-model-picker.js']
+        .map(file => '<script src="' + file + '"></script>').join('') +
+      '<script>ComposeModelPicker.bind({api:()=>soduWorkAPI})</script>';
     win.webContents.session.protocol.handle('file', request => request.url === desk
       ? new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+      : request.url === composeUrl ? new Response(composeHtml, { headers: { 'content-type': 'text/html; charset=utf-8' } })
       : net.fetch(request.url, { bypassCustomProtocolHandlers: true }));
     win.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (request, done) => {
       const allowed = new URL(request.url).origin === hub;
@@ -162,22 +179,65 @@ if (typeof electron === 'string') {
     const human = fs.readFileSync(path.join(client, 'components/pet/pet-ui.js'), 'utf8');
     await js(human.slice(human.indexOf('function _humanErr('), human.indexOf('/* Speech bubbles. */')));
     await click('#mdAddInline'); localId = await js('document.querySelector("[data-pname]").dataset.pname');
-    await fill('[data-pname]', 'Synthetic local service'); await click('#mdSave');
+    assert.equal(await selectedTab(), 'connection', 'new providers open at the connection form');
+    assert.equal(await js('document.querySelector(".md-nav-item.is-selected .cfg-nav-copy b").textContent'), '未命名服务');
+    assert.equal(await js('document.querySelector("[data-pdelete]").textContent'), '取消添加');
+    await fill('[data-pname]', 'Synthetic local service'); await selectTab('models'); await click('#mdSave');
     await until('!_mdSaveFlight && document.getElementById("md-url-error")?.textContent === "请填写 API 地址"');
     assert.equal(await js('notices.includes("请填写 API 地址")'), false);
     assert.equal(store.get().revision, 0);
     assert.equal(await js('document.querySelector(".cfg-state.is-draft").textContent'), '未保存');
     assert.equal(await js('document.querySelector("[data-purl]").getAttribute("aria-invalid")'), 'true');
+    assert.equal(await selectedTab(), 'connection', 'validation reveals the invalid field');
+    assert.equal(await js('document.activeElement.matches("[data-purl]")'), true);
     await js('closeModelsPanel(); openModelsPanel()'); await until('_mdLoadState === "ready"');
     assert.equal(await js('document.querySelector("[data-pname]").value'), 'Synthetic local service');
     assert.equal(await js('document.querySelector("#mdSave").disabled'), false);
-    assert.equal(await js('document.querySelector("#mdSave").textContent'), '保存');
+    assert.equal(await js('document.querySelector("#mdSave").textContent'), '保存全部设置');
     assert.equal(store.get().providers.length, 0);
     record('An incomplete service reports its field error and remains unsaved after reopening without a durable write');
     await fill('[data-purl]', 'http://127.0.0.1:1/v1');
-    await fill('[data-pkey]', key); await click('[data-mdeditor] summary');
-    await fill('[data-padd]', 'shared-model'); await fill('[data-mdlabel]', 'Local model'); await click('[data-madd]');
-    await assertLocalCount(1); await js('window.pickerRefreshFailures=1'); await click('#mdSave'); await saved(1);
+    await fill('[data-pkey]', key); await selectTab('models');
+    assert.equal(await js('document.querySelector("[data-mdeditor]")'), null);
+    await click('[data-mdsetup]');
+    assert.equal(await selectedTab(), 'connection');
+    assert.equal(store.get().revision, 0, 'Add model cannot save a service draft');
+    await assertLocalCount(0);
+    await selectTab('connection');
+    assert.equal(await js('document.querySelector("[data-pkey]").value'), key, 'tab changes keep the unsaved key');
+    await js('window.pickerRefreshFailures=1'); await click('#mdSave');
+    await until('_mdLoadState==="ready"&&!_mdSaveFlight&&_mdData.localRevision===1');
+    assert.equal(await selectedTab(), 'models', 'first save opens the model list');
+    assert.equal(store.get().myModels.length, 0, 'Saving the service leaves the model form unsubmitted');
+    assert.equal(await js('document.querySelector("[data-padd]").value'), '');
+    assert.match(await js('document.querySelector("#md-models-panel").innerText'), /还没有添加模型/);
+    assert.equal(await js('document.querySelectorAll("[data-mdadd]").length'), 1);
+    assert.ok(await js('document.querySelector(".md-tab-row [data-mdadd]").offsetWidth > 0'));
+    await shot('empty-model-list');
+    assert.equal(await js('document.activeElement.dataset.mdadd'), localId, 'first save reveals the next action');
+    await click('[data-mdadd]');
+    assert.equal(await js('document.querySelector(".md-empty-list").offsetHeight'), 0);
+    assert.equal(await js('document.activeElement.dataset.padd'), localId);
+    await fill('[data-padd]', 'shared-model'); await fill('[data-mdlabel]', 'Local model');
+    assert.equal(await js('document.querySelector("[data-paddtype]").value'), 'chat');
+    composer = new BrowserWindow({ show: false, webPreferences: {
+      session: win.webContents.session, preload, sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    const compose = script => composer.webContents.executeJavaScript(script, true);
+    await composer.loadURL(composeUrl);
+    await compose('ComposeModelPicker.refresh(true)');
+    await compose('document.getElementById("cpModelBtn").click()');
+    await compose('document.querySelector("[data-model=shared-model]").click()');
+    await click('[data-madd]'); await saved(2);
+    assert.equal(await js('document.querySelector(".md-pi-guidance b").textContent'), '本地 Pi 可选的对话模型：1 个');
+    const localRef = store.get().usable[0].name;
+    const row = 'document.querySelector(' + JSON.stringify('[data-model="' + localRef + '"]') + ')';
+    for (let i = 0; i < 100 && !await compose('!!' + row); i++) await delay(50);
+    assert.equal(await compose('ComposeModelPicker.value().modelName'), 'shared-model');
+    await compose('document.getElementById("cpModelBtn").click()');
+    await compose(row + '.click()');
+    assert.equal(await compose('ComposeModelPicker.value().modelName'), localRef);
+    assert.equal(await compose('SoduWorkAPI.myModels().then(catalog => catalog.defaultModels.pi)'), 'shared-model');
+    record('Saving a provider guides to its chat form and broadcasts the new selectable choice to a separate Pi composer');
     assert.equal(await js('notices.some(message=>message.includes("模型配置已保存"))'), true);
     assert.equal(await js('notices.some(message=>message.includes("没存上"))'), false);
     await js('window.pickerRefreshFailures=0');
@@ -190,40 +250,48 @@ if (typeof electron === 'string') {
 
     await win.loadURL(desk); await until('_mdLoadState==="ready"');
     await click('[data-mdselect="' + localId + '"]'); await assertLocalCount(1);
+    assert.equal(await selectedTab(), 'models', 'configured providers open at their models');
+    await selectTab('connection');
     assert.equal(await js('document.querySelector("[data-pkey]").value'), '');
-    await click('[data-mdedit]'); await fill('[data-mdlabel]', 'Edited local label'); await click('[data-madd]');
+    await selectTab('models');
+    await click('[data-mdedit]'); await fill('[data-mdlabel]', 'Edited local label'); await click('[data-madd]'); await saved(3);
     assert.equal(await js('_mdMyModels.find(row=>row.localOnly).label'), 'Edited local label');
-    await click('#mdSave'); await saved(2);
     assert.equal(store.get().myModels[0].label, 'Edited local label');
     record('Reload and same-ID editing retain one local row without treating its mirror as a duplicate');
 
-    await click('[data-mdedit]'); await fill('[data-padd]', 'renamed-local-model'); await click('[data-madd]');
+    await click('[data-mdedit]'); await fill('[data-padd]', 'renamed-local-model'); await click('[data-madd]'); await saved(4);
     await assertLocalCount(1);
     assert.equal(await js('document.querySelector(".md-model-list").textContent.includes("shared-model")'), false);
-    await click('#mdSave'); await saved(3);
     assert.equal(store.get().myModels[0].name, 'renamed-local-model');
     await js('document.querySelector(".md-model-row").scrollIntoView({block:"center"})'); await delay(80);
+    await shot('local-model-single-row');
+    await selectTab('connection');
+    await click('.md-test-help summary');
     const localCredentials = await js('document.querySelector(".md-credentials").innerText');
     assert.match(localCredentials, /本地访问密钥已配置/);
     assert.match(localCredentials, /不使用 Hub 模型额度/);
     assert.doesNotMatch(localCredentials, /个人额度|公司凭据/);
     assert.equal(await js('document.querySelector("[data-pclear]").getAttribute("aria-label")'), '移除本地密钥');
-    await shot('local-model-single-row');
     record('Renaming replaces the visible and persisted local ID without a stale organization row');
 
     for (const id of ['company-first', 'company-second']) {
       await click('[data-mdselect="' + id + '"]');
+      assert.equal(await selectedTab(), 'models', 'a read-only service opens at its models');
       assert.equal(await js('document.querySelectorAll(".md-model-row").length'), 1);
       assert.equal(await js('document.querySelectorAll("[data-mdedit]").length'), 0);
-      assert.equal(await js('document.querySelector(".md-model-list").textContent.includes("Shared model")'), true);
+      assert.equal(await js('document.querySelector(".md-model-list").innerText.includes("Shared model")'), true);
+      await selectTab('connection');
+      assert.equal(await js('document.querySelector(".md-settings-section input").readOnly'), true);
+      assert.equal(await js('document.querySelector("[data-purl]")'), null);
     }
     record('Identical model names from separate Hub providers remain visible and organization-managed');
 
-    await click('[data-mdselect="' + localId + '"]'); await click('[data-mdedit]');
+    await click('[data-mdselect="' + localId + '"]'); await selectTab('models'); await click('[data-mdedit]');
     await fill('[data-mdlabel]', 'Draft for removed model');
     await js('window.removedEditor=document.querySelector("[data-mdeditor]");window.removedApply=removedEditor.querySelector("[data-madd]");');
+    await click('[data-mdcancel]');
     holdLocalSaves = true; await click('[data-mdel]'); await waitForLocalSave();
-    assert.equal(store.get().revision, 3, 'the deletion has not reached the production store');
+    assert.equal(store.get().revision, 4, 'the deletion has not reached the production store');
     assert.equal(store.get().myModels.length, 1);
     assert.equal(await js('document.getElementById("mdSave").disabled'), true);
     assert.equal(await js('_mdSave(false)===_mdSave(false)'), true, 'reentrant saves share the pending operation');
@@ -233,44 +301,49 @@ if (typeof electron === 'string') {
     await js('removedApply.click();removedEditor.querySelector("[data-padd]").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));');
     assert.equal(await js('_mdMyModels.length'), 0, 'detached callbacks cannot reinsert a removed model during save');
     releaseLocalSaves();
-    await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision>=4'); await assertLocalCount(0);
+    await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision>=5'); await assertLocalCount(0);
     assert.equal(store.get().myModels.length, 0);
     assert.equal(store.get().providers.length, 1);
     assert.equal(store.get().providers[0].keySet, true, 'model removal preserves its provider credential');
     await js(`closeModelsPanel();openModelsPanel({editor:true,providerId:${JSON.stringify(localId)}});`);
-    await until('_mdLoadState==="ready"'); await assertLocalCount(0);
+    await until('_mdLoadState==="ready"'); await selectTab('models'); await assertLocalCount(0);
     assert.equal(await js('document.querySelector("[data-padd]").value'), '');
     await win.loadURL(desk); await until('_mdLoadState==="ready"');
     await click('[data-mdselect="' + localId + '"]'); await assertLocalCount(0);
+    await selectTab('models');
     record('Deleting the edited model clears its draft, rejects detached callbacks during save and stays removed after reopening');
 
     for (const name of ['retained-model', 'removed-sibling']) {
-      await click('[data-mdeditor] summary'); await fill('[data-padd]', name); await click('[data-madd]');
+      await click('[data-mdadd]');
+      await fill('[data-padd]', name); await click('[data-madd]');
     }
-    await click('#mdSave'); await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision>=5');
+    await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision===7');
     await assertLocalCount(2);
     await click('[data-mdedit="' + localId + '|0"]'); await fill('[data-mdlabel]', 'Retained unsaved label');
-    await click('[data-mdel="' + localId + '|1"]'); await saved(6);
+    await click('[data-mdel="' + localId + '|1"]'); await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision===8');
+    assert.equal(await js('document.querySelectorAll(".md-inline-edit").length'), 1);
+    assert.equal(await js('document.querySelectorAll(".md-model-row").length'), 0);
     assert.equal(await js('document.querySelector("[data-padd]").value'), 'retained-model');
     assert.equal(await js('document.querySelector("[data-mdlabel]").value'), 'Retained unsaved label');
     assert.equal(await js(`_mdDrafts.get(${JSON.stringify(localId)}).original`), 'retained-model');
-    await click('[data-madd]'); await click('#mdSave'); await saved(7);
+    await click('[data-madd]'); await saved(9);
     assert.equal(store.get().myModels[0].label, 'Retained unsaved label');
     record('Deleting another row preserves the current edit draft and its unsaved fields through save and reload');
 
     await click('[data-mdedit]'); await fill('[data-mdlabel]', 'Draft for removed provider');
+    await selectTab('connection');
     await click('[data-pdelete]');
     await js('window.providerEditor=document.querySelector("[data-mdeditor]");window.providerApply=providerEditor.querySelector("[data-madd]");');
     await until('document.querySelector("[data-md-delete-confirm]")?.disabled===false');
     holdLocalSaves = true; await click('[data-md-delete-confirm]'); await waitForLocalSave();
-    assert.equal(store.get().revision, 7, 'provider deletion is inspected before persistence');
+    assert.equal(store.get().revision, 9, 'provider deletion is inspected before persistence');
     assert.equal(store.get().providers.length, 1);
     assert.equal(await js('providerEditor.isConnected'), true);
     assert.equal(await js(`_mdDrafts.has(${JSON.stringify(localId)})`), true);
     await js('providerApply.click()');
     assert.equal(await js('_mdMyModels.length'), 1);
     releaseLocalSaves();
-    await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision>=8');
+    await until('_mdLoadState==="ready"&&!_mdDirty&&_mdData.localRevision>=10');
     assert.equal(store.get().providers.length, 0); assert.equal(store.get().myModels.length, 0);
     assert.equal(await js(`!!document.querySelector('[data-mdselect="${localId}"]')`), false);
     assert.equal(await js('window.soduWorkAPI.getCloseDeskWindowCalls()'), 0, 'confirmed provider removal must not close the workspace window');
@@ -285,23 +358,26 @@ if (typeof electron === 'string') {
     const mixedLocalId = await js('document.querySelector("[data-pname]").dataset.pname');
     await fill('[data-pname]', 'Mixed local service'); await fill('[data-purl]', 'http://127.0.0.1:2/v1');
     await fill('[data-pkey]', key);
-    await click('[data-mdselect="company-first"]'); await fill('[data-purl]', 'https://managed-retry.invalid/v1');
+    await click('[data-mdselect="custom-personal-fixture"]'); await selectTab('connection');
+    await fill('[data-purl]', 'https://managed-retry.invalid/v1');
     failedHubWrites = 1; await js('notices.length=0'); await click('#mdSave');
     await until('!_mdSaveFlight&&_mdManagedDirty&&!_mdLocalDirty');
     assert.equal(hubWrites.length, 1);
-    assert.equal(store.get().revision, 9);
+    assert.equal(store.get().revision, 11);
     assert.equal(store.get().providers[0].name, 'Mixed local service');
     assert.equal(store.get().providers[0].keySet, true);
-    assert.equal(await js('_mdData.localRevision'), 9);
+    assert.equal(await js('_mdData.localRevision'), store.get().revision);
     assert.equal(await js('notices.includes("本地模型配置已保存，Hub 模型配置未保存，请重试。")'), true);
     assert.equal(await js('document.getElementById("mdSave").disabled'), false);
     await click('#mdSave'); await until('!_mdSaveFlight&&_mdLoadState==="ready"&&!_mdDirty');
     assert.equal(hubWrites.length, 2);
-    assert.equal(store.get().revision, 9, 'retry must not replay the already committed local save');
-    assert.equal(managed.providers[0].baseUrl, 'https://managed-retry.invalid/v1');
+    assert.equal(store.get().revision, 11, 'retry must not replay the already committed local save');
+    assert.equal(managed.providers.find(row => row.id === 'custom-personal-fixture').baseUrl, 'https://managed-retry.invalid/v1');
     await win.loadURL(desk); await until('_mdLoadState==="ready"');
     assert.equal(await js(`_mdData.providers.find(row=>row.id===${JSON.stringify(mixedLocalId)}).name`), 'Mixed local service');
-    assert.equal(await js('_mdData.providers.find(row=>row.id==="company-first").baseUrl'), 'https://managed-retry.invalid/v1');
+    await click('[data-mdselect="custom-personal-fixture"]');
+    await selectTab('connection');
+    assert.equal(await js('document.querySelector("[data-purl]").value'), 'https://managed-retry.invalid/v1');
     record('Mixed local and managed edits report partial success and retry only the uncommitted Hub save');
 
     for (const body of hubWrites) {
@@ -311,7 +387,7 @@ if (typeof electron === 'string') {
       assert.equal(JSON.stringify(body).includes('Mixed local service'), false);
       assert.equal(JSON.stringify(body).includes('127.0.0.1'), false);
       assert.deepEqual(body.models, []); assert.deepEqual(body.keys, {});
-      assert.deepEqual(body.providers.map(provider => provider.id), ['company-first', 'company-second']);
+      assert.deepEqual(body.providers.map(provider => provider.id), ['custom-personal-fixture']);
       assert.ok(!Object.keys(body).some(name => name.startsWith('local')));
     }
     assert.deepEqual(blocked, []); assert.deepEqual(await js('errors'), []);
@@ -325,7 +401,7 @@ if (typeof electron === 'string') {
     }
   }).finally(async () => {
     releaseLocalSaves();
-    win?.destroy();
+    composer?.destroy(); win?.destroy();
     if (server) await new Promise(resolve => server.close(resolve));
     fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify({ ok: report.ok, cases: report.cases.length, output, error: report.error }));

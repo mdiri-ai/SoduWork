@@ -1,14 +1,8 @@
-import { getLocale, translateText as tx, localeMap, useLocale } from '../i18n.js'
+import { getLocale, translateText as tx, useLocale } from '../i18n.js'
 import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { Icon, Modal, SelectMenu } from '../ui.jsx'
-
-const FALLBACK_KINDS = localeMap(() => ([
-  { key: 'hosted', name: '托管智能体', modelPick: false },
-  { key: 'local:pi', name: 'Pi', modelPick: true },
-  { key: 'local:opencode', name: 'OpenCode', modelPick: true },
-  { key: 'local:codex', name: 'Codex', modelPick: false },
-]))
+import { FALLBACK_KINDS, updateSecretRef } from './PluginDialogParts.jsx'
 
 const fmt = (ms) => ms
   ? new Date(ms).toLocaleString(getLocale(), { hour12: false })
@@ -26,8 +20,9 @@ function friendlyError(message) {
 export function PublicationEvaluationPanel({
   version, data, busy, onStart, onReview, onCancel,
 }) {
-  const uiLocale = useLocale();
+  useLocale();
   const [launchCase, setLaunchCase] = useState(null)
+  const [submitting, setSubmitting] = useState(false)
   const cases = ((version.capabilities || {}).evaluationCases || [])
   const items = (data && data.items) || []
   const gate = (data && data.gate) || {}
@@ -112,10 +107,13 @@ export function PublicationEvaluationPanel({
     {launchCase && <EvaluationLaunchModal
       version={version}
       caseItem={launchCase}
-      busy={busy === 'start:' + launchCase.key}
+      busy={submitting || busy === 'start:' + launchCase.key}
       onClose={() => setLaunchCase(null)}
       onStart={async (options) => {
-        if (await onStart(launchCase, options)) setLaunchCase(null)
+        setSubmitting(true)
+        try {
+          if (await onStart(launchCase, options)) setLaunchCase(null)
+        } finally { setSubmitting(false) }
       }}
     />}
   </section>
@@ -124,7 +122,7 @@ export function PublicationEvaluationPanel({
 function EvaluationCase({
   caseItem, run, busy, needsSetup, onStart, onAdvanced, onReview, onCancel,
 }) {
-  const uiLocale = useLocale();
+  useLocale();
   const [note, setNote] = useState('')
   const [rejecting, setRejecting] = useState(false)
   const active = run && ['queued', 'running'].includes(run.state)
@@ -305,12 +303,7 @@ function EvaluationLaunchModal({ version, caseItem, busy, onClose, onStart }) {
   }, [version.id])
 
   function setSecret(name, value) {
-    setSecretRefs((old) => {
-      const next = { ...old }
-      if (value) next[name] = value
-      else delete next[name]
-      return next
-    })
+    setSecretRefs(old => updateSecretRef(old, name, value))
   }
 
   async function submit() {
@@ -335,12 +328,12 @@ function EvaluationLaunchModal({ version, caseItem, busy, onClose, onStart }) {
     })
   }
 
-  return <Modal scope="plugin-page"
+  return <Modal draft={{ agentKind, runnerId, model, runnerTags, secretRefs, confirmExternal }} scope="plugin-page"
     title={tx("验证设置 · ") + caseItem.name}
     icon="shield"
-    onClose={onClose}
-    foot={<>
-      <button className="btn btn-ghost" onClick={onClose} disabled={busy}>{tx("返回")}</button>
+    busy={busy} onClose={onClose}
+    foot={dismiss => <>
+      <button className="btn btn-ghost" onClick={dismiss} disabled={busy}>{tx("返回")}</button>
       <button className="btn btn-primary" onClick={submit}
         disabled={busy || loading || Boolean(loadError) ||
           (!machines.length && agentKind !== 'hosted')}>

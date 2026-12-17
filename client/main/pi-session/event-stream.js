@@ -26,6 +26,9 @@ const protocolGuard = require('../agent-runtime/protocol-guard');
 const stallRecovery = require('./stall-recovery');
 const preparation = require('./tool-preparation');
 const agentSource = require('../conversation/agent-source.cjs');
+const messageTime = require('../conversation/message-time');
+const inputContext = require('./input-context.cjs');
+const pluginBadges = require('../conversation/plugin-badges');
 const { IMAGE_BYTES, MAX_FILES } = require('./attachments');
 const SCOPES = Object.freeze({
   NORMAL: 'normal',
@@ -110,8 +113,8 @@ function _block(msg, index, kind) {
   return b;
 }
 
-function _tool(state, id) {
-  let t = state.tools.find((x) => x.id === id);
+function _tool(state, id, toolsById) {
+  let t = toolsById ? toolsById.get(id) : state.tools.find((x) => x.id === id);
   if (!t) {
     /*
      * Record the owning message index for each tool so later turns do not relocate earlier
@@ -122,6 +125,7 @@ function _tool(state, id) {
           scope: VALID_SCOPES.has(state.currentScope) ? state.currentScope : SCOPES.NORMAL,
           startedAt: Date.now(), updatedAt: Date.now(), endedAt: 0 };
     state.tools.push(t);
+    toolsById?.set(id, t);
   }
   return t;
 }
@@ -246,7 +250,7 @@ function _user(content) {
       text: '', attachments: [],
     };
   }
-  const withoutVision = visionContract.parse(require('./input-context.cjs').strip(plain));
+  const withoutVision = visionContract.parse(inputContext.strip(plain));
   const withPlugins = pluginContext.parse(withoutVision.text);
   const parsed = attachmentContract.parse(withPlugins.text);
   return {
@@ -341,10 +345,32 @@ function _syncAssistantContent(state, msg, content) {
 }
 
 
+function beginTurn(state, running = true) {
+  state.ranTurn = running;
+  state.turnMessageFrom = state.messages.length;
+  state.settled = !running;
+  state.aborted = false;
+  state.protocolIssue = null;
+  state.continuationPending = false;
+  state.lastStopReason = '';
+  state.rawStopReason = '';
+  state.lastAssistantError = '';
+  state.lastModelFailure = null;
+  state.lastErrorLocalOnly = false;
+  state.lastErrorAfterToolResult = false;
+  state.incompleteReason = '';
+  /*
+   * Invalidate unanswered prior-turn UI requests when a new turn begins to avoid permanent
+   * waiting-user state.
+   */
+  state.pendingUi = null;
+  if (state.modelRetry) state.modelRetry.active = false;
+}
+
 /* Apply one event in place and return affected state for incremental publication. */
-function apply(state, ev) {
+function apply(state, ev, toolsById) {
   if (!ev || typeof ev !== 'object') return { kind: 'ignored' };
-  require('../conversation/message-time').stampPiEvent(ev);
+  messageTime.stampPiEvent(ev);
   preparation.observe(state, ev);
   switch (ev.type) {
     /*
@@ -378,7 +404,7 @@ function apply(state, ev) {
         protocolIssue = _writeAssistantText(state, b, a.delta || '');
       }
       if (kind === 'toolcall') {
-        const brief = preparation.put(state, a.toolCall || a.partial?.content?.[idx]);
+        const brief = preparation.put(state, a.toolCall || a.partial?.content?.[idx], undefined, toolsById);
         if (brief) b.toolCall = brief;
       }
       if (a.type === 'toolcall_delta') b.text += a.delta || '';
@@ -422,12 +448,19 @@ function apply(state, ev) {
             state.goalActive = false;
             state.currentScope = SCOPES.NORMAL;
           }
+          // Adapters can omit agent_start. A user message in a history replay, however,
+          // does not prove the runtime actually started that turn.
+          const alreadyStarted = !state.settled && state.turnMessageFrom === state.messages.length;
+          if (!alreadyStarted) beginTurn(state, !ev.replay);
+          state.retried = false;
+          state.retryError = '';
+          state.lastError = '';
           state.messages.push({ role: 'user', text: visible.text, attachments: visible.attachments,
-            sentAt: require('../conversation/message-time').epoch(m.sentAt),
+            sentAt: messageTime.epoch(m.sentAt),
             ...(m.submissionId ? { submissionId: String(m.submissionId).slice(0, 128) } : {}),
             ...(m.taskId ? { taskId: String(m.taskId) } : {}),
             ...(m.taskOutputKey ? { taskOutputKey: String(m.taskOutputKey) } : {}),
-            plugins: Array.isArray(m.plugins) ? require('../conversation/plugin-badges').publicBadges(m.plugins)
+            plugins: Array.isArray(m.plugins) ? pluginBadges.publicBadges(m.plugins)
               : visible.plugins || [], blocks: [], usage: null, done: true,
             scope: SCOPES.NORMAL });
           /*
@@ -444,8 +477,8 @@ function apply(state, ev) {
       Object.assign(msg, agentSource.fields(m.sourceAgent));
       const terminalIssue = _syncAssistantContent(state, msg, m.content);
       msg.done = true;
-      msg.completedAt = require('../conversation/message-time').epoch(m.completedAt);
-      msg.usageAt = msg.completedAt || require('../conversation/message-time').epoch(m.timestamp);
+      msg.completedAt = messageTime.epoch(m.completedAt);
+      msg.usageAt = msg.completedAt || messageTime.epoch(m.timestamp);
       msg.usageModel = String(m.model || '');
       msg.usageProvider = String(m.usageProvider || m.provider || '');
       msg.usageLocalOnly = m.usageLocalOnly === true;
@@ -453,9 +486,25 @@ function apply(state, ev) {
       msg.stopReason = String(m.stopReason || '');
       msg.rawStopReason = String(m.rawStopReason || '');
       msg.errorMessage = String(m.errorMessage || '');
+      msg.afterToolResult = ev.afterToolResult === true;
+      state.lastErrorAfterToolResult = msg.afterToolResult;
       state.lastStopReason = msg.stopReason;
+      // Archive entries retain the terminal message but predate the live
+      // incomplete status. Reclassify the final content during replay.
+      if (ev.replay) {
+        const from = state.messages.length - 1;
+        state.incompleteReason = outputContinuation.thinkingBudgetExhausted({ state }, from) ? 'reasoning-limit'
+          : outputContinuation.hasUnansweredThinking({ state }, from) ? 'missing-answer' : '';
+      }
       state.rawStopReason = msg.rawStopReason;
       state.lastAssistantError = msg.errorMessage;
+      state.lastErrorLocalOnly = msg.usageLocalOnly;
+      state.lastModelFailure = null;
+      if (msg.stopReason === 'error' && ev.modelFailureTarget) {
+        const info = modelErrors.describe(msg.errorMessage, msg.afterToolResult, msg.usageLocalOnly);
+        state.lastModelFailure = { ...ev.modelFailureTarget, phase: ev.modelRequestPhase,
+          status: info.status, ...(info.diagnosticId ? { trace: info.diagnosticId } : {}) };
+      }
       if (m.usage) {
         state.usageRevision = (state.usageRevision || 0) + 1;
         // Pi's custom model registration uses unknown (zero) prices. Its SDK
@@ -473,7 +522,7 @@ function apply(state, ev) {
     }
 
     case 'tool_execution_start': {
-      const t = _tool(state, ev.toolCallId);
+      const t = _tool(state, ev.toolCallId, toolsById);
       t.name = ev.toolName || '';
       t.args = ev.args || null;
       _toolMetadata(t, ev);
@@ -482,7 +531,7 @@ function apply(state, ev) {
       return { kind: 'tool', tool: t };
     }
     case 'tool_execution_update': {
-      const t = _tool(state, ev.toolCallId);
+      const t = _tool(state, ev.toolCallId, toolsById);
       _toolMetadata(t, ev);
       // partialResult is cumulative; replace rather than append.
       t.partial = _textOf(ev.partialResult);
@@ -490,15 +539,19 @@ function apply(state, ev) {
       return { kind: 'tool', tool: t, partial: true };
     }
     case 'tool_execution_end': {
-      const t = _tool(state, ev.toolCallId);
+      const t = _tool(state, ev.toolCallId, toolsById);
+      if (t.state === 'cancelled' && t.cancelReason === 'model-error' && ev.isError === true)
+        state._snapshotCache?.tools.delete(t);
       t.name = ev.toolName || t.name;
       _toolMetadata(t, ev);
       t.result = _textOf(ev.result);
       _readImages(t, ev.result);
-      const accessCancelled = !ev.isError && ev.state === 'cancelled' && ev.cancelReason === 'access-change';
+      const cancelled = ev.isError === false && ev.state === 'cancelled' &&
+        ['access-change', 'output-limit', 'model-error'].includes(ev.cancelReason);
       t.isError = !!ev.isError;
-      t.state = ev.isError ? 'error' : accessCancelled ? 'cancelled' : 'done';
-      if (accessCancelled) t.cancelReason = 'access-change';
+      t.state = ev.isError ? 'error' : cancelled ? 'cancelled' : 'done';
+      if (cancelled) t.cancelReason = ev.cancelReason;
+      else delete t.cancelReason;
       t.updatedAt = Date.now();
       t.endedAt = t.updatedAt;
       return { kind: 'tool', tool: t };
@@ -554,22 +607,7 @@ function apply(state, ev) {
      * remain available.
      */
     case 'agent_start':
-      state.ranTurn = true;
-      state.turnMessageFrom = state.messages.length;
-      state.settled = false;
-      state.aborted = false;
-      state.protocolIssue = null;
-      state.continuationPending = false;
-      state.lastStopReason = '';
-      state.rawStopReason = '';
-      state.lastAssistantError = '';
-      state.incompleteReason = '';
-      /*
-       * Invalidate unanswered prior-turn UI requests when a new turn begins to avoid permanent
-       * waiting-user state.
-       */
-      state.pendingUi = null;
-      if (state.modelRetry) state.modelRetry.active = false;
+      beginTurn(state);
       return { kind: 'run' };
 
     case 'agent_settled':
@@ -632,6 +670,9 @@ function statusText(state) {
     if (state.incompleteReason === 'context-full') {
       return '会话上下文已超过模型窗口，自动压缩后仍未恢复。这个会话在新窗口模型下才能继续；请新建会话接着做，或在模型管理里检查该模型的上下文窗口配置。';
     }
+    if (state.incompleteReason === 'missing-image') {
+      return '本轮未能确认生成了可打开的本地图片。请检查会话成果和图片生成工具。';
+    }
     if (['action-handoff', 'output-loop', 'missing-answer'].includes(state.incompleteReason)) {
       return '模型未能完成本轮请求，已停止自动重试。已有内容和工具结果已保留，可以检查原因后重试。';
     }
@@ -639,12 +680,12 @@ function statusText(state) {
   }
   if (s === 'unreachable') {
     const raw = (state.lastAssistantError || state.retryError || state.lastError || '').trim();
-    const detail = modelErrors.forDisplay(raw, 200);
+    const detail = modelErrors.forDisplay(raw, 200, state.lastAssistantError && state.lastErrorAfterToolResult, state.lastErrorLocalOnly);
     if (state.lastStopReason === 'error') {
       return '模型服务在回答过程中中断了这一轮' +
         (detail ? '（' + detail + '）' : '') + '。' +
         (state.modelRetry && state.modelRetry.attempt ? '已自动重试 ' + state.modelRetry.attempt + ' 次。' : '') +
-        '已有内容和工具结果已保留，' + (modelErrors.describe(raw).retryable
+        '已有内容和工具结果已保留，' + (modelErrors.describe(raw, false, state.lastErrorLocalOnly).retryable
           ? '可恢复这一轮继续。' : '请检查模型服务或配置后再继续。');
     }
     return '连不上模型服务，重试几次都没通' + (detail ? '（' + detail + '）' : '') +
@@ -664,20 +705,24 @@ function snapshot(state, options) {
   return require('./event-snapshot').snapshot(state, options, { SCOPES, deriveStatus, statusText });
 }
 
-function create() {
+function create({ archiveReplay = false } = {}) {
   const state = _blank();
+  // During a full replay this accumulator owns every tool insertion. A
+  // receipt can refer back to any earlier call, including interleaved ones.
+  const toolsById = archiveReplay ? new Map() : undefined;
   return {
     state,
-    push: (ev) => apply(state, ev),
+    push: (ev) => apply(state, ev, toolsById),
     snapshot: () => snapshot(state),
     uiSnapshot: (options) => snapshot(state, {
       messageLimit: options && options.messageLimit || 80,
       toolLimit: options && options.toolLimit || 160,
+      messageEnd: options?.messageEnd, requirementTools: options?.requirementTools === true, toolBefore: options?.toolBefore,
     }),
     status: () => deriveStatus(state),
     abort: () => { preparation.clear(state); state.aborted = true; },
     markIncomplete: (reason) => {
-      state.incompleteReason = ['action-handoff', 'output-loop', 'reasoning-limit', 'missing-answer', 'length', 'context-full'].includes(reason) ? reason : 'length';
+      state.incompleteReason = ['action-handoff', 'output-loop', 'reasoning-limit', 'missing-answer', 'missing-image', 'length', 'context-full'].includes(reason) ? reason : 'length';
     },
     recoverProtocol: () => {
       const last = state.messages[state.messages.length - 1];
@@ -742,7 +787,7 @@ function create() {
       const selected = VALID_SCOPES.has(scope) ? scope : SCOPES.NORMAL;
       const message = {
         role: 'assistant', done: true, usage: null, scope: selected,
-        completedAt: require('../conversation/message-time').epoch(completedAt),
+        completedAt: messageTime.epoch(completedAt),
         blocks: [{ index: 0, kind: 'text', text: String(value || ''), done: true, toolCall: null }],
       };
       state.messages.push(message);
@@ -767,4 +812,5 @@ function create() {
   };
 }
 
-module.exports = { SCOPES, create, apply, snapshot, deriveStatus, statusText, reportedContextUsage, _blank };
+module.exports = { SCOPES, create, apply, snapshot, deriveStatus, statusText, reportedContextUsage,
+  visibleUser: content => !_user(content).hidden, _blank };

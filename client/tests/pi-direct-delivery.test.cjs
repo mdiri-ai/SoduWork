@@ -41,6 +41,31 @@ async function capture(handle) {
   return packages.prepare(handle, files.map(file => file.artifactId), { completedTurn: true });
 }
 
+test('a Pi follow-up waiting for admission is stoppable without a native turn or a stale pending message', async t => {
+  const f = await fixture(t);
+  f.reply(() => ({ text: 'Completed.' }));
+  await f.handle.submit('First turn').completion;
+  const nativeRequests = f.requests.length;
+  let release;
+  const beforeTurn = () => new Promise(resolve => { release = resolve; });
+  const pending = f.handle.submit('Waiting for admission', [], { submissionId: 'waiting-turn', beforeTurn });
+  await until(() => Boolean(release));
+  let stopped;
+  try {
+    const waiting = f.handle.snapshot().execution;
+    assert.equal(waiting.waitingForStart, true);
+    assert.ok(waiting.startupWaitSince > 0 && waiting.startupWaitSince <= Date.now());
+    assert.equal(f.handle.uiSnapshot().execution.startupWaitSince, waiting.startupWaitSince);
+    stopped = f.handle.cancel({ userInitiated: true });
+  } finally { release(); }
+  assert.equal((await stopped).cancelledBeforeDispatch, 'waiting-turn');
+  assert.equal((await pending.completion).cancelled, true);
+  assert.notEqual(f.handle.snapshot().execution.waitingForStart, true);
+  assert.equal(f.requests.length, nativeRequests);
+  assert.equal((await f.handle.submit('Fresh turn').completion).ok, true);
+  assert.equal(f.requests.length, nativeRequests + 1);
+});
+
 test('direct Pi completion captures immutable bytes before a queued turn overwrites the same file', { timeout: 20000 }, async t => {
   const f = await fixture(t), captured = [];
   f.reply((_body, count) => count % 2 ? { tool: 'write', args: { path: 'report.md', content: '# Revision ' + count } }
@@ -65,6 +90,102 @@ test('direct Pi completion captures immutable bytes before a queued turn overwri
   assert.deepEqual(captured, ['# Revision 1', '# Revision 3'], 'queued completion must not capture twice');
   assert.equal(f.handle.inFlight(), false);
 });
+
+test('a new ordinary requirement reports completion after leaving a blocked goal', { timeout: 20000 }, async t => {
+  const f = await fixture(t, { resumePath: '', intent: 'goal', goal: '用一句话回答用户', acceptance: '输出“你好。”' });
+  f.reply(() => ({ text: '暂时没有满足原目标。' }));
+  await f.handle.submit('请完成目标。').completion;
+  assert.equal(f.handle.snapshot().execution.quality.phase, 'blocked');
+  assert.equal(f.handle.disableGoal().ok, true);
+
+  const name = '冬天.md', content = '# 冬天\n雪落在屋檐上。';
+  let requests = 0;
+  f.reply(() => ++requests === 1 ? { tool: 'write', args: { path: name, content } }
+    : { text: '已写好冬天.md，可直接使用。' });
+  const receipts = [];
+  const task = f.handle.submit('请写一篇关于冬天的短文并保存为 Markdown。', [], {
+    taskId: 'new-requirement', afterTurn: status => receipts.push(status),
+  });
+  const result = await task.completion;
+  assert.equal(result.snapshot.status, 'idle');
+  assert.equal(result.snapshot.execution.quality.required, false);
+  assert.equal(fs.readFileSync(path.join(f.cwd, name), 'utf8'), content);
+  assert.deepEqual(receipts, ['completed']);
+});
+
+for (const manifestTime of ['current', 'previous', 'future']) {
+  test(`Pi classifies a verification-named image with a ${manifestTime} turn declaration`, { timeout: 20000 }, async t => {
+    const f = await fixture(t), image = 'verification-top.png';
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jxqkAAAAASUVORK5CYII=', 'base64');
+    const older = 'verification-desktop.png', evidence = 'verification-mobile.png', reserved = 'tests/verification-shot-2.png';
+    const processFile = 'verification-bottom.png', preview = 'verification-shot-4.png';
+    const alias = name => process.platform === 'win32' ? name.toUpperCase() : name;
+    const manifestPath = path.join(f.cwd, '.soduwork', 'delivery.json');
+    const write = (name, bytes) => {
+      const target = path.join(f.cwd, name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bytes);
+    };
+    write(older, png);
+    f.reply(() => {
+      for (const name of [image, evidence, reserved, processFile, preview]) write(name, png);
+      write('.soduwork/delivery.json', JSON.stringify({ schemaVersion: 1, deliverables: [
+        { path: image, title: 'Original' }, { path: older }, { path: evidence },
+        { path: alias(evidence), role: 'verification' }, { path: reserved }, { path: processFile }, { path: preview },
+      ], processFiles: [alias(processFile)] }));
+      // The Windows filesystem clock can lead the journal's capture time.
+      // Place the current declaration inside the turn using the journal's clock.
+      const start = f.handle.outputSnapshot().turnSince;
+      const now = Date.now();
+      const modified = new Date({
+        previous: start - 2000,
+        current: Math.floor((start + now) / 2),
+        future: now + 60_000,
+      }[manifestTime]);
+      fs.utimesSync(manifestPath, modified, modified);
+      return { text: `The illustration is ready. ![Page screenshot preview](${preview})` };
+    });
+    let snapshot, payload, captureError;
+    f.handle.captureDelivery = async () => {
+      try {
+        snapshot = await artifacts.snapshotAsync(f.handle);
+        payload = await require('../main/pi-session/task-delivery.cjs').capture(f.handle, 'completed');
+      } catch (error) { captureError = error; }
+    };
+    const result = await f.handle.send('Create an illustration and preview the page.', [], { internal: true });
+    assert.equal(result.ok, true);
+    assert.ifError(captureError);
+    const current = manifestTime === 'current';
+    assert.equal(Boolean(snapshot.got.turnManifestRevision), current, manifestTime);
+    assert.deepEqual(snapshot.delivery.items.map(file => file.relative), current ? [image] : []);
+    for (const name of [older, evidence, reserved, processFile, preview]) {
+      assert.equal(snapshot.items.find(file => file.relative === name)?.processEvidence, true, name);
+    }
+    assert.equal(Boolean(snapshot.items.find(file => file.relative === image)?.processEvidence), !current);
+    assert.deepEqual(payload?.files.map(file => [file.name, file.category]), current ? [[image, 'primary']] : undefined);
+    if (current) {
+      assert.deepEqual(Buffer.from(payload.files[0].data, 'base64'), png);
+      const ids = [snapshot.delivery.items[0].artifactId];
+      const packaged = await require('../main/conversation/delivery-package-worker').prepare(f.handle, ids);
+      assert.deepEqual(packaged.bytes, png);
+
+      const file = path.join(f.cwd, image), imageStamp = fs.statSync(file), changed = Buffer.from(png);
+      changed[changed.length - 1] ^= 1;
+      fs.writeFileSync(file, changed);
+      fs.utimesSync(file, imageStamp.atime, imageStamp.mtime);
+      await assert.rejects(packages.prepare(f.handle, ids, { snapshot }), /成果内容已经变化/);
+      fs.writeFileSync(file, png);
+      fs.utimesSync(file, imageStamp.atime, imageStamp.mtime);
+
+      const stamp = fs.statSync(manifestPath);
+      const bytes = fs.readFileSync(manifestPath, 'utf8');
+      fs.writeFileSync(manifestPath, bytes.replace('Original', 'Replaced'));
+      fs.utimesSync(manifestPath, stamp.atime, stamp.mtime);
+      assert.deepEqual((await artifacts.snapshotAsync(f.handle)).delivery.items, []);
+      await assert.rejects(packages.prepare(f.handle, ids, { snapshot, completedTurn: true }), /交付清单已经变化/);
+    }
+  });
+}
 
 test('explicit continueGoal captures only the accepted final answer after a blocked quality result', { timeout: 20000 }, async t => {
   const f = await fixture(t, { resumePath: '', intent: 'goal', goal: '用一句话回答用户', acceptance: '输出“你好。”' });

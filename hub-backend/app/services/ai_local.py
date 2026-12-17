@@ -1,8 +1,10 @@
 """Public module behavior and service contracts."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import mimetypes
 import os
 import re
 import subprocess
@@ -11,34 +13,76 @@ import time
 import uuid
 from types import SimpleNamespace
 
-# Re-export the same shared objects imported from local_base.
-# ai_exec uses ai_local._RUNS for routing, so object identity must be preserved.
-from .local_base import (_CTX_WINDOW_DEFAULT, _LOCK, _PROFILES, _RUNS, _STORE,  # noqa: F401
-                         _cfg_profile, _data_root, _env_for, _workspace_root,
-                         _opencode_bin)
-from .local_base import (_load_baseline, _read_events, _record_event, _save_baseline, _save_meta,  # noqa: F401
-                         _pid_alive, _store_dir, raw_tail_sync, reclaim,
-                         _friendly, ctx_pct)
-from .local_stream import _kill_tree, _spawn, _window_for  # noqa: F401
-from .local_stream import _OVERFLOW_PAT, _learn_window  # noqa: F401 - Overflow detection is also used by audit scripts.
-from .local_stream import comment_sync, is_running, stop_sync  # noqa: F401 - Part of the provider contract.
-from . import agent_naming, declared_outputs, dispatch_identity, execution_policy, conversation_plugins, access_policy
-from .local_ctx import _note, _try_compact  # noqa: F401
-from . import ai_prompts   # Product instructions shared across execution providers.
-from . import local_artifacts
+from ..agent_catalog import LOCAL_DIALOGUE_ONLY
+
+from . import (
+    access_policy,
+    agent_naming,
+    ai_prompts,  # Product instructions shared across execution providers.
+    artifact_bytes,
+    conversation_plugins,
+    declared_outputs,
+    dispatch_identity,
+    execution_policy,
+    git_ops,
+    local_artifacts,
+    runner_usage_receipts,
+)
 from .local_artifacts import (
+    _ART_CAP,
+    _BUNDLE_MAX_BYTES,
+    _BUNDLE_PREFIX,
     _SKIP_DIRS,
     _SKIP_NAMES,
     _SKIP_PREFIX,
     _SKIP_SUFFIX,
-    _is_noise,
-    _snapshot,
-    _ART_CAP,
-    _BUNDLE_PREFIX,
-    _BUNDLE_MAX_BYTES,
     _fresh_entries,
-    _safe_work_file,
+    _is_noise,
     _rel_name,
+    _safe_work_file,
+    _snapshot,
+)
+
+# Re-export the same shared objects imported from local_base.
+# ai_exec uses ai_local._RUNS for routing, so object identity must be preserved.
+# Audit scripts use overflow detection, and stream controls are part of the provider contract.
+from .local_base import (  # noqa: F401
+    _CTX_WINDOW_DEFAULT,
+    _LOCK,
+    _PROFILES,
+    _RUNS,
+    _STORE,
+    HistoryWriteError,
+    _cfg_profile,
+    _data_root,
+    _env_for,
+    _friendly,
+    _load_baseline,
+    _opencode_bin,
+    _pid_alive,
+    _read_events,
+    _record_event,
+    _save_baseline,
+    _save_meta,
+    _store_dir,
+    _workspace_root,
+    archive_directory,
+    ctx_pct,
+    dispatch_archive_is_fresh,
+    raw_tail_sync,
+    reclaim,
+    rehydrate,
+)
+from .local_ctx import _note, _try_compact  # noqa: F401
+from .local_stream import (  # noqa: F401
+    _OVERFLOW_PAT,
+    _kill_tree,
+    _learn_window,
+    _spawn,
+    _window_for,
+    comment_sync,
+    is_running,
+    stop_sync,
 )
 
 log = logging.getLogger("uvicorn.error")
@@ -188,14 +232,15 @@ _HUB_CLUSTER_MODE = False  # Set only by Hub lifespan, never by standalone Runne
 
 def configured(cfg: dict | None = None) -> bool:
     """A real installed CLI is sufficient for local-provider availability."""
-    if _HUB_CLUSTER_MODE:
+    if _HUB_CLUSTER_MODE or _cfg_profile(cfg or {}) in LOCAL_DIALOGUE_ONLY:
         return False
     prof = _PROFILES.get(_cfg_profile(cfg or {}))
     return bool(prof and prof["bin"]() and not _profile_runtime_issue(prof))
 
 
 def default_assignee(cfg: dict | None = None) -> dict:
-    return {"id": "local:" + _cfg_profile(cfg or {}), "type": "agent"}
+    key = _cfg_profile(cfg or {})
+    return {} if key in LOCAL_DIALOGUE_ONLY else {"id": "local:" + key, "type": "agent"}
 
 
 def assignee_type(cfg: dict | None = None) -> str:
@@ -214,6 +259,8 @@ def list_assignees_sync(cfg: dict) -> dict:
     capability_report = execution_capabilities.runtime_report(_workspace_root(cfg or {}))
     agents = []
     for key, prof in list(_PROFILES.items()):
+        if key in LOCAL_DIALOGUE_ONLY:
+            continue
         exe = prof["bin"]()
         if not exe or _profile_runtime_issue(prof):
             continue
@@ -243,6 +290,8 @@ def _busy(cli: str) -> bool:
 
 def resolve_assignee_sync(cfg: dict, aid: str, atype: str = "") -> dict | None:
     key = (aid or "").split(":", 1)[-1]
+    if key in LOCAL_DIALOGUE_ONLY:
+        return None
     prof = _PROFILES.get(key)
     if not prof or not prof["bin"]() or _profile_runtime_issue(prof):
         return None
@@ -257,7 +306,7 @@ def _compose(t, ctx: dict) -> str:
     """
     ctx = ctx or {}
     conversation_mode = str(ctx.get("conversationMode") or "") == "adaptive"
-    parts = [ai_prompts.LANG_RULE]
+    parts = [ai_prompts.LANG_RULE, ai_prompts.FILE_FORMAT_RULE]
     if ctx.get("planRule"):
         parts.append(str(ctx["planRule"]))
     if (ctx.get("brief") or "").strip():
@@ -344,6 +393,9 @@ def _compose(t, ctx: dict) -> str:
         if blk:
             parts.append(blk.strip())
     mcp_specs = dict(dict(ctx.get("mcpConfig") or {}).get("servers") or {})
+    if ctx.get("mcpSelectionRequired"):
+        parts.append("本轮未能确定唯一可用的连接。请先让用户确认目标连接的标签或平台，"
+                     "确认前不要执行查询或写入，不要索取凭据或改用默认账号、其他授权或历史配置。")
     if mcp_specs:
         from . import skills as _skills
         bridge = os.path.join(_skills.bundled_root(), "mcp-tools", "scripts", "mcp.mjs")
@@ -439,13 +491,11 @@ def _stage_inputs(ref: str, files: list | None) -> list[dict]:
 def _existing_dispatch_receipt(sid: str, task, key: str, prof: dict,
                                assignee: dict | None) -> dict | None:
     """Return the original receipt when one dispatch RPC is delivered again."""
-    with _LOCK:
-        run = _RUNS.get(sid)
-    if run is None and os.path.isfile(os.path.join(_STORE, sid, "meta.json")):
-        reclaim()
-        with _LOCK:
-            run = _RUNS.get(sid)
+    run = rehydrate(sid)
     if run is None:
+        if not dispatch_archive_is_fresh(sid):
+            return {"ok": False, "code": "EXECUTION_ARCHIVE_UNAVAILABLE",
+                    "error": "本机无法恢复这个派活编号的执行存档，已阻止重复执行。"}
         return None
     task_id = str(getattr(task, "id", "") or "")
     existing_task = str(run.get("taskId") or "")
@@ -521,7 +571,7 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
                         assignee: dict | None = None, ctx: dict | None = None, *,
                         capability_grants: list[str] | None = None) -> dict:
     ctx = dict(ctx or {})
-    key = ((assignee or {}).get("id") or default_assignee(cfg)["id"]).split(":", 1)[-1]
+    key = ((assignee or {}).get("id") or default_assignee(cfg).get("id", "")).split(":", 1)[-1]
     prof = _PROFILES.get(key)
     if not prof:
         return {"ok": False, "code": "AGENT_UNAVAILABLE",
@@ -544,7 +594,6 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     if (_sk or ctx.get("mcpServers") or ctx.get("mcpConfig")
             or ctx.get("runtimeSecrets") or "networkAllowed" in ctx):
         cfg = dict(cfg or {})
-        cfg["skillPaths"] = [s["path"] for s in _sk] if _native else []
         # Keep MCP configuration outside the repository; the bridge reads its path from SODUWORK_MCP_SERVERS.
         if ctx.get("mcpServers"):
             cfg["mcpServers"] = ctx["mcpServers"]
@@ -601,7 +650,8 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
             root, repo_wire, getattr(t, "id", "") or "task", primary,
             dict((cfg or {}).get("git") or {}),
             execution_key=str(workspace_policy.get("isolationKey") or ""),
-            base_ref=str(workspace_policy.get("baseRef") or ""),
+            base_ref=str(workspace_policy.get("baseRef") or repo_ctx.get("branch") or ""),
+            require_fresh=bool(workspace_policy.get("requireFresh")),
         )
         if not prepared.get("ok"):
             return {"ok": False, "error": prepared.get("detail") or "隔离工作目录没准备好"}
@@ -613,6 +663,9 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     # Prefer the dispatched repository directory, then the resolved workDir for temporary work.
     # Use the legacy default workspace only when neither explicit location is available.
     ws = (ctx.get("repo") or {}).get("path") or ctx.get("workDir") or ""
+    if workspace_policy.get("requireFresh") and not (ctx.get("workspacePrepared") and
+            ws and os.path.exists(os.path.join(ws, ".git"))):
+        return {"ok": False, "error": "工程工作区尚未检出，无法启动 Agent"}
     if not ws or not os.path.isdir(ws):
         ws = os.path.join(_workspace_root(cfg), f"{getattr(t,'id','task')}_{int(time.time())}")
         os.makedirs(ws, exist_ok=True)
@@ -621,22 +674,35 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     # Runner grants are trusted device state, not task input. Keep the second
     # gate, but evaluate it with the same grants already checked by Runner.
     # Backend-local callers omit this argument and retain conservative defaults.
-    verdict = execution_capabilities.evaluate(
-        execution_capabilities.runtime_report(ws, grants=capability_grants),
-        required)
+    report = execution_capabilities.runtime_report(ws, grants=capability_grants)
+    verdict = execution_capabilities.evaluate(report, required)
     if not verdict["ok"]:
         return {"ok": False, "error": execution_capabilities.error_message(
             verdict, "本机执行器"), "capabilityPreflight": verdict}
     cfg = dict(cfg or {})
     cfg["requiredCapabilities"] = list(required)
-    cfg["skillSelection"] = _sk
+    required_skills = {item.get("name") if isinstance(item, dict) else item for item in ctx.get("requiredSkills") or []}
+    if ctx.get("automaticSkills", True):
+        optional = [row for row in scope_skills if row.get("name") not in required_skills]
+        eligible = skill_read_scope.automatic(optional, report, grants=capability_grants,
+            readonly=(cfg.get("accessPolicy") or {}).get("mode") == "readonly" or ctx.get("mode") == "plan")
+        names = required_skills | {row["name"] for row in eligible}
+        scope_skills = [row for row in scope_skills if row.get("name") in names]
+    scope_skills, pinned_scope = skill_read_scope.pin(scope_skills)
+    missing_skills = required_skills - {row["name"] for row in scope_skills}
+    if missing_skills:
+        return {"ok": False, "error": "必需技能在执行机上不可用：" + "、".join(sorted(str(name) for name in missing_skills))}
+    cfg["skillPaths"] = [row["path"] for row in scope_skills] if key == "pi" else []
+    cfg["skillSelection"] = scope_skills
     try:
         resource_scope = skill_read_scope.materialize_bundles(cfg.get("pluginResourceBundles", []), ws)
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     cfg.pop("accessPolicy", None)  # dispatch policy comes from the validated context
     try:
-        policy = access_policy.prepare(key, ctx.get("accessPolicy"), ws)
+        policy = access_policy.prepare_turn(
+            key, ctx.get("accessPolicy"), ws, mode=ctx.get("mode"),
+            local_dialogue=cfg.get("_eventDestination") == "local" and ctx.get("conversationMode") == "adaptive")
     except access_policy.PolicyError as exc:
         return {"ok": False, "code": exc.code, "error": str(exc)}
     if policy:
@@ -650,7 +716,15 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     native = dict(ctx.get("agentExecution") or {})
     native_model = ""
     reasoning_effort = ""
-    if key == "codex" and native:
+    if cfg.get("agentModelSource") == "vendor":
+        from . import agent_execution_options
+        try:
+            native = agent_execution_options.vendor_options(key, cfg)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        native_model = native["model"]
+        reasoning_effort = native["reasoningEffort"]
+    elif key == "codex" and native:
         from . import agent_execution_options
         try:
             native = agent_execution_options.runtime_options(
@@ -692,11 +766,6 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
                 "error": "项目上下文准备失败：" + type(exc).__name__,
             }
     staged = _stage_inputs(sid, files)
-    from . import runtime_images
-    try:
-        cfg = runtime_images.prepare(cfg, staged, os.path.join(_store_dir(sid), "inputs"))
-    except (runtime_images.ImageInputError, OSError) as exc:
-        return {"ok": False, "error": str(exc)}
     if staged:
         ctx["inputFiles"] = staged
     from . import local_task_goal
@@ -706,7 +775,13 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     goal_seed = {"cli": key}
     if goal_contract and not local_task_goal.initialize(goal_seed, goal_contract):
         return {"ok": False, "error": "当前底座尚未验证任务级自动续跑，请使用受支持的底座"}
-    prompt = _compose(t, ctx)
+    # Runner attaches its current, bounded skill catalog at each process launch.
+    prompt = _compose(t, {**ctx, "skills": []})
+    from . import runtime_images
+    try:
+        cfg, prompt = runtime_images.prepare_turn(cfg, staged, os.path.join(_store_dir(sid), "inputs"), prompt)
+    except (runtime_images.ImageInputError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
     mode = "plan" if ctx.get("mode") == "plan" or (policy or {}).get("mode") == "readonly" else "work"
     artifact_mode = str(ctx.get("deliveryMode") or "").strip().lower()
     if artifact_mode not in ("files", "git", "mixed"):
@@ -719,17 +794,35 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
     guard = workspace_guard.capture(ws, workspace_policy, ctx.get("expectedOutputs") or [])
     if guard.get("enabled") and not guard.get("ok"):
         return {"ok": False, "error": guard.get("reason") or "仓库只读门禁初始化失败"}
+    base_head = ""
+    if ctx.get("workspaceManaged") and ctx.get("repo"):
+        base_head = guard.get("baselineHead") or git_ops.checked_out_commit(ws)
     win, win_known = _window_for(cfg)     # Use observed context limits when known, otherwise use estimates.
     if key == "codex":
         model = native_model or str(cfg.get("codex_model") or "")
+    elif cfg.get("agentModelSource") == "vendor":
+        model = native_model
     else:
+        if acp_key := prof.get("acp_key"):
+            from .agent_execution_options import managed_effort
+            llm = cfg.get("llm") or {}
+            try:
+                if managed_effort(acp_key, llm):
+                    reasoning_effort = llm["thinkingLevel"]
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         model = str(dict(cfg.get("llm") or {}).get("model") or "") if prof.get("needs_llm") else ""
     with _LOCK:
         _RUNS[sid] = {
             "cli": key, "ws": ws, "state": "running", "started": time.time(), "ended": None,
             "taskId": getattr(t, "id", ""), "title": getattr(t, "title", ""),
+            "eventDestination": cfg.get("_eventDestination") or "hub",
+            "desktopDeliveryKey": ctx.get("_desktopDeliveryKey") if cfg.get("_eventDestination") == "local" else "",
             "model": model,
+            "agentModelSource": cfg.get("agentModelSource", ""),
             "modelLocalOnly": dict(cfg.get("llm") or {}).get("localOnly") is True,
+            "modelSelectionName": (cfg.get("llm") or {}).get("selectionName", model) if prof.get("needs_llm") else model,
+            "providerId": (cfg.get("llm") or {}).get("quotaProvider", "") if prof.get("needs_llm") else "",
             "reasoningEffort": reasoning_effort,
             # Delivery mode belongs to the node; a development task's requirements node still returns its document.
             "artifactMode": artifact_mode,
@@ -743,10 +836,12 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
             "expectedOutputPaths": expected_output_paths,
             "expectedOutputBaseline": expected_output_baseline,
             "workspaceManaged": bool(ctx.get("workspaceManaged")),
+            "baseHead": base_head,
             "executionPolicy": execution_policy.normalize(ctx.get("executionPolicy")),
             "executionPolicyState": {},
             "skillSelection": scope_skills,
-            "_skillReadScope": skill_read_scope.ReadScope.skills(scope_skills),
+            "terminalCapability": "terminal" in required,
+            "_skillReadScope": pinned_scope,
             "_resourceReadScope": resource_scope.combine(ctx.get("_resourceReadScope")),
             "accessPolicy": policy, "appliedAccessPolicy": {},
             "pendingPermissions": [], "permissionWaiting": False,
@@ -776,18 +871,26 @@ def _dispatch_sync_once(cfg: dict, t, files: list | None = None,
             _RUNS[sid].update(goalContract=goal_seed["goalContract"], goalState=goal_seed["goalState"],
                               goalTurnOwned=True, conversationMode="goal")
             prompt = local_task_goal.work_prompt(_RUNS[sid], prompt)
-    from .runtime_messages import epoch_ms
-    conversation_text = str(ctx.get("conversationUserText") or "").strip()
-    if conversation_text:
-        _record_event(sid, {
-            "kind": "user", "tool": "", "text": conversation_text[:20000],
-            "full": conversation_text[:50000],
-            "sentAt": epoch_ms(ctx.get("conversationSentAt")) or int(time.time() * 1000),
-            "plugins": conversation_plugins.badges(ctx.get("conversationPlugins")),
-            "attachments": [{"name": str(item.get("name") or ""),
-                             "path": str(item.get("path") or "")}
-                            for item in staged],
-        })
+    from . import turn_correlation
+    from .runtime_messages import epoch_ms, input_attachments, user_event_text
+    conversation_text = str(ctx.get("conversationUserText") or "")
+    if conversation_text.strip():
+        try:
+            recorded = _record_event(sid, {
+                "kind": "user", "tool": "", **user_event_text(conversation_text),
+                "sentAt": epoch_ms(ctx.get("conversationSentAt")) or int(time.time() * 1000),
+                **turn_correlation.desktop_submission(cfg, ctx),
+                "plugins": conversation_plugins.badges(ctx.get("conversationPlugins")),
+                "attachments": input_attachments(staged),
+            })
+            if recorded is None:
+                return {"ok": False, "error": "会话已关闭，未保存本轮消息"}
+        except HistoryWriteError as exc:
+            # No executable was launched. Release the dispatch ID for a safe retry.
+            with _LOCK:
+                _RUNS.pop(sid, None)
+            return {"ok": False, "error": str(exc)}
+
 
     _save_baseline(sid, seen)
     _save_meta(sid)
@@ -822,16 +925,42 @@ def _bundle_artifact(run: dict, entries: list[tuple[str, float]]) -> dict | None
 
 
 
-def status_sync(cfg: dict, ref: str) -> dict:
+def status_sync(cfg: dict, ref: str, *, read_only: bool = False) -> dict:
     from . import local_task_goal
     with _LOCK:
         run = _RUNS.get(ref)
-    if not run:
-        return {"ok": False, "error": "本地会话不在了"}
+        if not run:
+            return {"ok": False, "error": "本地会话不在了"}
+        # Capture the displayed messages with their round before reading files.
+        lines = run.get("lines") or []
+        comments = len(lines)
+        last = " / ".join(item.get("text", "")[:80] for item in lines[-3:])
+        final_text = ""
+        for item in reversed(lines):
+            if item.get("kind") == "say":
+                final_text = str(item.get("full") or item.get("text") or "").strip()[:20000]
+                if final_text:
+                    break
+        metadata = {runner_usage_receipts.PRIVACY_MARKER: runner_usage_receipts.private_model(run),
+                     'status': access_policy.visible_state(run),
+                     'running': run['state'] == 'running', 'done': run['state'] != 'running',
+                     'access': access_policy.snapshot(run),
+                     'segment': int(run.get('segment') or 1),
+                     'round': int(run.get('round') or 1),
+                     'admissionKey': str(run.get('admissionKey') or ''),
+                     'error': run.get('error') or '',
+                     'failureKind': run.get('failureKind') or '',
+                     'failurePath': run.get('failurePath') or '',
+                     'goal': copy.deepcopy({'taskGoal': local_task_goal.snapshot(run)}
+                         if run.get('goalContract') and run.get('cli') != 'pi' else {}),
+                     'policyGuard': execution_policy.guard_status(run.get('executionPolicy'),
+                         run.get('executionPolicyState'), run.get('executionPolicyViolation')),
+                     'contextReport': copy.deepcopy(run.get('contextReport') or {})}
     artifact_mode = str(run.get("artifactMode") or ("git" if run.get("codeTask") else "files"))
     code_task = artifact_mode == "git"
     # When the remote branch is authoritative, skip full repository snapshots and ZIP creation.
     entries = [] if run["state"] == "running" or code_task else _fresh_entries(run)
+    declared = []
     if run["state"] != "running":
         declared = declared_outputs.changed_entries(run)
         by_path = {str(rel).replace("\\", "/"): (rel, mtime)
@@ -839,110 +968,147 @@ def status_sync(cfg: dict, ref: str) -> dict:
         for rel, mtime in declared:
             by_path[str(rel).replace("\\", "/")] = (rel, mtime)
         entries = sorted(by_path.values(), key=lambda item: (-(item[1] or 0), item[0]))
+        entries = local_artifacts.report_entries(run, entries, declared)
     files = [rel for rel, _m in entries]
-    bundle = _bundle_artifact(run, entries) if entries else None
+    bundle = _bundle_artifact(run, entries) if entries and not read_only else None
     room = _ART_CAP - (1 if bundle else 0)
     shown = files[:max(0, room)]
     hidden = max(0, len(files) - len(shown))
-    with _LOCK:
-        run["artDropped"] = 0 if bundle else hidden
+    dropped = 0 if bundle else hidden
+    if not read_only:
+        with _LOCK:
+            run["artDropped"] = dropped
     # Office/files tasks have no branch delivery. Running Git in their temp folders
     # only adds latency and used to trigger the Runner worker-pool storm.
-    git_delivery = _git_delivery(run) if artifact_mode in {"git", "mixed"} else {}
+    git_delivery: dict = {}
+    if artifact_mode in {"git", "mixed"}:
+        git_delivery = (run.get("gitDelivery") or {}) if read_only else _git_delivery(run)
     from . import workspace_guard
     guard = workspace_guard.evaluate(run["ws"], run.get("workspaceGuard"))
-    says = [str(item.get("full") or item.get("text") or "").strip()
-            for item in (run.get("lines") or []) if item.get("kind") == "say"]
-    final_text = next((text for text in reversed(says) if text), "")[:20000]
     attachments = ([{"id": bundle["id"], "filename": bundle["filename"]}] if bundle else [])
-    attachments += [{"id": f, "filename": _rel_name(f)} for f in shown]
+    declared_names = {_rel_name(rel) for rel, _ in declared}
+    for relative in shown:
+        name = _rel_name(relative)
+        item = {"id": relative, "filename": name}
+        if name in declared_names and (mimetypes.guess_type(name)[0] or "").startswith("image/"):
+            item["declaredOutput"] = True
+        attachments.append(item)
     return {
-        "ok": True, "status": access_policy.visible_state(run), "title": run.get("title") or "",
-        **access_policy.snapshot(run),
+        "ok": True, "status": metadata['status'], "title": run.get("title") or "",
+        **metadata['access'],
         "identifier": "LOCAL-" + ref[:8],
         # Context segments and semantic work rounds are different: compression may
         # open a segment, while every accepted follow-up starts a new artifact round.
-        "segment": int(run.get("segment") or 1),
-        "round": int(run.get("round") or 1),
-        "admissionKey": str(run.get("admissionKey") or ""), "turnCorrelationVersion": 1,
-        "running": run["state"] == "running",
+        "segment": metadata['segment'],
+        "round": metadata['round'],
+        "admissionKey": metadata['admissionKey'], "turnCorrelationVersion": 1,
+        "running": metadata['running'],
         # Expose the provider completion signal used to advance the plugin DAG.
         # Otherwise a successfully exited session can remain stuck in running state.
-        "done": run["state"] != "running",
-        "comments": len(run.get("lines") or []),
-        "last": " / ".join(x.get("text", "")[:80] for x in (run.get("lines") or [])[-3:]),
+        "done": metadata['done'],
+        "comments": comments,
+        "last": last,
         # Stable cross-CLI result contract: only the last completed assistant message
         # counts as text delivery. Tool output and progress lines never satisfy it.
         "finalText": final_text,
-        "error": run.get("error") or "",
-        "failureKind": run.get("failureKind") or "",
-        "failurePath": run.get("failurePath") or "",
-        **({"taskGoal": local_task_goal.snapshot(run)} if run.get("goalContract") and run.get("cli") != "pi" else {}),
+        "error": metadata['error'],
+        runner_usage_receipts.PRIVACY_MARKER: metadata[runner_usage_receipts.PRIVACY_MARKER],
+        "failureKind": metadata['failureKind'],
+        "failurePath": metadata['failurePath'],
+        **metadata['goal'],
         # Identify outputs by paths relative to this execution's workspace.
         # Keep relative paths in filenames as well.
         # Preserve website directory structure so extracted HTML can resolve styles and assets.
         "attachments": attachments,
         # Report the number of outputs omitted by the cap.
-        "artifactsDropped": int(run.get("artDropped") or 0),
+        "artifactsDropped": dropped,
         "artifactsBundled": int(bundle.get("files") or 0) if bundle else 0,
         "artifactsHidden": hidden if bundle else 0,
         "artifactUrl": "",
         "deliveryKind": "code" if artifact_mode == "git" else artifact_mode,
         "workDirAbs": run["ws"],     # Local outputs are read directly from this location.
+        "baseHead": run.get("baseHead") or "",
         "gitBranch": git_delivery.get("branch") or "",
         "gitRemoteBranch": git_delivery.get("remoteBranch") or "",
         "gitHead": git_delivery.get("head") or "",
         "gitDeliveryPending": bool(git_delivery.get("_pending")),
-        "contextReport": dict(run.get("contextReport") or {}),
+        "contextReport": metadata['contextReport'],
         "workspaceGuard": guard,
-        "executionPolicyGuard": execution_policy.guard_status(
-            run.get("executionPolicy"), run.get("executionPolicyState"),
-            run.get("executionPolicyViolation")),
+        "executionPolicyGuard": metadata['policyGuard'],
     }
 
 
 def runner_info_sync(cfg: dict, ref: str) -> dict:
     with _LOCK:
         run = _RUNS.get(ref)
-    if not run:
-        return {}
-    prof = _PROFILES.get(run["cli"]) or {}
-    return {"workDir": run["ws"], "workDirAbs": run["ws"],
-            "taskStatus": run["state"],
-            "done": run["state"] not in ("running",),
-            "failed": run["state"] in ("failed", "interrupted"),
-            "error": run.get("error") or "",
-            "failureKind": run.get("failureKind") or "",
-            "failurePath": run.get("failurePath") or "",
-            "agentName": _seat_name(prof.get("name") or run["cli"]),
-            "cli": run["cli"], "cliName": prof.get("name") or run["cli"],
-            "cliSid": run.get("cliSid") or "",
-            "model": run.get("model") or "",
-            "device": os.environ.get("COMPUTERNAME", "本机")}
+        if not run:
+            return {}
+        prof = _PROFILES.get(run["cli"]) or {}
+        return {"workDir": run["ws"], "workDirAbs": run["ws"], "baseHead": run.get("baseHead") or "",
+                "taskStatus": run["state"],
+                "done": run["state"] not in ("running",),
+                "failed": run["state"] in ("failed", "interrupted"),
+                "error": run.get("error") or "",
+                "failureKind": run.get("failureKind") or "",
+                "failurePath": run.get("failurePath") or "",
+                "agentName": _seat_name(prof.get("name") or run["cli"]),
+                "cli": run["cli"], "cliName": prof.get("name") or run["cli"],
+                "cliSid": run.get("cliSid") or "",
+                "model": run.get("model") or "",
+                runner_usage_receipts.PRIVACY_MARKER: runner_usage_receipts.private_model(run),
+                "device": os.environ.get("COMPUTERNAME", "本机")}
 
 
+
+
+def _absent_archive(ref: str) -> bool:
+    """A missing journal alone cannot prove that a partial archive is gone."""
+    import stat
+    folder = os.path.join(_STORE, ref)
+    try:
+        if not stat.S_ISDIR(os.lstat(_STORE).st_mode):
+            return False
+        try:
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                return False
+        except FileNotFoundError:
+            return True
+        with os.scandir(folder) as entries:
+            return next(entries, None) is None
+    except FileNotFoundError:
+        # A freshly installed data root can predate the local-runs directory.
+        return os.path.isdir(os.path.dirname(_STORE)) and not os.path.lexists(_STORE)
+    except OSError:
+        return False
 
 
 def session_sync(cfg: dict, ref: str, since: int = 0, limit: int = 400) -> dict:
     """Return incremental console activity plus current context occupancy, segment count, and
     state. Use memory when available and archives for older or restarted sessions.
     """
-    from . import local_task_goal
-    with _LOCK:
-        run = _RUNS.get(ref)
-    # A client can reconnect before the startup reclaim pass reaches this ref.
-    # Rehydrate the persisted snapshot so context tokens and model-window data
-    # are available immediately after a Hub restart.
-    if not run:
-        meta_path = os.path.join(_STORE, ref, "meta.json")
-        if os.path.isfile(meta_path):
-            reclaim()
+    from . import local_task_goal, runner_event_scope
+    device_transfer = {"schemaVersion": 1, "quiescent": False}
+    strict = (cfg or {}).get("historyRead") is True
+    unavailable = {"ok": False, "ref": ref, "items": [], "code": "NATIVE_HISTORY_UNAVAILABLE",
+                   "error": "本机原生历史暂时无法读取", "deviceTransfer": device_transfer}
+    if strict and (not ref or ref in {".", ".."} or os.path.basename(ref) != ref or "\x00" in ref):
+        return unavailable
+    run = rehydrate(ref)
+    if strict and not run:
+        if since == 0 and _absent_archive(ref):
             with _LOCK:
-                run = _RUNS.get(ref)
+                if ref not in _RUNS:
+                    return {**unavailable, "code": "NATIVE_HISTORY_MISSING", "error": "本机原生历史已不存在"}
+        return unavailable
     with _LOCK:
         if run:
+            if strict and run.get("_historyReclaimBlocked"):
+                return unavailable
             mem = list(run.get("lines") or [])
             state, seq = run.get("state"), int(run.get("seq") or 0)
+            # Archive hydration may overlap settlement or a new turn. Keep the
+            # response's status, diagnostics and controls on this captured turn.
+            visible_state, access = access_policy.visible_state(run), access_policy.snapshot(run)
             pct, seg = ctx_pct(run), run.get("segment", 1)
             round_no = int(run.get("round") or 1)
             admission_key = str(run.get("admissionKey") or "")
@@ -952,39 +1118,89 @@ def session_sync(cfg: dict, ref: str, since: int = 0, limit: int = 400) -> dict:
             win, detached = run.get("ctxWindow"), bool(run.get("detached"))
             known = bool(run.get("ctxWindowKnown"))
             err, ws = run.get("error") or "", run.get("ws") or ""
+            base_head = run.get("baseHead") or ""
             failure_kind = run.get("failureKind") or ""
             failure_path = run.get("failurePath") or ""
             cli = run.get("cli") or ""
             cli_name = (_PROFILES.get(cli) or {}).get("name") or cli
             cli_sid, model = run.get("cliSid") or "", run.get("model") or ""
+            from .execution_selection import current
+            active_selection = current(run)
+            usage = copy.deepcopy(dict(run.get("usage") or {}))
+            started, ended = run.get("started") or 0, run.get("ended") or 0
+            first_started = run.get("firstStarted") or started
+            execution_started = run.get("executionStartedAt") or 0
+            goal = copy.deepcopy({'taskGoal': local_task_goal.snapshot(run)}
+                if run.get('goalContract') and cli != 'pi' else {})
+            # Ownership belongs to these captured fields, not a later turn.
+            metadata_private = runner_usage_receipts.private_model(run)
+            event_destination = ({"eventDestination": run["eventDestination"]}
+                                 if "eventDestination" in run else {})
+            # A terminal label alone does not prove native cleanup has finished.
+            # An idle Hub job also remains Hub-owned, including after restart.
+            # Capture this receipt under the same lock as the authoritative run.
+            goal_state = run.get("goalState")
+            goal_finished = (run.get("goalContract") is None or
+                             isinstance(goal_state, dict) and goal_state.get("status") in {"completed", "disabled"})
+            device_transfer["quiescent"] = bool(
+                state in {"done", "failed", "stopped", "interrupted"}
+                and runner_event_scope.is_local(run, ref)
+                and run.get("proc") is None and goal_finished
+                and not (isinstance(goal_state, dict) and goal_state.get("pending"))
+                and not any(run.get(key) for key in (
+                    "stopping", "detached", "_launchPending", "_hostCleanup", "queue",
+                    "goalUserPending", "contextCompacting", "_accessTransition",
+                    "pendingPermissions", "permissionWaiting")))
     if not run:
-        items = _read_events(ref, since, limit)
+        # Legacy runs may have surviving events even if their metadata was lost.
+        try:
+            items = _read_events(ref, since, limit, strict=strict) if archive_directory(ref) else []
+        except FileNotFoundError:
+            if since == 0 and _absent_archive(ref):
+                with _LOCK:
+                    if ref not in _RUNS:
+                        return {**unavailable, "code": "NATIVE_HISTORY_MISSING", "error": "本机原生历史已不存在"}
+            return unavailable
+        except (OSError, ValueError):
+            return unavailable
         if not items and since == 0:
-            return {"ok": False, "items": [], "error": "本地会话不在了"}
+            if strict:
+                return unavailable
+            return {"ok": False, "items": [], "error": "本地会话不在了", "deviceTransfer": device_transfer}
         return {"ok": True, "items": items, "status": "unknown",
-                "last": items[-1]["seq"] if items else since}
+                "last": items[-1]["seq"] if items else since, "deviceTransfer": device_transfer}
     first = mem[0]["seq"] if mem else 0
     if mem and since >= first - 1:
-        items = [x for x in mem if x["seq"] > since][:limit]
+        from .local_history_tail import DeferredEvent
+        try:
+            items = [row.materialize() if isinstance(row, DeferredEvent) else row
+                     for row in [x for x in mem if x["seq"] > since][:limit]]
+        except (OSError, ValueError):
+            return unavailable
     else:
-        items = _read_events(ref, since, limit)      # Read the archive when the requested history predates the memory buffer.
-    return {"ok": True, "ref": ref, "taskId": task_id, "items": items, "status": access_policy.visible_state(run) if run else state,
-            **(access_policy.snapshot(run) if run else {}),
+        try:
+            items = _read_events(ref, since, limit, strict=strict and seq > 0)
+        except (OSError, ValueError):
+            return unavailable
+    return {"ok": True, "ref": ref, "taskId": task_id, "items": items, "status": visible_state,
+            **access,
             "last": items[-1]["seq"] if items else since,
             "seq": seq, "segment": seg, "round": round_no, "detached": detached,
             "admissionKey": admission_key, "admissionStartSeq": admission_start, "turnCorrelationVersion": 1,
             "tokens": tokens, "ctxPct": round(pct, 1), "ctxWindow": win,
-            "ctxWindowKnown": known, "error": err, "workDir": ws,
+            "ctxWindowKnown": known, "error": err, "workDir": ws, "baseHead": base_head,
             "failureKind": failure_kind, "failurePath": failure_path,
-            **({"taskGoal": local_task_goal.snapshot(run)} if run.get("goalContract") and cli != "pi" else {}),
+            "deviceTransfer": device_transfer,
+            **goal,
             "cli": cli, "cliName": cli_name, "cliSid": cli_sid, "model": model,
-            "activeExecutionSelection": {"agentId": cli, "modelName": model,
-                "reasoningEffort": str(run.get("reasoningEffort") or "")},
+            runner_usage_receipts.PRIVACY_MARKER: metadata_private,
+            **event_destination,
+            "activeExecutionSelection": active_selection,
             # Report cumulative usage separately from current context occupancy.
-            "usage": dict(run.get("usage") or {}) if run else {},
-            "firstStarted": (run.get("firstStarted") or run.get("started") or 0) if run else 0,
-            "started": run.get("started") or 0, "ended": run.get("ended") or 0,
-            "executionStartedAt": run.get("executionStartedAt") or 0,
+            "usage": usage,
+            "firstStarted": first_started,
+            "started": started, "ended": ended,
+            "executionStartedAt": execution_started,
             "canStop": state == "running"}
 
 
@@ -1012,13 +1228,15 @@ def console_list_sync(cfg: dict, task_ids: list[str] | None = None) -> dict:
                 "usage": dict(run.get("usage") or {}),
                 "firstStarted": run.get("firstStarted") or run.get("started") or 0,
                 "model": run.get("model") or "", "cliSid": run.get("cliSid") or "",
+                runner_usage_receipts.PRIVACY_MARKER: runner_usage_receipts.private_model(run),
+                **({"eventDestination": run["eventDestination"]} if "eventDestination" in run else {}),
                 "tokens": dict(run.get("tokens") or {}),
                 "ctxWindow": run.get("ctxWindow") or _CTX_WINDOW_DEFAULT,
                 "ctxWindowKnown": bool(run.get("ctxWindowKnown")),
                 "queued": len(run.get("queue") or []), "error": run.get("error") or "",
                 "failureKind": run.get("failureKind") or "",
                 "failurePath": run.get("failurePath") or "",
-                "workDir": run.get("ws") or "", "local": True,
+                "workDir": run.get("ws") or "", "baseHead": run.get("baseHead") or "", "local": True,
             }
             out.append(item)
     out.sort(key=lambda x: (x["state"] != "running", -(x["started"] or 0)))
@@ -1058,10 +1276,8 @@ def _read_in(run: dict, att_id: str) -> bytes | None:
     if not p:
         return None
     try:
-        if os.path.getsize(p) > _BUNDLE_MAX_BYTES:
-            return None
         with open(p, "rb") as f:
-            return f.read()
+            return artifact_bytes.read(f, _BUNDLE_MAX_BYTES)
     except OSError:
         return None
 
@@ -1082,13 +1298,11 @@ def fetch_attachment_sync(cfg: dict, att_id: str) -> bytes | None:
     with _LOCK:
         runs = list(_RUNS.values())
     for run in runs:
-        p = os.path.join(run["ws"], att_id)
-        if os.path.isfile(p) and os.path.abspath(p).startswith(os.path.abspath(run["ws"])):
+        p = _safe_work_file(run, att_id)
+        if p:
             try:
-                if os.path.getsize(p) > 20 * 1024 * 1024:
-                    return None
                 with open(p, "rb") as f:
-                    return f.read()
+                    return artifact_bytes.read(f, 20 * 1024 * 1024)
             except OSError:
                 return None
     return None

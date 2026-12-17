@@ -47,6 +47,32 @@ class AccountAcpTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Codex"):
             prof["resume"]("old-exec", "work", str(self.work), {"accessPolicy": self.policy})
 
+    def test_account_acp_uses_the_node_bound_to_the_selected_windows_bridge(self):
+        from app.services import agent_environments as environments, agent_npm_runtime as npm
+        template = json.loads((Path(__file__).parent / 'tests/fixtures/npm-node-shims.json').read_text())['cmd']
+        for owner in ('codex', 'codex-harness'):
+            with self.subTest(owner=owner):
+                prefix = self.root / owner
+                package = prefix / 'node_modules/@agentclientprotocol/codex-acp'
+                package.mkdir(parents=True)
+                entry = package / 'cli.js'
+                entry.write_text('// fixture', encoding='utf8')
+                (package / 'package.json').write_text(json.dumps({'name':account.PACKAGE,
+                    'bin':{'codex-acp':'cli.js'}, 'engines':{'node':'>=20'}}))
+                shim = prefix / 'codex-acp.cmd'
+                shim.write_text(template.replace('@fixture/agent','@agentclientprotocol/codex-acp')
+                                .replace('@fixture\\agent','@agentclientprotocol\\codex-acp'))
+                node = str(self.root / owner / 'private node.exe')
+                with patch.object(environments, 'prefix', side_effect=lambda key:self.root / key), \
+                        patch.object(npm, 'node_env', return_value={'ok':True,'nodePath':node}) as pair, \
+                        patch.object(account,'adapter_bin',return_value=str(shim)):
+                    args = account.start_args('new', 'work', str(self.work), {'accessPolicy':self.policy})
+                    command = account.command_argv('codex.exe', args, str(self.work), {
+                        account.TRANSPORT_KEY:account.TRANSPORT, 'accessPolicy':self.policy})
+                    self.assertEqual(command[-3:], ['--', node, str(entry)])
+                    self.assertEqual(pair.call_args.args, (owner,))
+                    self.assertEqual(pair.call_args.kwargs['executable'], str(shim))
+
     def test_account_environment_ignores_company_gateway_and_preserves_personal_login(self):
         cfg = {account.TRANSPORT_KEY: account.TRANSPORT, "accessPolicy": self.policy,
                "llm": {"key": "company-secret", "base": "https://company.invalid", "model": "managed"}}
@@ -155,14 +181,19 @@ class AccountAcpTests(unittest.TestCase):
         self.assertEqual(run["cfg"], {})
 
     def test_actual_env_builder_protects_isolated_home_from_plugin_env(self):
-        from app.services import codex_runtime_home
+        from app.services import codex_account_home
         cfg = {account.TRANSPORT_KEY: account.TRANSPORT, "accessPolicy": self.policy,
-               "runtimeSecrets": {"CODEX_HOME": "PLUGIN_HOME", "OPENAI_API_KEY": "PLUGIN_KEY"}}
+               "runtimeSecrets": {name: "PLUGIN_HOME" for name in
+                                  ("CODEX_HOME", "CODEX_SQLITE_HOME", "TEMP", "TMP", "TMPDIR")}}
+        cfg["runtimeSecrets"]["OPENAI_API_KEY"] = "PLUGIN_KEY"
+        private = str(self.work / "runner")
         with patch.dict(os.environ, {"PLUGIN_HOME": "untrusted", "PLUGIN_KEY": "plugin-key"}, clear=True), \
-             patch.object(codex_runtime_home, "prepare", return_value="isolated-account"), \
              patch.object(local_base, "_codex_bin", return_value="native-codex"):
-            env = local_base._env_for(local_base._PROFILES["codex"], cfg, runtime_ref="account")
-        self.assertEqual(env["CODEX_HOME"], "isolated-account")
+            env = local_base._env_for(local_base._PROFILES["codex"], cfg, runtime_ref="account", runtime_root=private)
+        self.assertEqual(env["CODEX_HOME"], codex_account_home.connected_home(private))
+        self.assertEqual(env["CODEX_SQLITE_HOME"], env["CODEX_HOME"])
+        for key in ("TEMP", "TMP", "TMPDIR"):
+            self.assertTrue(Path(env[key]).is_relative_to(private))
         self.assertNotIn("OPENAI_API_KEY", env)
         self.assertEqual(env["CODEX_PATH"], "native-codex")
 
@@ -182,6 +213,35 @@ class AccountAcpTests(unittest.TestCase):
             agent_setup._run_npm("fixture", "codex", "uninstall")
         self.assertEqual([argv[-1] for argv in commands[:2]], ["@openai/codex", account.PACKAGE])
         self.assertEqual(commands[-1][-3:], ["uninstall", "-g", "@openai/codex"])
+
+    def test_managed_adapter_rechecks_manifest_entry_and_access_but_preserves_wrappers(self):
+        from app.services import agent_npm_runtime as npm, agent_setup as setup
+        root = self.root.resolve()
+        shim = root / "codex-acp.cmd"
+        shim.write_text('@echo off\nnode "%~dp0node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js" %*\n')
+        package = root / "node_modules" / account.PACKAGE
+        manifest = package / "package.json"
+        entry = package / "dist/index.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// ready")
+        with (patch.object(npm, "private_prefix", return_value=str(root)),
+              patch.object(npm, "private_bin_dir", return_value=str(root)),
+              patch.object(npm, "private_root", return_value=str(root / "node_modules")),
+              patch.object(account, "adapter_bin", return_value=str(shim)),
+              patch.object(npm, "node_env", return_value={"ok": True})):
+            self.assertEqual(account.runtime_issue(), account.BROKEN_ADAPTER)
+            manifest.write_text(json.dumps({"name": account.PACKAGE, "bin": "dist/index.js"}))
+            self.assertFalse(account.runtime_issue())
+            with patch.object(Path, "read_text", side_effect=PermissionError):
+                self.assertEqual(setup._runtime_issue("codex"), setup._CODEX_LOOKUP_ISSUE)
+            entry.unlink()
+            cfg = {"accessPolicy": self.policy}
+            args = account.start_args("", "work", str(self.work), cfg)
+            with self.assertRaisesRegex(RuntimeError, "Codex"):
+                account.command_argv("native", args, str(self.work), cfg)
+            shim.write_text('@echo off\ncall custom-bootstrap %*\n')
+            self.assertFalse(account.runtime_issue())
+            self.assertIsNone(account.managed_adapter(str(root / "codex-acp.exe")))
 
     def test_missing_adapter_fails_actionably_without_falling_back_to_exec(self):
         with patch.object(account, "adapter_bin", return_value=""):

@@ -1,10 +1,10 @@
-.app .content .model-provider .model-chips {
+:is(.app .content, .model-provider-dialog) .model-provider .model-chips {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: stretch;
   gap: 7px;
 }
-.app .content .model-provider .model-chip {
+:is(.app .content, .model-provider-dialog) .model-provider .model-chip {
   display: flex;
   min-width: 0;
   align-items: center;
@@ -14,7 +14,7 @@
   padding: 8px;
   overflow: visible;
 }
-.app .content .model-provider .model-chip.off { opacity: .75; }
+:is(.app .content, .model-provider-dialog) .model-provider .model-chip.off { opacity: .75; }
 .model-chip-identity {
   display: flex;
   min-width: 0;
@@ -22,7 +22,7 @@
   align-items: center;
   gap: 7px;
 }
-.app .content .model-chip-identity .model-kind {
+:is(.app .content, .model-provider-dialog) .model-chip-identity .model-kind {
   align-self: center;
   flex: none;
   padding: 3px 5px;
@@ -30,7 +30,7 @@
   font-size: max(var(--font-min-readable, 14.5px), 12px);
   line-height: 1.4;
 }
-.app .content .model-chip-identity code {
+:is(.app .content, .model-provider-dialog) .model-chip-identity code {
   min-width: 0;
   padding: 0;
   overflow-wrap: anywhere;
@@ -56,7 +56,16 @@
   padding: 11px 16px;
   margin-top: auto;
 }
-.model-card-danger-group { margin-left: auto; }
+.model-search-empty {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 40px 16px;
+  color: var(--ink-3);
+}
 @media (max-width: 460px) {
   .model-chip-identity { flex-basis: 100%; }
   .model-chip-actions { margin-left: 0; }
@@ -79,6 +88,7 @@
 }
 .model-discover-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
@@ -96,12 +106,14 @@
 }
 .model-discover-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 7px 10px;
   border-radius: 8px;
-  cursor: pointer;
 }
+.model-discover-row label { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; cursor: pointer; }
+.model-discover-row .muted { flex: none; font-size: 13px; }
 .model-discover-row:hover { background: var(--soft, rgba(128, 128, 128, 0.08)); }
 .model-discover-row input[type="checkbox"] { flex: none; accent-color: var(--accent, #4f7cff); }
 .model-discover-row code {

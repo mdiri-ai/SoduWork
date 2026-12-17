@@ -24,6 +24,135 @@ const agent = (key, extra = {}) => ({key, name: key, available: true, ...extra})
 const flow = (bindingId, extra = {}) => ({bindingId, name: bindingId, runnable: true,
   selectionSource: 'installed', workflow: [{type: 'ai', route: {agentSource: 'runtime'}}], ...extra});
 
+test('a previously confirmed preview blocks direct dispatch when a fallback Hub cannot verify it', async () => {
+  const manifest = [{id: 'a', name: 'brief.txt', size: 0, sha256: 'fixture'}];
+  const h = fixture({}, {SoduWorkAPI: {aiPreview: async () => ({
+    carried: {files: [], inputManifest: manifest, confirmedDispatch: true}})}});
+  const box = {style: {}};
+  h.nodes.set('fwdPrev', box);
+  h.run("_fwdTaskId = 'task'");
+  h.ctx._pickedRepo = () => null;
+
+  await h.ctx._fwdPreview('task');
+  assert.equal(box.confirmedInputs.manifest, manifest);
+  h.ctx.SoduWorkAPI.aiPreview = async () => ({carried: {files: ['brief.txt']}});
+  await h.ctx._fwdPreview('task');
+  assert.equal(box.confirmedInputs.manifest, undefined);
+  assert.match(box.confirmedInputs.error, /重新预览/);
+
+  delete box.confirmedInputs;
+  h.ctx.SoduWorkAPI.aiPreview = async () => ({carried: {files: ['brief.txt'], inputManifest: manifest}});
+  await h.ctx._fwdPreview('task');
+  assert.equal(box.confirmedInputs, undefined);
+  assert.match(box.innerHTML, /你可以直接派发/);
+});
+
+test('a delayed attachment preview cannot overwrite a newer confirmation', async () => {
+  let finishFirst;
+  const before = new Promise(resolve => { finishFirst = resolve; });
+  const h = fixture({}, {SoduWorkAPI: {aiPreview: () => before}});
+  const box = {style: {}};
+  h.nodes.set('fwdPrev', box);
+  h.run("_fwdTaskId = 'task'");
+  h.ctx._pickedRepo = () => null;
+  const first = h.ctx._fwdPreview('task');
+  const manifest = [];
+  h.ctx.SoduWorkAPI.aiPreview = async () => ({carried: {files: [], inputManifest: manifest, confirmedDispatch: true}});
+  await h.ctx._fwdPreview('task');
+  const rendered = box.innerHTML;
+  finishFirst({carried: {files: ['stale']}});
+  await first;
+  assert.equal(box.confirmedInputs.manifest, manifest);
+  assert.equal(box.innerHTML, rendered);
+});
+
+for (const change of ['brief', 'repository']) {
+  for (const timing of ['pending', 'visible']) {
+    test(`editing the ${change} hides a ${timing} preview without discarding attachment confirmation`, async () => {
+      let settle;
+      const response = new Promise(resolve => { settle = resolve; });
+      const repos = [{id: 'first', name: 'First'}, {id: 'second', name: 'Second'}];
+      const options = {repos, selection: {repoId: 'first'}};
+      const h = fixture(options, {SoduWorkAPI: {aiPreview: () => response}});
+      h.ctx.document.querySelectorAll = () => [];
+      h.ctx.document.querySelector = () => null;
+      h.ctx._loadAIPickList = () => {};
+      const note = {value: 'original brief'};
+      const handlers = {};
+      const select = {dataset: {}, addEventListener: (name, handler) => { handlers[name] = handler; }};
+      const box = {style: {}};
+      for (const [id, node] of Object.entries({fwdNote: note, fwdPrev: box, fwdRepo: {style: {}}, fwdRepoSel: select})) {
+        h.nodes.set(id, node);
+      }
+      h.ctx._fwdSwitch('task', 'ai');
+      h.ctx._fillRepoPicker(options);
+      const preview = h.ctx._fwdPreview('task');
+      const manifest = [];
+      const finish = () => settle({description: 'original brief', carried: {
+        files: [], inputManifest: manifest, confirmedDispatch: true,
+      }});
+      if (timing === 'visible') { finish(); await preview; }
+      assert.equal(box.style.display, 'block');
+      if (change === 'brief') {
+        note.value = 'updated brief';
+        note.oninput?.();
+      } else {
+        select.value = 'second';
+        handlers.change();
+      }
+      if (timing === 'pending') { finish(); await preview; }
+      assert.equal(box.style.display, 'none');
+      assert.equal(box.confirmedInputs.manifest, manifest);
+    });
+  }
+}
+
+test('direct dispatch binds only the current task preview and ignores a superseded response', async () => {
+  const calls = [], pending = [];
+  const h = fixture({}, {SoduWorkAPI: {
+    aiPreview: () => new Promise(resolve => pending.push(resolve)),
+    dispatchToAI: async (...args) => { calls.push(args); return {ok: true}; },
+  }});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../components/panels/panels-forward.js'), 'utf8'), h.ctx);
+  h.ctx.window.RequirementAssignment.inScope = () => false;
+  const box = {style: {}, innerHTML: ''};
+  h.nodes.set('fwdPrev', box);
+  const send = tid => h.ctx._dispatchAITo(tid, {id: 'pi', type: 'agent'}, 'Pi');
+  const preview = (id, manifest) => ({title: id, description: id, carried: {confirmedDispatch: true, inputManifest: manifest}});
+  h.ctx._fwdReset('first', true);
+  await send('first');
+  assert.equal(calls.length, 1);
+  assert.equal(calls.at(-1).at(-1), undefined);
+  const old = h.ctx._fwdPreview('first');
+  await send('first');
+  assert.equal(calls.length, 1, 'a requested preview must be ready before sending');
+  h.ctx._fwdReset('second', true);
+  pending.shift()(preview('first', [{id: 'old'}]));
+  await old;
+  assert.equal(box.confirmedInputs, undefined);
+  await send('second');
+  assert.equal(calls.at(-1).at(-1), undefined);
+  const legacy = h.ctx._fwdPreview('second');
+  pending.shift()({carried: {files: []}}); await legacy;
+  assert.match(box.innerHTML, /升级 Hub/);
+  assert.equal(box.confirmedInputs, undefined);
+  await send('second');
+  assert.equal(calls.at(-1).at(-1), undefined);
+  const manifest = [{id: 'new', name: 'brief.txt', size: 1, sha256: 'digest'}];
+  const first = h.ctx._fwdPreview('second'), last = h.ctx._fwdPreview('second');
+  pending.pop()(preview('latest', manifest)); await last;
+  pending.pop()(preview('stale', [])); await first;
+  assert.match(box.innerHTML, /latest/);
+  const downgrade = h.ctx._fwdPreview('second');
+  pending.shift()({carried: {files: []}}); await downgrade;
+  assert.match(box.innerHTML, /升级 Hub/);
+  const beforeDowngrade = calls.length;
+  await send('second');
+  assert.equal(calls.length, beforeDowngrade, 'a downgraded Hub cannot verify the saved inputs');
+  h.ctx._fwdReset('second', true);
+  assert.equal(box.confirmedInputs, undefined);
+});
+
 test('assignment picker renders untrusted catalog names, identifiers and diagnostics as escaped text', () => {
   const definition = fs.readFileSync(path.join(__dirname, '../core/store.js'), 'utf8')
     .split(/\r?\n/).find(line => line.startsWith('const esc='));
@@ -42,6 +171,21 @@ test('assignment picker renders untrusted catalog names, identifiers and diagnos
   assert.ok(markup.includes(escape(payload)), 'catalog values remain visible as text');
   assert.ok(!markup.includes(payload), 'no raw catalog value reaches HTML');
   assert.doesNotMatch(markup, /<(?:img|script)\b/i);
+});
+
+test('assignment runtime display keeps device names out of labels and distinguishes same-name runners', () => {
+  const h = fixture();
+  const choice = (name, runnerId, locationLabel = '远程 Runner · 工作站') => ({
+    label: name + ' · ' + locationLabel, target: {cli: name.toLowerCase(), runnerId, remote: !!runnerId, locationLabel},
+  });
+  const rows = [{value: '', label: '自动选择'}, choice('Pi', '', '本机 · 测试电脑'),
+    choice('Pi', 'a'), choice('Codex', 'b'), choice('Pi', 'b')];
+  const display = h.ctx._fwdRuntimeDisplay(rows);
+  assert.equal(display[0], null);
+  assert.deepEqual(Array.from(display.slice(1), r => [r.name, r.device, r.ordinal, r.remote]), [
+    ['Pi', '本机', 1, false], ['Pi', '工作站', 1, true], ['Codex', '工作站', 2, true], ['Pi', '工作站', 2, true],
+  ]);
+  assert.equal(rows[1].label, 'Pi · 本机 · 测试电脑');
 });
 
 test('English assignment choices translate UI labels and preserve plugin and agent names', () => {
@@ -74,6 +218,51 @@ test('assignment methods require builtin or installed provenance plus a binding'
     [{bindingId: 'unknown', runnable: true, approved: true}, false],
     [{bindingId: 'legacy-installed', sourceKind: 'installed'}, false],
   ]) assert.equal(h.ctx._fwdInstalledMethod(item), expected, JSON.stringify(item));
+});
+
+test('assignment merges personal and installed enterprise plugins alongside authorized workflows', () => {
+  const h = fixture();
+  h.ctx.window.ChatPluginMentionModel = require('../components/panels/chat-plugin-mention-model.js');
+  const catalog = {items: [
+    {pluginId: 'local:note', personal: true, name: 'Personal'},
+    {pluginId: 'company-note', installed: true, name: 'Enterprise', conversationName: 'Installed version'},
+    {pluginId: 'company-note', installed: true, name: 'Duplicate record'},
+    {pluginId: 'company-flow', installed: true},
+    {pluginId: 'market'},
+    {pluginId: 'edit-only', installed: true, permissions: {canUse: false}},
+    {pluginId: 'app', personal: true, ui: {contributions: [{slot: 'workspace.navigation'}]}},
+    {pluginId: 'local:disabled', personal: true, enabled: false},
+    {pluginId: 'local:flow', personal: true, capabilities: {executionMode: 'workflow'}},
+  ]};
+  const workflows = [flow('binding', {pluginId: 'company-flow'})];
+  const methods = h.ctx._fwdCatalogMethods(catalog, {workflows});
+  assert.deepEqual(Array.from(methods, m => m.pluginId), ['local:note', 'company-note', 'local:disabled', 'local:flow']);
+  assert.equal(methods[0].blocker, '');
+  assert.equal(methods[1].blocker, '');
+  assert.equal(methods[1].name, 'Installed version');
+  assert.match(methods[2].blocker, /停用/);
+  assert.match(methods[3].blocker, /企业工作流/);
+});
+
+test('conversation plugin choice stays explicit if the eligible local agent or plugin disappears', () => {
+  const local = agent('local:pi', {executionSource: 'conversation'});
+  const remote = agent('runner:remote:pi', {locationMode: 'remote', remote: true});
+  const plugin = {pluginId: 'local:method'};
+  const choice = {type: 'direct', id: local.key, available: true};
+  const h = fixture({substrates: [local, remote], conversationPlugins: [plugin]});
+  h.run('_fwdConversationPluginId = "local:method"');
+  h.ctx._fwdChoose('task', choice);
+  assert.equal(h.ctx._fwdChoiceIsCurrent(choice), true);
+  assert.equal(h.ctx._fwdChoiceIsCurrent({...choice, id: remote.key}), false);
+  h.update({substrates: [remote], conversationPlugins: [plugin]});
+  h.ctx._fwdRestoreAIChoice();
+  assert.equal(h.run('_fwdSelection.ai'), null);
+  assert.equal(h.run('_fwdConversationPluginId'), 'local:method');
+  h.update({substrates: [local, remote], conversationPlugins: []});
+  assert.equal(h.ctx._fwdChoiceIsCurrent(choice), false);
+  h.ctx._fwdChooseNoPlugin('task');
+  assert.equal(h.run('_fwdConversationPluginId'), '');
+  assert.equal(h.ctx._fwdChoiceIsCurrent(choice), true);
 });
 
 test('plain execution defaults to a currently available Agent and never to a native conversation', () => {
@@ -532,6 +721,176 @@ test('legacy local model selection survives pending, failed and recovered runtim
 });
 
 
+const flushDiscovery = () => new Promise(resolve => setImmediate(resolve));
+const deviceModel = {name: 'local:model-device', localOnly: true};
+
+function discoveryFixture(t) {
+  const h = directModelFixture();
+  const {ctx, nodes} = h;
+  const box = {querySelectorAll: () => [], querySelector: () => ({addEventListener() {}})};
+  nodes.set('fwdList', box);
+  const attempts = [], calls = [], completed = [];
+  Object.assign(ctx, {setTimeout, clearTimeout, tasks: [{id: 'task'}]});
+  ctx.SoduWorkAPI = ctx.window.SoduWorkAPI = {
+    taskExecutionOptions: async () => ({substrates: [], models: ['company']}),
+    dispatchToAI: async (...args) => { calls.push(args); return {ok: true, conversationId: 'chat'}; },
+  };
+  Object.assign(ctx.window.RequirementAssignment, {
+    inScope: scope => scope === 1, close: () => nodes.delete('fwdList'),
+    completed: (...args) => completed.push(args),
+  });
+  ctx.window.NativeChat = {enqueueTask() { assert.fail('No implicit dispatch'); }};
+  for (const file of ['requirements/requirement-session-choice', 'panels/panels-forward']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../components/' + file + '.js'), 'utf8'), ctx);
+  }
+  ctx._fwdReset('task', true);
+  const start = async () => {
+    const gates = Object.fromEntries(['models', 'pi', 'qwen', 'codex', 'opencode'].map(id => [id, Promise.withResolvers()]));
+    attempts.push(gates);
+    ctx.window.soduWorkAPI = {
+      localModels: {get: () => gates.models.promise},
+      conversationSession: {
+        runtimes: async () => ({ok: true, runtimes: ['pi', 'qwen', 'codex', 'opencode'].map(id => ({
+          id, transport: id === 'pi' ? 'direct' : 'runner', modelMode: id === 'codex' ? 'account' : 'managed',
+        }))}),
+        probe: id => gates[id].promise,
+      },
+    };
+    await ctx._loadAIPickList('task');
+    await flushDiscovery();
+    return gates;
+  };
+  t.after(async () => {
+    for (const attempt of attempts) for (const gate of Object.values(attempt)) gate.resolve(null);
+    await flushDiscovery();
+  });
+  return {...h, start, box, calls, completed};
+}
+
+for (const providers of [['company'], ['first','second'], ['first',undefined], []]) {
+  test('direct dispatch only pins a uniquely identified Hub provider: ' + providers.join('/'), async t => {
+    const h = discoveryFixture(t);
+    h.ctx.SoduWorkAPI.taskExecutionOptions = async () => ({substrates:[], models:[], defaultModel:'glm-5.3-flash',
+      modelOptions:[...providers.map(providerId => ({name:'glm-5.3-flash', providerId})),
+        {name:'glm-5.3-flash', providerId:'retired', available:false},
+        {name:'glm-5.3-flash', providerId:'disabled', unavailable:true}]});
+    const gates = await h.start();
+    gates.pi.resolve({ok:true});
+    gates.models.resolve({usable:[]});
+    await flushDiscovery();
+    await h.ctx._fwdConfirm('task');
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0][4], 'glm-5.3-flash');
+    assert.equal(h.calls[0][9] || '', providers.length === 1 ? 'company' : '');
+  });
+}
+
+for (const first of ['models', 'pi']) {
+  test('assignment can submit a verified managed Agent before other probes finish, first result: ' + first, async t => {
+    const h = discoveryFixture(t);
+    const gates = await h.start();
+    const models = {usable: [deviceModel]};
+    gates[first].resolve(first === 'pi' ? {ok: true} : models);
+    await flushDiscovery();
+    assert.equal(h.button.disabled, true);
+    await h.ctx._fwdConfirm('task');
+    assert.equal(h.calls.length, 0);
+    assert.doesNotMatch(h.nodes.get('fwdDecision').innerHTML, /原模型已不可用/);
+    assert.ok(!h.notices.some(([text]) => /本地模型配置暂时无法读取/.test(text)));
+    gates.pi.resolve({ok: true});
+    gates.models.resolve(models);
+    await flushDiscovery();
+    assert.equal(h.run('_fwdLocalLoading'), true);
+    assert.equal(h.button.disabled, false);
+    assert.equal(h.nodes.get('fwdModel').value, deviceModel.name);
+    assert.equal(h.ctx._fwdSubstrateOf('local:qwen'), null);
+    gates.qwen.resolve({ok: true});
+    await flushDiscovery();
+    h.ctx._fwdChoose('task', {type: 'direct', id: 'local:qwen', name: 'Qwen', cli: 'qwen'});
+    h.nodes.get('fwdModel').change('company');
+    assert.equal(h.button.disabled, false);
+    const receipt = Promise.withResolvers();
+    h.ctx.SoduWorkAPI.dispatchToAI = (...args) => { h.calls.push(args); return receipt.promise; };
+    const submit = h.ctx._fwdConfirm('task');
+    const markup = h.box.innerHTML;
+    gates.codex.resolve({ok: true});
+    gates.opencode.resolve({ok: false, state: 'unauthed'});
+    await flushDiscovery();
+    assert.equal(h.box.innerHTML, markup, 'late probes must not rebuild busy controls');
+    assert.equal(h.button.disabled, true);
+    await h.ctx._fwdConfirm('task');
+    receipt.resolve({ok: true, conversationId: 'chat'});
+    await submit;
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0][1].id, 'local:qwen');
+    assert.equal(h.calls[0][4], 'company');
+    assert.deepEqual(h.completed, [['task', 1, 'chat']]);
+  });
+}
+
+test('failed model reads block managed Agents only and a fresh read recovers without waiting for all probes', async t => {
+  const h = discoveryFixture(t);
+  for (const failure of [null, {ok: false, usable: []}, new Error('IPC disconnected')]) {
+    const gates = await h.start();
+    gates.pi.resolve({ok: true});
+    if (failure instanceof Error) gates.models.reject(failure);
+    else gates.models.resolve(failure);
+    await flushDiscovery();
+    assert.equal(h.button.disabled, true);
+    await h.ctx._fwdConfirm('task');
+    assert.equal(h.calls.length, 0);
+    assert.match(h.notices.at(-1)[0], /本地模型配置暂时无法读取/);
+    gates.codex.resolve({ok: true});
+    await flushDiscovery();
+    h.ctx._fwdChoose('task', {type: 'direct', id: 'local:codex', name: 'Codex', cli: 'codex'});
+    assert.equal(h.button.disabled, false);
+    h.ctx._fwdChoose('task', {type: 'direct', id: 'local:pi', name: 'Pi', cli: 'pi'});
+    assert.equal(h.button.disabled, true);
+    gates.qwen.resolve({ok: false, state: 'missing'});
+    gates.opencode.resolve(null);
+    await flushDiscovery();
+  }
+  const retry = await h.start();
+  retry.models.resolve({ok: true, usable: []});
+  retry.pi.resolve({ok: true});
+  await flushDiscovery();
+  assert.equal(h.button.disabled, false);
+  assert.equal(h.nodes.get('fwdModel').value, 'company');
+  assert.equal(h.calls.length, 0);
+});
+
+test('finished probes allow rechecking a pending model read and ignore out-of-order results', async t => {
+  const h = discoveryFixture(t);
+  const old = await h.start();
+  old.pi.resolve({ok: true});
+  old.qwen.resolve({ok: false, state: 'missing'});
+  old.codex.resolve({ok: false, state: 'unauthed'});
+  old.opencode.reject(new Error('disconnected'));
+  await flushDiscovery();
+  assert.match(h.box.innerHTML, /2 个 Agent 连接未就绪/);
+  assert.doesNotMatch(h.box.innerHTML, /data-fwd-recheck disabled/);
+  assert.match(h.nodes.get('fwdDecision').innerHTML, /正在加载模型/);
+  assert.equal(h.button.disabled, true);
+  await h.ctx._dispatchAITo('task', {id: 'local:pi'}, 'Pi');
+  assert.equal(h.calls.length, 0);
+
+  const superseded = await h.start();
+  const current = await h.start();
+  current.models.resolve({usable: [deviceModel]});
+  current.pi.resolve({ok: true});
+  await flushDiscovery();
+  assert.equal(h.button.disabled, false);
+  old.models.resolve({ok: false});
+  superseded.models.resolve({usable: []});
+  superseded.qwen.resolve({ok: true});
+  await flushDiscovery();
+  assert.equal(h.ctx._fwdSubstrateOf('local:qwen'), null);
+  assert.equal(h.nodes.get('fwdModel').value, deviceModel.name);
+  assert.equal(h.button.disabled, false);
+  assert.equal(h.run('_fwdLocalLoading'), true);
+  assert.equal(h.calls.length, 0);
+});
+
 test('a delayed local catalog cannot overwrite a newer task, loading state or closed assignment', async () => {
   for (const closed of [false,true]) {
     const h = fixture({modelOptions:[]}), box = {}, painted=[];
@@ -543,6 +902,8 @@ test('a delayed local catalog cannot overwrite a newer task, loading state or cl
     h.ctx._fwdRenderAIPickers=tid=>painted.push(tid);
     const request=h.ctx._fwdLoadLocalAgents('old-task',{},box,1);
     await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(painted, ['old-task'], 'the Agent scan finishes independently of the catalog');
+    painted.length = 0;
     h.run('_fwdLoadSeq=2;_fwdLocalLoading=true');
     h.update({modelOptions:[{name:'new-scope-hub-model'}]});
     if (closed) h.nodes.delete('fwdList');

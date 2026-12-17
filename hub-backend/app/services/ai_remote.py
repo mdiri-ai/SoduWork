@@ -8,10 +8,16 @@ import threading
 import uuid
 from collections import OrderedDict
 
-from . import (agent_naming, dispatch_identity, execution_capabilities,
-               runner_hub, runner_skills)
+from ..agent_catalog import DISPATCH_AGENTS as AGENTS
+from . import (
+    agent_naming,
+    artifact_bytes,
+    dispatch_identity,
+    execution_capabilities,
+    runner_hub,
+    runner_skills,
+)
 from .agent_execution_options import GATEWAY_MODEL_KINDS, supports_soduwork_model_kind
-from ..agent_catalog import AGENTS
 
 log = logging.getLogger("uvicorn.error")
 
@@ -19,7 +25,6 @@ PREFIX = "runner:"
 _DISPATCH_TIMEOUT = 120.0        # Allow extra time for dispatch to create a session and start its process.
 _INPUT_CHUNK = 512 * 1024         # The encoded chunk remains below the WebSocket frame-size limit.
 _OUTPUT_CHUNK = 512 * 1024
-_OUTPUT_MAX = 512 * 1024 * 1024
 
 _ACTIVE_AGENT_KEYS = frozenset(AGENTS)
 
@@ -48,6 +53,8 @@ def _active_agent_key(value: str) -> str:
 
 
 def _active_agent(value: str) -> bool:
+    if not runner_hub.is_portable_agent_key(value):
+        return False
     key = _active_agent_key(value)
     return key in _ACTIVE_AGENT_KEYS or key.startswith("custom-")
 
@@ -187,7 +194,9 @@ def list_assignees_sync(cfg: dict) -> dict:
 def personal_cloud_authorized(cfg, runner):
     """A server-derived exact owner + runner grant; not inferred from orgs."""
     owner_id = str(cfg.get("personalRunnerOwner") or "")
+    client_id = str(getattr(runner, "client_id", "") or "")
     return bool(owner_id and owner_id == str(getattr(runner, "owner_user_id", "") or "")
+                and (not client_id or client_id in (cfg.get("allowedClients") or []))
                 and runner.id in set(cfg.get("personalRunnerIds") or []))
 
 
@@ -209,7 +218,7 @@ def resolve_assignee_sync(cfg: dict, aid: str, atype: str = "") -> dict | None:
         return None
     for a in list_assignees_sync(cfg)["agents"]:
         if a["id"] == aid:
-            return a
+            return {**a, "runnerOwnerUserId": str(getattr(r, "owner_user_id", "") or "")}
     return None
 
 
@@ -321,6 +330,61 @@ def _drop_packet(r, packet: dict) -> None:
             pass
 
 
+def ensure_skill_packages(runner, rows, *, required_names=None):
+    """Install each authorized package at most once on this Runner, before admission."""
+    native = [row for row in rows if not row.get("bundled")]
+
+    def skip(row, error):
+        if required_names is None or row["name"] in required_names:
+            raise ValueError(str(error)) from error
+        log.warning("Skipping unavailable optional skill %s: %s", row["name"], error)
+
+    packages = []
+    for row in rows:
+        if not row.get("bundled"):
+            continue
+        try:
+            archive = runner_skills.build([row])
+            if not archive:
+                raise ValueError("已选择的技能包不可读取：" + row["name"])
+        except (ValueError, OSError) as error:
+            skip(row, error)
+            continue
+        digest = hashlib.sha256(archive).hexdigest()
+        packages.append((row, {"name": row["name"], "bundleChecksum": digest, "bundled": True}))
+    if not packages:
+        return native
+    reply = runner_hub.call_sync(runner, "skill.cached", {"selection": [meta for _, meta in packages]})
+    if not reply.get("ok"):
+        raise OSError(reply.get("error") or "技能缓存暂时不可用")
+    cached = set(reply["data"]["digests"])
+    installed = list(native)
+    for row, meta in packages:
+        digest = meta["bundleChecksum"]
+        if digest not in cached:
+            try:
+                data = runner_skills.build([row])
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("技能版本在传输前已变更：" + row["name"])
+            except (ValueError, OSError) as error:
+                skip(row, error)
+                continue
+            packet, upload_error = _upload_inputs(runner, [("skill.zip", data, "application/zip")])
+            if upload_error:
+                raise OSError(upload_error)
+            try:
+                receipt = runner_hub.call_sync(runner, "skill.install", {"packet": packet, "digest": digest}, timeout=60)
+                if not receipt.get("ok"):
+                    if receipt.get("code") == "INVALID_SKILL_BUNDLE":
+                        skip(row, ValueError(receipt.get("error") or "技能包无效"))
+                        continue
+                    raise OSError(receipt.get("error") or "技能包尚未安装")
+            finally:
+                _drop_packet(runner, packet)
+        installed.append(meta)
+    return installed
+
+
 def dispatch_sync(cfg: dict, t, files: list | None = None,
                   assignee: dict | None = None, ctx: dict | None = None) -> dict:
     """Dispatch to the selected Runner and return the same result shape as ai_local, including
@@ -342,6 +406,19 @@ def dispatch_sync(cfg: dict, t, files: list | None = None,
     expected_ref = dispatch_identity.execution_ref(dispatch_id)
     if r is None:
         return {"ok": False, "error": "那台执行机不在线了（%s）" % (rid or "没指定")}
+    access = (ctx or {}).get("issueExecutionAccess")
+    if access:
+        from .access_policy import ISSUE_CAP
+        if (ISSUE_CAP not in r.caps or not r.client_id or r.client_id != access.get("clientId")
+                or cli != access.get("agentId")):
+            return {"ok": False, "error": "接单设备或底座已变化，请检查本机 Runner 版本与接单设置"}
+    if (assignee or {}).get("dispatchIntentAt") and (
+            str(assignee.get("runnerBootId") or "") != str(getattr(r, "boot_id", "") or "")
+            or str(assignee.get("clientId") or "") != str(r.client_id or "")
+            or str(assignee.get("orgId") or "") != str(r.org_id or "")
+            or str(assignee.get("runnerOwnerUserId") or "") != str(getattr(r, "owner_user_id", "") or "")):
+        return {"ok": False, "code": "RUNNER_ROUTE_CHANGED", "retryable": True,
+                "error": "执行机连接已更换，请刷新后重新安排执行"}
     if not runner_hub.can_dispatch(r):
         return {"ok": False, "error": "本机 Runner 当前不接新需求，请恢复接单后重试"}
     allowed = cfg.get("allowedClients")
@@ -397,8 +474,14 @@ def dispatch_sync(cfg: dict, t, files: list | None = None,
         if input_error:
             return {"ok": False, "error": input_error}
         try:
-            bundle = runner_skills.build(list((ctx or {}).get("skills") or []))
-        except ValueError as exc:
+            selected = list((ctx or {}).get("skills") or [])
+            if "turnSkillCatalog1" in (getattr(r, "caps", []) or []):
+                ctx = {**(ctx or {}), "skills": ensure_skill_packages(
+                    r, selected, required_names=(ctx or {}).get("requiredSkills") or [])}
+                bundle = b""
+            else:
+                bundle = runner_skills.build(selected)
+        except (ValueError, OSError) as exc:
             _drop_packet(r, input_packet)
             return {"ok": False, "error": str(exc)}
         skill_packet, skill_error = _upload_inputs(
@@ -521,11 +604,18 @@ async def runner_of_ref_async(ref: str):
     return None
 
 
-def status_sync(cfg: dict, ref: str) -> dict:
-    r = _runner_of_ref(ref)
+def status_sync(cfg: dict, ref: str, *, runner_id: str = "") -> dict:
+    r = runner_hub.get(runner_id) if runner_id else _runner_of_ref(ref)
     if r is None:
         return {"ok": False, "error": "这条活所在的执行机不在线"}
     res = runner_hub.call_sync(r, "job.status", {"ref": ref}, timeout=60)
+    if runner_id and res.get("ok"):
+        snapshot = res.get("data") or {}
+        if not snapshot.get("ok") and not snapshot.get("done"):
+            # job.has can reclaim an archived ref missing from the Runner's live map.
+            found = runner_hub.call_sync(r, "job.has", {"ref": ref}, timeout=15)
+            if found.get("ok") and (found.get("data") or {}).get("has"):
+                res = runner_hub.call_sync(r, "job.status", {"ref": ref}, timeout=60)
     if not res.get("ok"):
         return {"ok": False, "error": res.get("error") or "问不到状态"}
     d = dict(res.get("data") or {})
@@ -571,7 +661,7 @@ def git_merge_sync(route: dict, payload: dict) -> dict:
     if runner is None:
         return {"ok": False, "error": "执行开发需求的 Runner 不在线，无法合并私有仓库"}
     result = runner_hub.call_sync(
-        runner, "git.merge", {"payload": dict(payload or {})}, timeout=300)
+        runner, "git.merge-pinned", {"payload": dict(payload or {})}, timeout=300)
     if not result.get("ok"):
         data = dict(result.get("data") or {})
         return {**data, "ok": False,
@@ -579,15 +669,66 @@ def git_merge_sync(route: dict, payload: dict) -> dict:
     return dict(result.get("data") or {})
 
 
-def runner_info_sync(cfg: dict, ref: str) -> dict:
-    r = _runner_of_ref(ref)
+def _read_runner_info(r, ref: str, *, status_preview: bool = False) -> dict:
     if r is None:
         return {}
-    res = runner_hub.call_sync(r, "job.info", {"ref": ref}, timeout=30)
+    payload = {"ref": ref, **({"statusPreview": True} if status_preview else {})}
+    res = runner_hub.call_sync(r, "job.info", payload, timeout=30)
     d = dict((res.get("data") or {}) if res.get("ok") else {})
     if d:
-        d["device"] = r.host
+        d["host" if status_preview else "device"] = r.host
     return d
+
+
+def runner_info_sync(cfg: dict, ref: str) -> dict:
+    return _read_runner_info(_runner_of_ref(ref), ref)
+
+
+def preview_status_sync(ref: str, *, runner_id: str, detailed: bool) -> dict:
+    # Earlier Runners ignore statusPreview and return their ordinary read-only job info.
+    r = runner_hub.get(runner_id) if runner_id else _cached_runner(ref)
+    data = _read_runner_info(r, ref, status_preview=detailed)
+    if not detailed:
+        return data
+    if not data:
+        return {"ok": False, "error": "问不到状态"}
+    if "status" not in data and "taskStatus" in data:
+        return {"ok": True, "status": data["taskStatus"], "running": data["taskStatus"] == "running",
+                "done": bool(data.get("done")), "error": data.get("error", ""),
+                **{key: data[key] for key in ("queued", "queuePosition", "queueClass", "waitReason") if key in data},
+                "host": data.get("host", "")}
+    return data
+
+
+async def read_session(ref: str, since: int = 0, limit: int = 400, *, runner_id: str = "") -> dict:
+    """Read only the authorized execution endpoint; keep all RPCs cancellable."""
+    runner = runner_hub.get(runner_id) if runner_id else await runner_of_ref_async(ref)
+    if runner is None:
+        return {"ok": False, "items": [], "error": "这条活所在的执行机不在线"}
+    packet = {
+        "ref": ref, "since": max(0, int(since or 0)),
+        "limit": min(1000, max(1, int(limit or 400))),
+    }
+    # A durable owner is authoritative. Only legacy records without one retain
+    # rolling-upgrade discovery when an old Runner lacks job.session support.
+    candidates = [runner] if runner_id else [runner] + [r for r in runner_hub.online() if r.id != runner.id]
+    error = "远程会话拿不到"
+    for index, candidate in enumerate(candidates):
+        if index:
+            found = await candidate.call("job.has", {"ref": ref}, timeout=15)
+            owner = found.get("data") or {}
+            if not found.get("ok") or not (owner.get("has") or owner.get("found")):
+                continue
+        result = await candidate.call("job.session", packet, timeout=30)
+        if not result.get("ok"):
+            error = result.get("error") or error
+            continue
+        data = dict(result.get("data") or {})
+        data.setdefault("ok", True)
+        data.update(runnerId=candidate.id, host=candidate.host)
+        remember(ref, candidate.id)
+        return data
+    return {"ok": False, "items": [], "error": error}
 
 
 def session_sync(cfg: dict, ref: str, since: int = 0, limit: int = 400) -> dict:
@@ -661,7 +802,9 @@ def _download(r, ref: str, att_id: str) -> bytes | None:
             return None
         data = res.get("data") or {}
         size = int(data.get("size") or 0)
-        if size > _OUTPUT_MAX or int(data.get("offset") or 0) != offset:
+        if max(size, offset + len(chunk)) > artifact_bytes.MAX_BYTES:
+            raise artifact_bytes.ArtifactTooLarge(artifact_bytes.MAX_BYTES)
+        if int(data.get("offset") or 0) != offset:
             log.warning("Runner 产出分片元数据不一致 ref=%s file=%s offset=%d size=%d",
                         ref[:12], str(att_id)[:160], offset, size)
             return None
@@ -669,17 +812,17 @@ def _download(r, ref: str, att_id: str) -> bytes | None:
         offset += len(chunk)
         if data.get("eof"):
             return bytes(out) if offset == size else None
-        if not chunk or offset > _OUTPUT_MAX:
+        if not chunk:
             log.warning("Runner 产出分片提前结束 ref=%s file=%s offset=%d",
                         ref[:12], str(att_id)[:160], offset)
             return None
 
 
-def fetch_attachment_for_sync(cfg: dict, ref: str, att_id: str) -> bytes | None:
+def fetch_attachment_for_sync(cfg: dict, ref: str, att_id: str, *, runner_id: str = "") -> bytes | None:
     """Fetch an artifact from its execution's Runner and workspace. The execution ref prevents
     collisions between identical relative paths in different tasks.
     """
-    r = _runner_of_ref(ref)
+    r = runner_hub.get(runner_id) if runner_id else _runner_of_ref(ref)
     if r is None:
         return None
     return _download(r, ref, att_id)
@@ -696,8 +839,8 @@ def fetch_attachment_sync(cfg: dict, att_id: str) -> bytes | None:
     return None
 
 
-def stop_sync(cfg: dict, ref: str) -> dict:
-    r = _runner_of_ref(ref)
+def stop_sync(cfg: dict, ref: str, *, runner_id: str = "") -> dict:
+    r = runner_hub.get(runner_id) if runner_id else _runner_of_ref(ref)
     if r is None:
         return {"ok": False, "error": "这条活所在的执行机不在线"}
     res = runner_hub.call_sync(r, "job.stop", {"ref": ref}, timeout=60)
@@ -718,6 +861,9 @@ def comment_sync(cfg: dict, ref: str, text: str) -> dict:
             str(getattr(r, key, "") or "") != value for key, value in identity.items()):
         return {"ok": False, "code": "RUNNER_IDENTITY_CHANGED",
                 "error": "原执行机身份已变化，请刷新状态后重试"}
+    if clean_cfg.pop("_desktopConversation", False) and "conversationContent1" not in getattr(r, "caps", []):
+        from .execution_host_policy import desktop_runner_required
+        return desktop_runner_required()
     record_user = bool(clean_cfg.pop("_recordUser", False))
     message_id = str(clean_cfg.pop("_messageId", ""))
     selection = clean_cfg.pop("_executionSelection", None)

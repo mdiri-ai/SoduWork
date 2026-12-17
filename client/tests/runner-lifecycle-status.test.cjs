@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 const { createRequire } = require('node:module');
 
 async function fixture(t, options = {}) {
@@ -20,10 +21,12 @@ async function fixture(t, options = {}) {
   const file = path.resolve(__dirname, '../main/runner-runtime.js');
   const nativeRequire = createRequire(file), handlers = new Map(), children = [], timers = [];
   const secureIdentity = { hub: 'https://fixture.invalid', clientId: 'fixture-device', secret: 'fixture-device-secret-before' };
+  let session = options.noSession ? '' : 'fixture-session';
   if (options.existingConfig) {
     fs.mkdirSync(path.join(root, 'runner'), { recursive: true });
     fs.writeFileSync(path.join(root, 'runner', 'config.json'), JSON.stringify({
-      hub: secureIdentity.hub, clientId: secureIdentity.clientId,
+      hub: secureIdentity.hub, clientId: secureIdentity.clientId, ...options.savedIdentity,
+      ...(options.confirmed ? { activationConfirmed: true } : {}),
     }));
   }
   const client = options.sourceLayout ? path.join(root, 'application', 'client') : path.dirname(path.dirname(file));
@@ -47,7 +50,7 @@ async function fixture(t, options = {}) {
   }
   Object.assign(env, options.env);
   const app = { isPackaged: options.isPackaged !== false, getPath: () => root, whenReady: () => Promise.resolve(), on() {} };
-  const context = { module: { exports: {} }, __dirname: path.join(client, 'main'), Buffer,
+  const context = { module: { exports: {} }, __dirname: path.join(client, 'main'), Buffer, URL,
     process: Object.assign(Object.create(process), { resourcesPath: resources, env }),
     setTimeout: fn => { timers.push(fn); return fn; }, clearTimeout() {},
     require(name) {
@@ -58,7 +61,7 @@ async function fixture(t, options = {}) {
       if (name === 'child_process') return { spawn(bin, args, options) {
         const child = new EventEmitter(); child.pid = 100 + children.length;
         child.command = { bin, args, options };
-        child.stdout = new EventEmitter(); child.stdin = new EventEmitter();
+        child.stdout = new PassThrough(); child.stdin = new EventEmitter();
         child.writes = []; child.stdin.writable = true;
         child.stdin.write = value => { child.writes.push(value); return true; }; child.stdin.end = () => {};
         children.push(child); return child;
@@ -68,17 +71,160 @@ async function fixture(t, options = {}) {
     } };
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
   context.module.exports.install({ app, ipcMain: { handle: (id, fn) => handlers.set(id, fn) },
-    identityOf: () => ({ ...secureIdentity }) });
+    identityOf: () => ({ ...secureIdentity }),
+    localOwnerOf: options.localOwnerOf, onSessionIssued: options.onSessionIssued,
+    sessionOf: (_app, hub, clientId) => {
+      assert.equal(hub, secureIdentity.hub);
+      assert.equal(clientId, secureIdentity.clientId);
+      return session;
+    } });
   await Promise.resolve();
   const configure = () => handlers.get('runner-configure')(null, { hub: 'https://fixture.invalid', clientId: 'fixture-device' });
   if (!options.existingConfig) await configure();
-  return { configure, children, timers, python, client,
+  return { configure, children, timers, python, client, root,
+    activate: () => { session = 'fixture-session'; },
     setSecret: secret => { secureIdentity.secret = secret; },
     configText: () => fs.readFileSync(path.join(root, 'runner', 'config.json'), 'utf8'),
     status: () => handlers.get('runner-status')(), rpc: context.module.exports.rpc,
     mobile: context.module.exports.setMobileCapabilities,
     report: data => children.at(-1).stdout.emit('data', '@@SODUWORK_RUNNER_STATUS@@' + JSON.stringify(data) + '\n') };
 }
+
+test('local enterprise credentials are sent only to a Runner with the selected provider adapter', async t => {
+  const f = await fixture(t), child = f.children[0], messages = [];
+  const prefix = '@@SODUWORK_LOCAL_RPC@@';
+  let advertised = '';
+  t.mock.method(child.stdin, 'write', line => {
+    const { id, message } = JSON.parse(line.slice(prefix.length));
+    messages.push(message);
+    const data = message.op === 'runtime.detect' ? { managedProvider: advertised } : { jobId: 'synthetic' };
+    queueMicrotask(() => child.stdout.emit('data', prefix + JSON.stringify({ id, ok: true, result: { ok: true, data } }) + '\n'));
+    return true;
+  });
+  const probe = { key: 'copilot', llm: { key: 'synthetic-test-credential' } };
+  assert.equal((await f.rpc('agent.probe', probe)).code, 'MANAGED_PROVIDER_UNAVAILABLE');
+  assert.deepEqual(messages.map(m => m.op), ['runtime.detect']);
+  assert.ok(!JSON.stringify(messages).includes(probe.llm.key));
+  advertised = 'copilot-openai-completions';
+  assert.ok((await f.rpc('agent.probe', probe)).ok);
+  assert.deepEqual(messages.map(m => m.op), ['runtime.detect', 'runtime.detect', 'agent.probe']);
+});
+
+test('a legacy Runner cannot accept vendor model requests or discard an explicit enterprise effort', async t => {
+  const f = await fixture(t), child = f.children[0], messages = [];
+  const prefix = '@@SODUWORK_LOCAL_RPC@@';
+  t.mock.method(child.stdin, 'write', line => {
+    const { id, message } = JSON.parse(line.slice(prefix.length));
+    messages.push(message);
+    const data = { managedProvider: 'copilot-openai-completions' };
+    queueMicrotask(() => child.stdout.emit('data', prefix + JSON.stringify({ id, ok: true, result: { ok: true, data } }) + '\n'));
+    return true;
+  });
+  const cfg = { local_cli: 'copilot', agentModelSource: 'vendor', agentExecution: { model: 'demo' } };
+  assert.equal((await f.rpc('job.dispatch', { cfg })).ok, false);
+  assert.equal((await f.rpc('job.dispatch', { cfg: { ...cfg, llm: { key: 'fixture-value' } } })).ok, false);
+  const managed = { local_cli: 'copilot', agentModelSource: 'managed', llm: { thinkingLevel: 'high', key: 'fixture-value' } };
+  assert.equal((await f.rpc('job.dispatch', { cfg: managed })).ok, false);
+  assert.deepEqual(messages.map(row => row.op), ['runtime.detect', 'runtime.detect']);
+  assert.equal(JSON.stringify(messages).includes('fixture-value'), false);
+});
+
+test('a dispatch timeout can only verify absence through its original local pipe', async t => {
+  const f = await fixture(t), original = f.children[0];
+  const pending = f.rpc('job.dispatch', { dispatchId: 'synthetic' });
+  assert.match(original.writes.at(-1), /job\.dispatch/);
+  f.timers.at(-1)();
+  const error = await pending.then(() => assert.fail('expected timeout'), value => value);
+  assert.match(error.message, /timed out/);
+  assert.equal(error.sameDispatchConnection(), true);
+  original.emit('exit', 0);
+  await f.configure();
+  assert.notEqual(f.children.at(-1), original);
+  assert.equal(error.sameDispatchConnection(), false);
+});
+
+test('the desktop session bridge observes the original Runner pipe after a Qwen dispatch timeout', async t => {
+  const f = await fixture(t), child = f.children[0], calls = [];
+  const bridge = require('../main/agent-runtime/pi-session-bridge');
+  t.mock.method(require('../main/runner-runtime'), 'rpc', f.rpc);
+  t.mock.method(require('../main/pi-session/model-config'), 'fetchModel', async () => ({
+    ok: true, model: { id: 'synthetic', key: 'synthetic', baseUrl: 'http://synthetic.invalid' },
+  }));
+  const prefix = '@@SODUWORK_LOCAL_RPC@@';
+  let dispatchTimeout;
+  let received;
+  const dispatch = new Promise(resolve => { received = resolve; });
+  t.mock.method(child.stdin, 'write', line => {
+    const { id, message } = JSON.parse(line.slice(prefix.length));
+    calls.push(message);
+    if (message.op === 'job.dispatch') {
+      dispatchTimeout = f.timers.at(-1);
+      received(); return true;
+    }
+    const data = message.op === 'job.session'
+      ? { ok: false, code: 'NATIVE_HISTORY_MISSING', ref: message.ref, items: [] }
+      : message.op === 'job.has' ? { has: false, inflight: false, persisted: false, localWorkPending: false,
+        admissionDurable: true, admissionKey: message.admissionKey, bootId: 'fixture' } : {};
+    queueMicrotask(() => child.stdout.emit('data', prefix + JSON.stringify({ id, ok: true, result: { ok: true, data } }) + '\n'));
+    return true;
+  });
+  const opened = await bridge.open({ ref: 'timeout-in-desktop-bridge', adapterId: 'qwen', cwd: f.root,
+    identity: {}, modelName: 'synthetic' });
+  assert.equal(opened.ok, true, opened.reason);
+  const handle = opened.session;
+  t.after(() => bridge.closeAll());
+  const turn = handle.submit('Synthetic test', []);
+  await dispatch;
+  handle.cancel(); await turn.completion;
+  dispatchTimeout(); await new Promise(setImmediate);
+  assert.equal(handle.updateQueue('', 'resume').recovering, true);
+  await new Promise(setImmediate);
+  assert.equal(handle.snapshot().execution.recoveryRequired, false);
+  const probes = calls.filter(message => message.op === 'job.has');
+  assert.equal(probes.length, 2);
+  assert.ok(probes.every(message => message.checkPendingWork === true));
+  assert.equal(calls.filter(message => message.op === 'job.dispatch').length, 1);
+});
+
+test('the private Runner pipe receives only the current trusted desktop account fingerprint', async t => {
+  const f = await fixture(t, { localOwnerOf: () => 'a'.repeat(32) });
+  const frame = JSON.parse(f.children[0].writes[0].split('@@SODUWORK_RUNNER_CONFIG@@')[1]);
+  const expected = require('node:crypto').createHash('sha256')
+    .update(JSON.stringify(['https://fixture.invalid', 'a'.repeat(32)])).digest('hex');
+  assert.equal(frame.codexAccountScope, expected);
+  assert.equal(f.configText().includes('codexAccountScope'), false);
+  assert.equal(f.configText().includes(expected), false);
+});
+
+for (const existingConfig of [false, true]) {
+  test(`pending device waits for login with ${existingConfig ? 'a legacy' : 'no'} Runner configuration`, async t => {
+    const f = await fixture(t, { existingConfig, noSession: true });
+    await f.configure();
+    await f.configure();
+    assert.equal(f.children.length, 0);
+    assert.equal(f.timers.length, 0);
+    f.activate();
+    await f.configure();
+    f.report({ state: 'online' });
+    await f.configure();
+    assert.equal(f.children.length, 1);
+    assert.equal(f.status().connected, true);
+    assert.equal(JSON.parse(f.configText()).activationConfirmed, true);
+  });
+}
+
+test('a previously activated device starts on cold boot while the Hub session is offline', async t => {
+  const f = await fixture(t, { existingConfig: true, confirmed: true, noSession: true });
+  assert.equal(f.children.length, 1);
+});
+
+test('a saved activation cannot start a different Hub or device before login', async t => {
+  for (const savedIdentity of [{ hub: 'https://other.invalid' }, { clientId: 'other-device' }]) {
+    const f = await fixture(t, { existingConfig: true, confirmed: true, noSession: true, savedIdentity });
+    await f.configure();
+    assert.equal(f.children.length, 0);
+  }
+});
 
 test('unchanged secure identity and configuration keep the current Runner', async t => {
   const f = await fixture(t), child = f.children.at(-1);
@@ -162,6 +308,44 @@ test('mobile capability replies use the initiating private Runner pipe', async t
   assert.equal(packet.message.op, 'desktop.capability.reply');
   assert.equal(packet.message.requestId, 'request');
   assert.equal(packet.message.result.data.operation, 'catalog');
+});
+
+test('Runner RPC preserves multiline user events across UTF-8 pipe boundaries and process replacement', async t => {
+  const f = await fixture(t), previous = f.children.at(-1);
+  const prefix = '@@SODUWORK_LOCAL_RPC@@';
+  const text = 'first line\nsecond line 中文 🎨';
+  function response(child, value) {
+    const { id } = JSON.parse(child.writes.at(-1).slice(prefix.length));
+    return Buffer.from(prefix + JSON.stringify({ id, ok: true, result: { items: [{ kind: 'user', text: value }] } }) + '\r\n');
+  }
+
+  const first = f.rpc('job.session');
+  const firstFrame = response(previous, text);
+  const second = f.rpc('job.session');
+  const secondFrame = response(previous, '另一条消息');
+  const chinese = firstFrame.indexOf('中') + 1;
+  const emoji = firstFrame.indexOf('🎨') + 2;
+  previous.stdout.write(firstFrame.subarray(0, chinese));
+  previous.stdout.write(firstFrame.subarray(chinese, emoji));
+  previous.stdout.write(Buffer.concat([firstFrame.subarray(emoji), secondFrame]));
+  assert.equal((await first).items[0].text, text);
+  assert.equal((await second).items[0].text, '另一条消息');
+
+  const abandoned = f.rpc('job.session');
+  const partial = response(previous, text);
+  const split = partial.indexOf('中') + 1;
+  previous.stdout.write(partial.subarray(0, split));
+  const stopped = assert.rejects(abandoned, /Runner stopped/);
+  f.setSecret('fixture-replacement-secret');
+  await f.configure();
+  await stopped;
+  previous.stdout.write(partial.subarray(split));
+
+  const replacement = f.children.at(-1);
+  assert.notEqual(replacement, previous);
+  const fresh = f.rpc('job.session');
+  replacement.stdout.write(response(replacement, text));
+  assert.equal((await fresh).items[0].text, text);
 });
 
 test('mobile capability result never goes to a replaced Runner process', async t => {

@@ -8,6 +8,7 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 from sqlalchemy import func, select
 
 from app import automation_models as am, models
+from app.account_conversation_models import AccountConversation
 from app.db import Base, SessionLocal, engine
 from app.services import usage_analytics, usage_ledger
 
@@ -62,6 +63,8 @@ async def main():
             }})
         session.add_all([
             user, client, task, execution, foreign_user, foreign_client, foreign_task,
+            AccountConversation(owner_user_id=user.id, source_client_id=client.id,
+                                source_session_id="chat-1", title="周报整理与今日同步"),
         ])
         await session.flush()
         await usage_ledger.from_execution(
@@ -70,17 +73,27 @@ async def main():
             session, execution, task, owner_client=client, billing_user=user)
         chat_start = datetime.now(timezone.utc).replace(hour=23, minute=30, second=0, microsecond=0) - timedelta(days=2)
         chat_retry = chat_start + timedelta(hours=1, minutes=30)
-        await usage_ledger.from_client(session, client, {
+        first_report = await usage_ledger.from_client(session, client, {
             "idempotencyKey": "chat-1", "sourceId": "chat-1",
             "conversationId": "chat-1", "agent": "pi",
             "sourceTitle": "  周报整理与今日同步  ",
             "model": "office-model", "occurredAt": chat_start.isoformat(),
-            "usage": {"input": 80, "output": 20}})
+            "usage": {"input": 80, "output": 20, "private-first-message": 1}})
+        ok(not first_report.source_title and first_report.raw_usage == {},
+           "the initial legacy payload does not persist free text")
+        try:
+            await usage_ledger.from_client(session, client, {
+                "idempotencyKey": "chat-1", "sourceId": "chat-1",
+                "conversationId": "chat-1", "agent": "pi", "sourceType": "task",
+                "taskId": foreign_task.id,
+                "model": "office-model", "occurredAt": chat_retry.isoformat(),
+                "usage": {"input": 40, "output": 10}})
+        except usage_ledger.InvalidUsageSource:
+            pass
+        else:
+            raise AssertionError("Task reports require a task visible to the reporting device")
         await usage_ledger.from_client(session, client, {
-            "idempotencyKey": "chat-1", "sourceId": "chat-1",
-            "conversationId": "chat-1", "agent": "pi", "sourceType": "task",
-            "taskId": foreign_task.id,
-            "model": "office-model", "occurredAt": chat_retry.isoformat(),
+            "sourceId": "chat-1", "model": "office-model", "occurredAt": chat_retry.isoformat(),
             "usage": {"input": 40, "output": 10}})
         beijing = timezone(timedelta(hours=8))
         today_report = datetime.now(beijing).astimezone(timezone.utc)
@@ -106,12 +119,13 @@ async def main():
             select(func.count(models.AIUsageEvent.id)))).scalar_one()
         ok(count == 3, "execution heartbeat and client retry are idempotent")
         chat = (await session.execute(select(models.AIUsageEvent).where(
-            models.AIUsageEvent.conversation_id == "chat-1"))).scalar_one()
+            models.AIUsageEvent.reported_chat_session_id == "chat-1"))).scalar_one()
         ok(chat.total_tokens == 100, "stale cumulative retry cannot reduce counters")
         ok(chat.billing_user_id == user.id, "device identity owns chat usage")
         ok(chat.task_id == "", "device cannot link usage to another user's task")
-        ok(chat.source_type == "chat", "invalid task attribution falls back to chat")
-        ok(chat.source_title == "周报整理与今日同步", "conversation title stored trimmed")
+        ok(chat.source_type == "chat", "rejected task attribution preserves the original source")
+        ok(not chat.source_title and chat.raw_usage == {},
+           "legacy reports and retries store only normalized chat accounting data")
         chat_time = chat.occurred_at if chat.occurred_at.tzinfo else chat.occurred_at.replace(tzinfo=timezone.utc)
         ok(chat_time == chat_start,
            "cumulative retry keeps the first usage timestamp")
@@ -120,12 +134,17 @@ async def main():
         ok(task_row.agent_key == "future-agent", "new agent names need no schema change")
         ok(task_row.total_tokens == 150, "effective task tokens preserved")
         cross_day = (await session.execute(select(models.AIUsageEvent).where(
-            models.AIUsageEvent.conversation_id == "cross-day"))).scalar_one()
+            models.AIUsageEvent.reported_chat_session_id == "cross-day"))).scalar_one()
         daily_rows = (await session.execute(select(models.AIUsageDaily).where(
             models.AIUsageDaily.usage_event_id == cross_day.id
         ).order_by(models.AIUsageDaily.day_key))).scalars().all()
         ok([int(item.total_tokens or 0) for item in daily_rows] == [1000, 800],
            "cross-day cumulative increment is assigned to the report day")
+        # Untouched rows from a previous client can contain a title and even
+        # have a task association. Neither should name a chat in analytics.
+        chat.source_title = "private legacy nickname"
+        chat.task_id = task.id
+        await session.commit()
         report = await usage_analytics.overview(
             session, days=30, user_id=user.id)
         ok(report["summary"]["tokens"] == 2050, "personal total spans cumulative chat and tasks")
@@ -133,8 +152,22 @@ async def main():
         ok(report["quality"]["coveragePct"] == 100, "reported data quality visible")
         ok(report["recent"][0]["user"] == "用量用户", "user display name resolved")
         titles = {row["sourceId"]: row["title"] for row in report["recent"]}
-        ok(titles.get("chat-1") == "周报整理与今日同步",
-           "chat events show the reported conversation title")
+        ok(titles.get("chat-1") == "对话" and titles.get(task.id) == task.title,
+           "only business activity can display the task title")
+        ok(chat.source_title == "private legacy nickname", "reading stats does not mutate history")
+        # Legacy cloud executions are attributed as tasks. Their task titles
+        # can be derived from the user's first message.
+        task.origin = "cloud-conversation"
+        task.title = "private opening sentence"
+        await session.commit()
+        cloud_report = await usage_analytics.overview(session, days=30, user_id=user.id)
+        ok(next(row for row in cloud_report["recent"] if row["sourceId"] == task.id)["title"] == "云端会话",
+           "cloud execution usage never displays the first message as a task title")
+        retried = await usage_ledger.from_client(session, client, {
+            "sourceId": "chat-1", "sourceTitle": "another private title",
+            "usage": {"total": 100, "private-first-message": 1}})
+        ok(retried.id == chat.id and not retried.source_title and retried.raw_usage == {},
+           "touching a legacy row removes its title without changing its billing identity")
         ok(all(t != "新建会话" for t in titles.values()),
            "legacy generic label never reappears")
         trend_total = sum(int(item["tokens"] or 0) for item in report["trend"])

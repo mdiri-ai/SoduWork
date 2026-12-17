@@ -12,23 +12,27 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
 from collections.abc import Callable
 
 from . import local_spool
 from .local_base import (
     _HARD_LIMIT_S,
+    _HISTORY_FAILURE,
     _IDLE_LIMIT_S,
+    _LAUNCH_TREE_UNCONFIRMED,
+    _LAUNCH_TREE_UNCONFIRMED_ERROR,
     _LOCK,
     _RUNS,
     _THREADS,
     _WIN,
+    HistoryWriteError,
     _append_raw,
     _command_argv,
     _env_for,
     _pid_alive,
     _save_meta,
     _store_dir,
+    bind_command_environment,
 )
 
 log = logging.getLogger('uvicorn.error')
@@ -190,6 +194,34 @@ def _durable_drain_state(
     return previous or current, started, now - started > _DURABLE_DRAIN_GRACE_S
 
 
+def _stop_after_history_failure(ref, spool, kill_tree, *, pid, proc=None):
+    """Retain unread output and stop only the host that produced it."""
+    with _LOCK:
+        run = _RUNS.get(ref)
+        if (not run or run.get("failureKind") != _HISTORY_FAILURE
+                or (run.get("stream") or {}).get("id") != spool.get("id")
+                or run.get("pid") != pid):
+            return False
+    # A sibling callback or watchdog can observe the fence before this reader.
+    # Checking the stream, PID and handle keeps a newer launch out of scope.
+    if proc is not None:
+        settled = proc.poll() is not None
+    else:
+        settled = not _pid_alive(pid)
+    if not settled:
+        settled = kill_tree(ref, expected_pid=pid, expected_proc=proc)
+    with _LOCK:
+        if _RUNS.get(ref) is run and (run.get("stream") or {}).get("id") == spool.get("id"):
+            if settled:
+                run.update(proc=None, pid=None, detached=False)
+            else:
+                run["error"] += " 执行进程退出尚未确认。"
+            from .local_stream import _scrub_runtime_config
+            _scrub_runtime_config(ref)
+            _save_meta(ref)
+    return True
+
+
 def _consume_stream(
     ref: str,
     spool: dict,
@@ -203,24 +235,34 @@ def _consume_stream(
         current = _RUNS.get(ref)
         if not current or str((current.get('stream') or {}).get('id') or '') != spool['id']:
             return
-    before = dict(term)
-    on_line(ref, line, term, stream=stream, stream_end=end)
-    save_due = before != term
-    with _LOCK:
-        current = _RUNS.get(ref)
-        if not current or str((current.get('stream') or {}).get('id') or '') != spool['id']:
-            return
-        active = dict(current.get('stream') or {})
-        offsets = dict(active.get('offsets') or {})
-        offsets[stream] = max(int(offsets.get(stream) or 0), int(end or 0))
-        active['offsets'] = offsets
-        current['stream'] = active
-        current['terminal'] = dict(term)
-        if time.time() - float(current.get('streamMetaAt') or 0) > 1:
-            current['streamMetaAt'] = time.time()
-            save_due = True
-    if save_due:
-        _save_meta(ref)
+        if '_streamConsumer' not in current:
+            current['_streamConsumer'] = threading.Lock()
+        consumer = current['_streamConsumer']
+    # Live and recovery callbacks for this run share one commit boundary.
+    # A cursor is acknowledged only after all events for its native line are durable.
+    with consumer:
+        with _LOCK:
+            active = (_RUNS.get(ref) or {}).get('stream') or {}
+            if active.get('id') != spool['id'] or end <= int((active.get('offsets') or {}).get(stream) or 0):
+                return
+        before = dict(term)
+        on_line(ref, line, term, stream=stream, stream_end=end)
+        save_due = before != term
+        with _LOCK:
+            current = _RUNS.get(ref)
+            if not current or str((current.get('stream') or {}).get('id') or '') != spool['id']:
+                return
+            active = dict(current.get('stream') or {})
+            offsets = dict(active.get('offsets') or {})
+            offsets[stream] = max(int(offsets.get(stream) or 0), int(end or 0))
+            active['offsets'] = offsets
+            current['stream'] = active
+            current['terminal'] = dict(term)
+            if time.time() - float(current.get('streamMetaAt') or 0) > 1:
+                current['streamMetaAt'] = time.time()
+                save_due = True
+        if save_due:
+            _save_meta(ref)
 
 
 def spawn(
@@ -239,11 +281,11 @@ def spawn(
 ) -> None:
     '''Start one turn through the durable output sidecar.'''
     owner = object()
-    original_finish = finish
     with _LOCK:
         from . import local_task_goal
         current = _RUNS.get(ref) or {}
         goal_guarded = local_task_goal.enabled(current)
+        opencode_guarded = current.get('cli') == 'opencode'
         goal_owned_turn = bool(current.get('goalTurnOwned', local_task_goal.active(current)))
         if ref in _RUNS:
             if _RUNS[ref].get('cli') != 'pi':
@@ -257,20 +299,138 @@ def spawn(
             local_task_goal.begin_turn(_RUNS[ref])
             _RUNS[ref]['admissionKey'] = str((cfg or {}).get('_admissionKey') or '')
 
-    def finish(ref, code, term, hard_error):
+    def finish_owned(ref, code, term, hard_error):
         with _LOCK:
             if (_RUNS.get(ref) or {}).get('_workerIdentity') is not owner:
                 return
-        original_finish(ref, code, term, hard_error)
+        finish(ref, code, term, hard_error)
+
+    def launch_cancelled(current) -> bool:
+        return bool(current.get('_workerIdentity') is not owner
+                    or current.get('state') != 'running' or current.get('stopping')
+                    or goal_guarded and goal_owned_turn and not local_task_goal.active(current))
+
+    def preparation_cancelled() -> bool:
+        if not opencode_guarded:
+            return False
+        with _LOCK:
+            current = _RUNS.get(ref) or {}
+            cancelled = launch_cancelled(current)
+            if cancelled and current.get('_workerIdentity') is owner and current.get('state') == 'running':
+                current['stopping'] = True
+            return cancelled
+
+    def close_broker() -> None:
+        from . import access_broker
+        with _LOCK:
+            owned = (_RUNS.get(ref) or {}).get('_workerIdentity') is owner
+        # The broker takes its own condition locks and may publish run state.
+        # Never hold the global run lock while shutting its server down.
+        if owned:
+            access_broker.close(ref)
+
+    def complete_launch(launch_state, *, stopped=False) -> None:
+        with _LOCK:
+            current = _RUNS.get(ref) or {}
+            if current.get('_workerIdentity') is owner and current.get('_launchPending') is launch_state:
+                current.pop('_launchPending', None)
+                if current.get('_hostCleanup') is launch_state:
+                    current.pop('_hostCleanup', None)
+            launch_state['stopped'] = stopped
+            launch_state['done'].set()
+
+    def cancel_launched_process(proc, launch_state) -> None:
+        # Popen may block in the OS. A stop records intent while it is pending,
+        # then this worker owns cleanup of the exact process it finally returns.
+        from .local_stream import _kill_pid_tree
+        with _LOCK:
+            current = _RUNS.get(ref) or {}
+            owned = current.get('_workerIdentity') is owner
+            if owned:
+                current['_hostCleanup'] = launch_state
+        if owned:
+            try:
+                _save_meta(ref)
+            except Exception as exc:  # noqa: BLE001 - Persistence failure must not bypass process cleanup.
+                log.warning('Cancelled launch state could not be saved: %s', type(exc).__name__)
+        def terminate():
+            try:
+                with _LOCK:
+                    owned = (_RUNS.get(ref) or {}).get('_workerIdentity') is owner
+                if owned:
+                    killed = kill_tree(ref, expected_pid=proc.pid, expected_proc=proc)
+                    with _LOCK:
+                        owned = (_RUNS.get(ref) or {}).get('_workerIdentity') is owner
+                    if killed or owned:
+                        return bool(killed)
+                return _kill_pid_tree(proc.pid, proc)
+            except Exception as exc:  # noqa: BLE001 - A failed kill never establishes exit.
+                log.warning('Cancelled launch termination was not confirmed: %s', type(exc).__name__)
+                return False
+        launch_state['retry'].clear()
+        tree_stopped = terminate()
+        unconfirmed_saved = False
+        retry_requested = False
+        while True:
+            try:
+                exited = proc.poll() is not None
+                if tree_stopped and exited:
+                    break
+                # After waking, recheck the original host before retrying a failed cleanup.
+                # A dead host cannot confirm the state of the tree we failed to stop.
+                if (retry_requested and not tree_stopped and not exited
+                        and not launch_state.get('unverifiable')):
+                    tree_stopped = terminate()
+                    retry_requested = False
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                exited = False
+            if not tree_stopped and exited:
+                launch_state['unverifiable'] = True
+                launch_state['error'] = _LAUNCH_TREE_UNCONFIRMED_ERROR
+            with _LOCK:
+                current = _RUNS.get(ref) or {}
+                if current.get('_workerIdentity') is owner:
+                    current['error'] = launch_state.get('error') or 'Cancelled execution launch cleanup is still pending'
+                    if launch_state.get('unverifiable'):
+                        current['failureKind'] = _LAUNCH_TREE_UNCONFIRMED
+                elif launch_state.get('unverifiable'):
+                    return False
+            if launch_state.get('unverifiable') and not unconfirmed_saved:
+                try:
+                    _save_meta(ref)
+                except Exception as exc:  # noqa: BLE001 - Keep the in-memory fence even if archival fails.
+                    log.warning('Unconfirmed launch state could not be saved: %s', type(exc).__name__)
+                unconfirmed_saved = True
+            retry_requested = launch_state['retry'].wait(.1)
+            if retry_requested:
+                launch_state['retry'].clear()
+        with _LOCK:
+            current = _RUNS.get(ref) or {}
+            if current.get('_workerIdentity') is owner and current.get('_hostCleanup') is launch_state:
+                current.pop('_hostCleanup', None)
+        try:
+            proc.stdin.close()
+        except (AttributeError, OSError, ValueError):
+            pass
+        return True
 
     def worker() -> None:
         gate_error = gate_check(prof or {}, cfg or {})
         if gate_error:
             _append_raw(ref, '\n[预检] ' + gate_error + '\n')
-            finish(ref, 1, {}, gate_error)
+            finish_owned(ref, 1, {}, gate_error)
             return
         try:
             env = _env_for(prof or {}, cfg or {}, runtime_ref=ref)
+            with _LOCK:
+                execution = dict(_RUNS.get(ref) or {})
+            if execution.get('cli') == 'opencode' and execution.get('cliSid'):
+                from .opencode_session_migration import migrate_session
+                migrate_session(env, execution['cliSid'], ws, exe)
+            if preparation_cancelled():
+                finish_owned(ref, 0, {}, '')
+                return
             # The task controller owns one durable output-recovery budget.
             # Never inherit this host-only switch from a shell or model config.
             with _LOCK:
@@ -289,68 +449,135 @@ def spawn(
                     del env[key]
             env['SODUWORK_DESKTOP_CONTROL_SCOPE'] = f'runner:{ref}:{desktop_round}'
             argv = _command_argv(exe, args, ws, cfg or {}, prof or {})
+            bind_command_environment(env, argv)
             from . import access_broker
-            access_broker.attach(ref, cfg or {}, env)
+            # Recheck after command preparation without holding the run lock
+            # across the broker's own condition locks and server lifecycle.
+            if preparation_cancelled():
+                finish_owned(ref, 0, {}, '')
+                return
+            from . import runner_skill_catalog
+            execution.pop("_skillCatalogScope", None)
+            archive = _store_dir(ref)
+            guide, index_scope = runner_skill_catalog.for_launch(execution, archive)
+            with _LOCK:
+                current = _RUNS.get(ref) or {}
+                if not current or current.get('_workerIdentity') is not owner:
+                    return
+                if execution.get("cli") == "museapp":
+                    from . import museapp_acp
+                    current["museappTurn"] = museapp_acp.prepare_turn(env, archive)
+                current['_skillCatalogScope'] = index_scope
+            from . import acp_agents, skill_read_scope
+            entry = 2 if argv[1:2] == ["-B"] else 1
+            if (argv[:1] == [sys.executable] and len(argv) > entry
+                    and argv[entry] in ("--acp-bridge", acp_agents._bridge_path())):
+                flags = entry + 1
+                from . import dialogue_delivery
+                delivery_kind = dialogue_delivery.requested(execution)
+                if delivery_kind:
+                    argv[flags:flags] = ["--expected-chat-file", delivery_kind]
+                    if execution.get("cli") == "opencode" and cfg and cfg.get("local_workspace_root"):
+                        from .local_base import managed_temp_directory
+                        # _env_for allocated this private directory for this Runner ref.
+                        argv[flags:flags] = ["--opencode-scratch", str(managed_temp_directory(ref) / "opencode")]
+                if execution.get("desktopDeliveryKey") and (delivery_kind or execution.get("cli") in ("codex", "codex-harness")):
+                    argv[flags:flags] = ["--delivery-workspace-key", execution["desktopDeliveryKey"]]
+                scope = skill_read_scope.channel_scope(execution).combine(index_scope)
+                if scope.payload():
+                    env['SODUWORK_SKILL_READ_SCOPE'] = runner_skill_catalog.scope_file(archive, scope)
+                access_broker.attach(ref, cfg or {}, env)
+            elif (cfg or {}).get("accessPolicy"):
+                raise RuntimeError("The requested permission policy requires the trusted ACP bridge")
         except Exception as exc:  # noqa: BLE001
+            if preparation_cancelled():
+                finish_owned(ref, 0, {}, '')
+                return
             reason = str(exc).strip() or type(exc).__name__
             _append_raw(ref, '\n[preflight] ' + reason + '\n')
-            finish(ref, 1, {}, reason)
+            finish_owned(ref, 1, {}, reason)
             return
 
         spool: dict = {}
+        launch_state = None
         try:
             spool, launch = local_spool.prepare(_store_dir(ref), argv, ws)
             with _LOCK:
+                cancelled = preparation_cancelled()
                 prepared = _RUNS.get(ref)
-                if prepared is not None:
+                if not cancelled and prepared is not None and prepared.get('_workerIdentity') is owner:
                     prepared['stream'] = spool
                     prepared['terminal'] = {}
+            if cancelled:
+                close_broker()
+                local_spool.cleanup(_store_dir(ref), spool)
+                finish_owned(ref, 0, {}, '')
+                return
             _save_meta(ref)
             # A durable sidecar outlives this Runner. Give a frozen child its
             # own extraction lifetime instead of sharing the parent's _MEIPASS.
             if getattr(sys, 'frozen', False):
                 env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
-            # Publish the new PID atomically with the last cancellation check.
-            # A stop during preparation must neither miss this process nor let
-            # a paused goal launch a replacement after killing the old PID.
-            with _LOCK if goal_guarded else nullcontext():
+            # Register a per-launch fence, not a global lock around an OS call.
+            # Stop can record cancellation without blocking unrelated sessions.
+            with _LOCK:
                 current = _RUNS.get(ref) or {}
-                cancelled = goal_guarded and (
-                    current.get('_workerIdentity') is not owner
-                    or current.get('state') != 'running' or current.get('stopping')
-                    or goal_owned_turn and not local_task_goal.active(current))
+                cancelled = launch_cancelled(current)
                 if cancelled:
                     if current.get('_workerIdentity') is owner and current.get('state') == 'running':
                         current['stopping'] = True
-                    proc = None
                 else:
-                    proc = subprocess.Popen(
-                        launch,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        cwd=ws,
-                        env=env,
-                        bufsize=0,
-                        **({} if _WIN else {'start_new_session': True}),
-                    )
-                    if goal_guarded:
+                    launch_state = {'owner': owner, 'done': threading.Event(),
+                                    'retry': threading.Event(), 'stopped': False}
+                    current['_launchPending'] = launch_state
+                    current['_hostCleanup'] = launch_state
+            proc = None
+            if not cancelled:
+                proc = subprocess.Popen(
+                    launch,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    cwd=ws,
+                    env=env,
+                    bufsize=0,
+                    **({} if _WIN else {'start_new_session': True}),
+                )
+                with _LOCK:
+                    current = _RUNS.get(ref) or {}
+                    if current.get('_workerIdentity') is owner:
                         current.update(pid=proc.pid, proc=proc)
+                    cancelled = launch_cancelled(current)
+                    if not cancelled:
+                        complete_launch(launch_state)
+                if cancelled:
+                    if not cancel_launched_process(proc, launch_state):
+                        complete_launch(launch_state)
+                        return
+                    close_broker()
+                    local_spool.cleanup(_store_dir(ref), spool)
+                    finish_owned(ref, 0, {}, '')
+                    complete_launch(launch_state, stopped=True)
+                    return
             if proc is None:
-                access_broker.close(ref)
+                close_broker()
                 local_spool.cleanup(_store_dir(ref), spool)
-                finish(ref, 0, {}, '')
+                finish_owned(ref, 0, {}, '')
                 return
         except Exception as exc:  # noqa: BLE001
-            access_broker.close(ref)
+            close_broker()
             if spool:
                 local_spool.cleanup(_store_dir(ref), spool)
-            finish(ref, 1, {}, '跑不起来（%s）' % type(exc).__name__)
+            with _LOCK:
+                cancelled = launch_cancelled(_RUNS.get(ref) or {})
+            finish_owned(ref, 0 if cancelled else 1, {}, '' if cancelled else '跑不起来（%s）' % type(exc).__name__)
+            if launch_state is not None:
+                complete_launch(launch_state, stopped=cancelled)
             return
 
         with _LOCK:
             run = _RUNS.get(ref)
-            if run is not None:
+            if run is not None and run.get('_workerIdentity') is owner:
                 run['pid'] = proc.pid
                 run['proc'] = proc
                 run['lastOut'] = time.time()
@@ -365,7 +592,7 @@ def spawn(
 
         def feed() -> None:
             try:
-                proc.stdin.write(prompt.encode('utf-8'))
+                proc.stdin.write((guide + prompt).encode('utf-8'))
                 proc.stdin.close()
             except Exception:  # noqa: BLE001
                 pass
@@ -376,20 +603,26 @@ def spawn(
         def consume(stream: str, line: str, end: int) -> None:
             _consume_stream(ref, spool, term, stream, line, end, on_line)
 
-        _watchdog(ref, proc, finish=finish, kill_tree=kill_tree)
-        code, outcome = local_spool.follow(
-            _store_dir(ref),
-            spool,
-            consume,
-            proc=proc,
-            should_continue=lambda: ((_RUNS.get(ref) or {}).get('state') == 'running'),
-            on_tick=lambda: _capture_started(ref, spool, owner),
-        )
+        _watchdog(ref, proc, finish=finish_owned, kill_tree=kill_tree)
+        try:
+            code, outcome = local_spool.follow(
+                _store_dir(ref),
+                spool,
+                consume,
+                proc=proc,
+                should_continue=lambda: ((_RUNS.get(ref) or {}).get('state') == 'running'),
+                on_tick=lambda: _capture_started(ref, spool, owner),
+            )
+        except HistoryWriteError:
+            close_broker()
+            _stop_after_history_failure(ref, spool, kill_tree, pid=proc.pid, proc=proc)
+            return
         _capture_started(ref, spool, owner)
         if outcome == 'cancelled':
-            access_broker.close(ref)
+            close_broker()
+            _stop_after_history_failure(ref, spool, kill_tree, pid=proc.pid, proc=proc)
             return
-        access_broker.close(ref)
+        close_broker()
         hard_error = '' if code is not None else '执行进程退出了，但没有写回可靠的退出状态'
         if (cfg or {}).get('accessPolicy'):
             # A policy change may follow immediately. Join the trusted sidecar
@@ -401,9 +634,15 @@ def spawn(
             hard_error = join_error or hard_error
 
         try:
-            finish(ref, int(code if code is not None else 1), term, hard_error)
+            finish_owned(ref, int(code if code is not None else 1), term, hard_error)
+        except HistoryWriteError:
+            # A failed terminal marker retains the same evidence as a failed output event.
+            return
         finally:
-            local_spool.cleanup(_store_dir(ref), spool)
+            with _LOCK:
+                failed = (_RUNS.get(ref) or {}).get("failureKind") == _HISTORY_FAILURE
+            if not failed:
+                local_spool.cleanup(_store_dir(ref), spool)
 
     thread = threading.Thread(target=worker, name='ai_local:' + ref[:8], daemon=True)
     _THREADS.add(thread)
@@ -501,6 +740,7 @@ def recover(
                 on_tick=tick,
             )
             if outcome == 'cancelled':
+                _stop_after_history_failure(ref, spool, kill_tree, pid=pid)
                 return
             _capture_started(ref, spool)
             _save_meta(ref)
@@ -519,6 +759,9 @@ def recover(
                 outcome = 'cancelled'
                 return
             finish(ref, int(code if code is not None else 1), term, hard_error)
+        except HistoryWriteError:
+            outcome = 'cancelled'
+            _stop_after_history_failure(ref, spool, kill_tree, pid=pid)
         except Exception as exc:  # noqa: BLE001
             with _LOCK:
                 protected = bool((_RUNS.get(ref) or {}).get('accessPolicy'))

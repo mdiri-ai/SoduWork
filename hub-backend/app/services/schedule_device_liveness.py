@@ -65,7 +65,15 @@ this session loaded its snapshot.
     reason = ('执行端已失联，未收到完成回执，本次记为失败。请确认客户端在线后检查原会话，必要时重新执行。'
               if has_chat else
               '执行端未在规定时间内接收，本次未执行。请启动原执行设备上的客户端后重新执行。')
-    receipt.update(errorCode=code)
+    # Only an unclaimed timer envelope is known not to have started.
+    # A lost worker can already have performed external work.
+    skipped = (not has_chat and not receipt.get('worker') and receipt.get('scheduledAt')
+               and run.trigger in ('timer', 'retry') and receipt.get('triggerOrigin') != 'manual')
+    if skipped:
+        receipt.update(skipReason='AUTOMATION_NOT_ACCEPTED', conversationTitle='')
+        reason = ''
+    else:
+        receipt.update(errorCode=code)
     receipt.pop('phase', None)
     owner = models.AiScheduleRun.receipt['worker'].as_string()
     conversation = models.AiScheduleRun.receipt['conversationId'].as_string()
@@ -80,7 +88,7 @@ this session loaded its snapshot.
         models.AiScheduleRun.receipt['leaseUntil'].as_float() == lease if lease else
         or_(models.AiScheduleRun.receipt['leaseUntil'].as_float().is_(None),
             models.AiScheduleRun.receipt['leaseUntil'].as_float() == 0),
-    ).values(state='failed', error=reason, finished_at=current, receipt=receipt)
+    ).values(state='skipped' if skipped else 'failed', error=reason, finished_at=current, receipt=receipt)
         .execution_options(synchronize_session=False))
     await session.refresh(run)
     if not result.rowcount:
@@ -95,17 +103,22 @@ this session loaded its snapshot.
         ).order_by(models.AiScheduleRun.started_at.desc()).limit(1))
         if latest == run.id:
             plan.last_error = reason[:400]
+    from . import schedule_content
+    await schedule_content.release(session, run)
     return True
 
 
 async def reconcile_expired(session, *, schedule_id='', owner_client_id='',
-                            owner_user_id=None, limit=200, now=None):
+                            owner_user_id=None, execution_client_id='', limit=200, now=None):
     current = now or datetime.now(timezone.utc)
     query = select(models.AiScheduleRun).where(expired_clause(current))
     if schedule_id:
         query = query.where(models.AiScheduleRun.schedule_id == schedule_id)
     if owner_client_id:
         query = query.where(models.AiScheduleRun.owner_client_id == owner_client_id)
+    if execution_client_id:
+        from .schedule_conversations import execution_client
+        query = query.where(execution_client() == execution_client_id)
     if owner_user_id is not None:
         query = query.where(models.AiScheduleRun.owner_user_id == owner_user_id if owner_user_id
                             else models.AiScheduleRun.owner_user_id.is_(None))

@@ -1,6 +1,8 @@
 /* Per-turn enterprise plugin context: visible badges, hidden bounded instructions. */
 'use strict';
 
+const connectorContext = require('./connector-context.cjs');
+const creation = require('./creation-turn.cjs');
 const START = '<soduwork-conversation-plugins>';
 const END = '</soduwork-conversation-plugins>';
 const MAX_PLUGINS = 3;
@@ -71,9 +73,16 @@ function compact(input) {
 function authorization(input, options) {
   const plugins = compact(input);
   const opts = options || {};
+  if (opts.requestedIds) {
+    const invalid = creation.checkResolution(opts.requestedIds, plugins, opts.mcpServers);
+    if (invalid) return invalid;
+  }
   const granted = new Set(list(opts.capabilityIds, 64).map(runtimeName));
   const activeMcp = new Set(list(opts.mcpServers, 64));
   const required = [...new Set(plugins.flatMap((item) => item.capabilities.runtime))];
+  // Even older bundled creators without an explicit files declaration must
+  // produce a real workspace artifact before offering an installation.
+  if (creation.selected(opts.requestedIds) && !required.includes('files')) required.push('files');
   const requiredMcp = [...new Set(plugins.flatMap((item) => item.capabilities.mcpServers))];
   const missing = [];
   const access = [];
@@ -141,6 +150,11 @@ function augment(text, input, runtimeGuide, selections) {
   const guide = neutralize(runtimeGuide).trim().slice(0, 4000);
   const inputs = inputSelections(selections, plugins.map(item => item.pluginId));
   return visible + '\n\n' + START + '\n' + JSON.stringify({
+    // The resolver-owned identity, not a display name or user wording, selects
+    // this per-turn authoring contract. Keep it inside the hidden protocol block.
+    ...(plugins.some(item => item.pluginId === creation.BUILDER_ID) ? {
+      authoring: { intent: 'plugin-authoring', instructions: require('../plugin-builder-plugin.cjs').authoringInstructions() },
+    } : {}),
     plugins,
     ...(inputs.length ? { inputs } : {}),
     ...(guide ? { runtimeGuide: guide } : {}),
@@ -148,7 +162,7 @@ function augment(text, input, runtimeGuide, selections) {
 }
 
 function parse(value) {
-  const source = require('./connector-context.cjs').strip(value);
+  const source = connectorContext.strip(value);
   const at = source.lastIndexOf(START);
   const end = source.lastIndexOf(END);
   if (at < 0 || end < at) return { text: source, plugins: [] };

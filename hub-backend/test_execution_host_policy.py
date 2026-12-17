@@ -1,13 +1,13 @@
 """Host isolation with real scoped discovery/API and stubbed execution transport.
 
-Imports the existing migrated temporary-DB fixture before app modules. No live
+Uses a private migrated database for each test. No live
 service, business database, vendor process or model credential is used.
 """
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import test_handoff_target_diagnostics as fixture
+from handoff_test_support import HandoffFixture
 from fastapi import HTTPException
 from app import db, models
 from app.api import cloud_environments as environments_api
@@ -19,24 +19,25 @@ from app.services import (ai_exec, ai_local, ai_remote, cloud_conversations,
                           runner_hub)
 
 
-class HostPolicyTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        # Tests start with explicit compatibility settings, never the deployment
-        # .env. Per-case restrictions stack on this patch; cleanup restores the
-        # original process settings even if fixture setup or an assertion fails.
-        self.restrict(local=True)
-        await fixture.TargetDiagnosticsTests.asyncSetUp(self)
-
-    asyncTearDown = fixture.TargetDiagnosticsTests.asyncTearDown
-    live = fixture.TargetDiagnosticsTests.live
-    catalog = fixture.TargetDiagnosticsTests.catalog
-    enroll_personal = fixture.TargetDiagnosticsTests.enroll_personal
-
+class HostPolicyTests(HandoffFixture, unittest.IsolatedAsyncioTestCase):
     def restrict(self, *runner_ids, local=False):
         gate = patch.multiple(get_settings(), cloud_execution_runner_ids=','.join(runner_ids),
                               hub_local_execution_enabled=local)
         gate.start()
         self.addCleanup(gate.stop)
+
+    async def test_a_pinned_cloud_selection_cannot_follow_a_replacement_device(self):
+        runner = self.live("cloud")
+        await self.enroll_personal(runner)
+        async with db.SessionLocal() as session:
+            client = await session.get(models.Client, self.client_id)
+            [picked] = await handoffs.targets(session, client, device_bound=True)
+            cfg = ai_exec._runner_cfg(handoffs.scope_for_destination({}, client, picked))
+        self.assertEqual([agent["runnerId"] for agent in ai_remote.list_assignees_sync(cfg)["agents"]], [runner.id])
+        runner.client_id = self.other_id
+        self.assertEqual(ai_remote.list_assignees_sync(cfg)["agents"], [])
+        runner.client_id, runner.owner_user_id = "", ""
+        self.assertEqual(ai_remote.list_assignees_sync(cfg)["agents"], [])
 
     async def test_defaults_and_exact_list_parsing(self):
         settings = Settings(_env_file=None, cloud_execution_runner_ids='', hub_local_execution_enabled=True)
@@ -51,6 +52,24 @@ class HostPolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(policy.cloud_runner_allowed('employee', 'my-device'))
             settings.cloud_execution_runner_ids = ' , , '
             self.assertFalse(policy.cloud_runner_allowed('any-shared-node'))
+
+    async def test_desktop_turn_cannot_start_or_continue_on_opted_in_hub_host(self):
+        self.restrict(local=True)
+        task = models.Task(id="task", title="Business task", status="doing")
+        ctx = {"name": "local", "_desktopConversation": True}
+        with patch.object(ai_exec, "_by_ref", return_value=ai_local), \
+             patch.object(ai_local, "dispatch_sync", return_value={"ok": True}) as launch, \
+             patch.object(ai_local, "comment_sync", return_value={"ok": True}) as say, \
+             patch("app.services.local_stream.record_user_sync", return_value={"ok": True}) as record:
+            self.assertEqual(ai_exec.dispatch_sync(ctx, task, [], {"id": "local:pi"}, {})["code"],
+                             "DESKTOP_CONVERSATION_RUNNER_REQUIRED")
+            self.assertEqual(ai_exec.say_sync(ctx, "legacy", "private")["code"], "DESKTOP_CONVERSATION_RUNNER_REQUIRED")
+            launch.assert_not_called()
+            record.assert_not_called()
+            say.assert_not_called()
+            self.assertTrue(ai_exec.dispatch_sync({"name": "local"}, task, [], {"id": "local:pi"}, {})["ok"])
+            self.assertTrue(ai_exec.say_sync({"name": "local"}, "legacy", "business message")["ok"])
+            record.assert_called_once_with("legacy", "business message")
 
     async def test_allowlist_filters_targets_diagnostics_and_user_cloud_inventory(self):
         self.app.include_router(environments_api.router)

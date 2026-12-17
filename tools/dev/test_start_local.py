@@ -2,25 +2,183 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+import ast
+import errno
 import io
-from contextlib import closing, nullcontext, redirect_stdout
+import json
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import os
 from pathlib import Path
+import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tools.dev import local_environment as build
+from tools.dev import local_path_check as path_check
 from tools.dev import start_local as start
 from tools.dev import verify_local_start as verify
 from tools.dev import verify_desktop_fixture as desktop_fixture
 
 
+class DesktopClock:
+    def __init__(self):
+        self.now = 0
+        self.sleeps = []
+        self.after_sleep = None
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.sleeps.append(delay)
+        self.now += delay
+        if self.after_sleep:
+            self.after_sleep()
+
+
 class LocalStartupTests(unittest.TestCase):
+    def test_source_runner_checks_the_exact_direct_or_framework_launcher(self):
+        from tools.dev.verify_source_runner import process_evidence
+
+        python = Path('/tmp/source session/venv/bin/python')
+        framework = '/Library/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python'
+        command = f'{framework} runner_main.py --config-stdin'
+        with patch.object(subprocess, 'check_output', side_effect=['python', f'{python} runner_main.py']):
+            self.assertEqual(process_evidence(42, expected_python=python)['interpreterSource'], 'command')
+        marker = f'__PYVENV_LAUNCHER__={python}'
+        with patch.object(subprocess, 'check_output', side_effect=[framework, command, f'{command} {marker} OTHER=private']):
+            evidence = process_evidence(42, expected_python=python)
+            self.assertEqual(evidence['interpreterSource'], 'framework-launcher')
+            self.assertNotIn('private', str(evidence))
+        for env in (f'{marker}-other', f'SODUWORK_SOURCE_RUNNER_PYTHON={python}'):
+            with self.subTest(env=env), patch.object(subprocess, 'check_output', side_effect=[framework, command, env]):
+                with self.assertRaisesRegex(AssertionError, 'prepared source venv'):
+                    process_evidence(42, expected_python=python)
+
+    @unittest.skipUnless(os.name == 'posix', 'The shell launcher runs on POSIX')
+    def test_shell_launcher_uses_python_315_as_a_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copyfile(Path(__file__).resolve().parents[2] / 'start.sh', root / 'start.sh')
+            (root / 'dirname').symlink_to(shutil.which('dirname'))
+            (root / 'start.py').write_text(
+                'import os, sys; print(os.path.basename(sys.executable), sys.argv[1])\n', encoding='utf-8')
+            # Add a previously supported command after testing the versioned-only installation.
+            for alias in ('python3.15', 'python3.12'):
+                (root / alias).symlink_to(sys.executable)
+                with self.subTest(expected=alias):
+                    result = subprocess.run(['/bin/sh', str(root / 'start.sh'), '--check'],
+                                            env={**os.environ, 'PATH': str(root)}, capture_output=True,
+                                            text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), f'{alias} --check')
+
+    def test_windows_hub_accept_survives_a_disconnected_peer(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from tools.dev import local_server
+
+        reset = OSError("peer disconnected")
+        reset.winerror = 64
+        listener = MagicMock()
+        listener.fileno.return_value = 10
+        accept = AsyncMock(side_effect=[reset, ("connection", "address")])
+        self.assertEqual(asyncio.run(local_server.accept_client(accept, listener)), ("connection", "address"))
+        self.assertEqual(accept.await_count, 2)
+        for failure in (PermissionError(), asyncio.CancelledError()):
+            with self.assertRaises(type(failure)):
+                asyncio.run(local_server.accept_client(AsyncMock(side_effect=failure), listener))
+        listener.fileno.return_value = -1
+        with self.assertRaises(OSError):
+            asyncio.run(local_server.accept_client(AsyncMock(side_effect=reset), listener))
+
+    def test_requirement_diagnostics_opt_in_reaches_only_desktop(self):
+        destination = str(self.state / 'diagnostic-records')
+        with patch.dict(os.environ, {'SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR': destination}), \
+                patch.object(start.subprocess, 'Popen') as popen:
+            env = start.runtime_environment(self.state, {'adminUser':'test','authSecret':'synthetic-test'}, 'synthetic-test', '127.0.0.1', 18991)
+            self.assertNotIn('SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR', env)
+            start.launch_desktop(self.state, self.state / 'application/client', env,
+                                 'http://127.0.0.1:18991', io.BytesIO())
+            self.assertEqual(popen.call_args.kwargs['env'].get('SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR'), destination)
+
+    def test_bind_failure_reports_unavailable_address_not_port_conflict(self):
+        with patch.object(start.socket, 'socket') as socket_factory:
+            probe = socket_factory.return_value.__enter__.return_value
+            probe.bind.side_effect = OSError(errno.EADDRNOTAVAIL, 'address unavailable')
+            with self.assertRaises(start.StartupError) as caught:
+                start.assert_available('192.0.2.1', 18989)
+        message = str(caught.exception)
+        self.assertIn('192.0.2.1:18989', message)
+        self.assertIn('address unavailable', message)
+        self.assertNotIn('already in use', message)
+
+    def test_bind_failure_reports_name_resolution_error(self):
+        with patch.object(start.socket, 'socket') as socket_factory:
+            probe = socket_factory.return_value.__enter__.return_value
+            probe.bind.side_effect = socket.gaierror(socket.EAI_NONAME, 'unknown host')
+            with self.assertRaises(start.StartupError) as caught:
+                start.assert_available('invalid.example', 18989)
+        self.assertIn('invalid.example:18989', str(caught.exception))
+        self.assertIn('unknown host', str(caught.exception))
+        self.assertNotIn('already in use', str(caught.exception))
+
+    def test_linux_root_desktop_fails_before_initialization_password_or_downloads(self):
+        for options in ([], ['--prepare-only'], ['--check']):
+            with self.subTest(options=options), patch.object(sys, 'platform', 'linux'), \
+                    patch.dict(os.environ, {'DISPLAY': ':fixture', 'WAYLAND_DISPLAY': ''}), \
+                    patch.object(os, 'geteuid', return_value=0, create=True), \
+                    patch.object(start, 'check_dependencies'), \
+                    patch.object(start, 'initialize') as initialize, \
+                    patch.object(start, 'exclusive', return_value=nullcontext()), \
+                    patch.object(start, 'prepare') as prepare, \
+                    patch.object(start, 'prepare_desktop') as desktop, \
+                    patch.object(start, 'serve') as serve, \
+                    patch.object(start, 'password_for_start') as password, \
+                    patch.object(start, 'dependency_report') as report, \
+                    redirect_stdout(io.StringIO()), patch('sys.stderr', io.StringIO()) as errors:
+                self.assertEqual(start.main(['--desktop', '--data-dir', str(self.state), *options]), 1)
+                self.assertIn('ordinary user', errors.getvalue())
+                self.assertIn('without --desktop', errors.getvalue())
+                for operation in (initialize, prepare, desktop, serve, password, report):
+                    operation.assert_not_called()
+                self.assertFalse(self.state.exists())
+
+    def test_desktop_session_accepts_linux_users_and_does_not_query_other_platforms(self):
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(os, 'geteuid', return_value=1000, create=True):
+            for display in ({'DISPLAY': ':fixture', 'WAYLAND_DISPLAY': ''},
+                            {'DISPLAY': '', 'WAYLAND_DISPLAY': 'wayland-fixture'}):
+                with self.subTest(display=display), patch.dict(os.environ, display):
+                    build.check_desktop_session()
+        for platform in ('win32', 'darwin'):
+            with self.subTest(platform=platform), patch.object(sys, 'platform', platform), \
+                    patch.dict(os.environ, {'DISPLAY': '', 'WAYLAND_DISPLAY': ''}), \
+                    patch.object(os, 'geteuid', return_value=0, create=True) as uid:
+                build.check_desktop_session()
+                uid.assert_not_called()
+
+    def test_linux_root_can_check_headless_service_prerequisites(self):
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.dict(os.environ, {'DISPLAY': '', 'WAYLAND_DISPLAY': ''}), \
+                patch.object(os, 'geteuid', return_value=0, create=True), \
+                patch.object(start, 'assert_available'), \
+                patch.object(start, 'dependency_report') as report, \
+                patch.object(start, 'initialize') as initialize:
+            self.assertEqual(start.main(['--check', '--data-dir', str(self.state)]), 0)
+        report.assert_called_once_with(desktop=False)
+        initialize.assert_not_called()
+        self.assertFalse(self.state.exists())
+
     def test_headless_desktop_fails_before_initialization_password_or_downloads(self):
         for options in ([], ['--prepare-only'], ['--check']):
             with self.subTest(options=options), patch.object(sys, 'platform', 'linux'), \
@@ -83,6 +241,12 @@ class LocalStartupTests(unittest.TestCase):
             start.launch_desktop(self.state, client, {}, 'http://127.0.0.1:18989', io.BytesIO())
             self.assertEqual(popen.call_args.args[0][1:], [str(client / 'scripts/start-client.cjs')])
 
+    def test_preview_flow_forwards_only_the_desktop_flag(self):
+        client = self.state / 'application/client'
+        with patch.object(start.subprocess, 'Popen') as popen:
+            start.launch_desktop(self.state, client, {}, 'http://127.0.0.1:18989', io.BytesIO(), preview_flow=True)
+            self.assertEqual(popen.call_args.args[0][1:], [str(client / 'scripts/start-client.cjs'), '--preview-flow'])
+
     def test_desktop_fixture_refuses_an_ordinary_profile(self):
         self.state.mkdir(parents=True)
         with patch.object(sys, 'platform', 'darwin'), patch.object(start, 'main') as main, \
@@ -90,27 +254,96 @@ class LocalStartupTests(unittest.TestCase):
             desktop_fixture.main(['--data-dir', str(self.state), '--desktop'])
         main.assert_not_called()
 
-    def test_desktop_restart_ignores_live_historical_ready_events(self):
+    def desktop_journal_fixture(self, entries, *, alive=True):
         journal = self.state / 'desktop-profile/diagnostics/lifecycle.jsonl'
-        journal.parent.mkdir(parents=True)
-        entries = [{'event': 'ready', 'pid': 100, 'runId': 'older'},
-                   {'event': 'ready', 'pid': 200, 'runId': 'previous'}]
-        import json
+        journal.parent.mkdir(parents=True, exist_ok=True)
         journal.write_text(''.join(json.dumps(row) + '\n' for row in entries), encoding='utf-8')
-        class Child:
-            launcher_log = 'isolated launcher fixture'
-            def poll(self):
-                return None
-        def append_ready(_delay):
+        clock = DesktopClock()
+        self.enterContext(patch.object(verify, 'time', clock))
+        self.enterContext(patch.object(verify, 'process_alive', return_value=alive))
+        child = Namespace(launcher_log='isolated launcher fixture', poll=lambda: None)
+        return journal, child, clock
+
+    def test_desktop_restart_ignores_live_historical_ready_events(self):
+        journal, child, clock = self.desktop_journal_fixture([
+            {'event': 'ready', 'pid': 100, 'runId': 'older'},
+            {'event': 'ready', 'pid': 200, 'runId': 'previous'},
+        ])
+        previous_runs = verify.desktop_run_ids(self.state)
+
+        def append_ready():
             with journal.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps({'event': 'ready', 'pid': 300, 'runId': 'new'}) + '\n')
-        with patch.object(verify, 'process_alive', return_value=True), \
-                patch.object(verify.time, 'sleep', side_effect=append_ready) as slept:
-            self.assertEqual(verify.desktop_ready(Child(), self.state, previous_pid=200), 300)
-            self.assertEqual(slept.call_count, 1, 'Historical ready entries must not satisfy a restart')
+        clock.after_sleep = append_ready
+        self.assertEqual(verify.desktop_ready(child, self.state, previous_runs=previous_runs), 300)
+        self.assertEqual(len(clock.sleeps), 1, 'Historical ready entries must not satisfy a restart')
+
+    def test_desktop_run_snapshot_includes_non_ready_runs_and_ignores_missing_ids(self):
+        self.assertEqual(verify.desktop_run_ids(self.state), set())
+        self.desktop_journal_fixture([
+            {'event': 'ready', 'pid': 100, 'runId': 'finished'},
+            {'event': 'exit', 'pid': 100, 'runId': 'finished'},
+            {'event': 'start', 'pid': 100, 'runId': 'starting'},
+            {'event': 'unhandled-rejection', 'pid': 200, 'runId': 'failed'},
+            {'event': 'ready', 'pid': 300},
+            {'event': 'ready', 'pid': 300, 'runId': ''},
+            {'event': 'ready', 'pid': 300, 'runId': None},
+        ])
+        self.assertEqual(verify.desktop_run_ids(self.state), {'finished', 'starting', 'failed'})
+
+    def test_desktop_restart_accepts_reused_pid_ready_before_wait_begins(self):
+        journal, child, clock = self.desktop_journal_fixture([
+            {'event': 'ready', 'pid': 100, 'runId': 'previous'},
+        ])
+        previous_runs = verify.desktop_run_ids(self.state)
+        with journal.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'event': 'ready', 'pid': 100, 'runId': 'new'}) + '\n')
+        self.assertEqual(verify.desktop_ready(child, self.state, previous_runs=previous_runs), 100)
+        self.assertEqual(clock.sleeps, [], 'Readiness written before polling must remain eligible')
+
+    def test_desktop_restart_excludes_every_historical_run_sharing_the_pid(self):
+        journal, child, clock = self.desktop_journal_fixture([
+            {'event': 'ready', 'pid': 100, 'runId': 'older'},
+            {'event': 'ready', 'pid': 100, 'runId': 'previous'},
+            {'event': 'start', 'pid': 100, 'runId': 'unfinished'},
+        ])
+        previous_runs = verify.desktop_run_ids(self.state)
+
+        def append_ready():
+            run_id = 'unfinished' if len(clock.sleeps) == 1 else 'new'
+            with journal.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'event': 'ready', 'pid': 100, 'runId': run_id}) + '\n')
+        clock.after_sleep = append_ready
+        self.assertEqual(verify.desktop_ready(child, self.state, previous_runs=previous_runs), 100)
+        self.assertEqual(len(clock.sleeps), 2, 'All snapshotted runs stay historical, including late ready events')
+
+    def test_desktop_readiness_errors_are_scoped_to_the_new_run(self):
+        for event in ('uncaught-exception-monitor', 'unhandled-rejection'):
+            for failed_run in ('previous', 'new'):
+                with self.subTest(event=event, failed_run=failed_run):
+                    _, child, clock = self.desktop_journal_fixture([
+                        {'event': 'ready', 'pid': 100, 'runId': 'previous'},
+                        {'event': event, 'pid': 100, 'runId': failed_run},
+                        {'event': 'ready', 'pid': 100, 'runId': 'new'},
+                    ])
+                    if failed_run == 'new':
+                        with self.assertRaisesRegex(AssertionError, 'Desktop initialization failed'):
+                            verify.desktop_ready(child, self.state, previous_runs={'previous'})
+                    else:
+                        self.assertEqual(verify.desktop_ready(child, self.state, previous_runs={'previous'}), 100)
+                    self.assertEqual(clock.sleeps, [])
+
+    def test_desktop_readiness_rejects_dead_pids_and_missing_run_ids(self):
+        cases = [(False, {'runId': 'new'}), (True, {}), (True, {'runId': ''}), (True, {'runId': None})]
+        for alive, fields in cases:
+            with self.subTest(alive=alive, fields=fields):
+                _, child, clock = self.desktop_journal_fixture([{'event': 'ready', 'pid': 100, **fields}], alive=alive)
+                with self.assertRaisesRegex(AssertionError, 'Electron did not become ready'):
+                    verify.desktop_ready(child, self.state)
+                self.assertGreaterEqual(clock.now, 45)
 
     def test_node_version_matches_runtime_dependency_minimum(self):
-        with patch.object(build.shutil, 'which', side_effect=lambda name: name):
+        with patch.object(build.shutil, 'which', side_effect=lambda name: name), patch.object(build, '_check_npm_version'):
             for version in ['v22.18.0', 'v20.20.0', 'v22.18.9-rc.1', 'v26.0', 'v26.0.0-invalid suffix']:
                 with self.subTest(version=version), patch.object(build.subprocess, 'check_output', return_value=version), \
                         self.assertRaisesRegex(build.StartupError, '22.19'):
@@ -120,10 +353,95 @@ class LocalStartupTests(unittest.TestCase):
                 with self.subTest(version=version), patch.object(build.subprocess, 'check_output', return_value=version):
                     self.assertEqual(len(build.check_dependencies()), 2)
 
+    def npm_fixture(self, body):
+        script = Path(self.temp.name) / 'npm'
+        script.write_text("#!/usr/bin/env python3\nimport sys\n"
+                          "assert sys.argv[1:] == ['--version']\n" + body, encoding='utf-8')
+        if os.name == 'nt':
+            wrapper = script.with_suffix('.cmd')
+            wrapper.write_text('@"%NPM_TEST_PYTHON%" "%~dp0npm" %*\n', encoding='ascii')
+            self.enterContext(patch.dict(os.environ, NPM_TEST_PYTHON=sys.executable))
+            return str(wrapper)
+        script.chmod(0o755)
+        return str(script)
+
+    def test_npm_preflight_requires_success_and_a_version_line(self):
+        cases = [(b'', 0, False), (b'npm unavailable', 0, False), (b'10.9.3', 1, False),
+                 (b'error 10.9.3', 0, False), (b'\xe4\xb8\xad\r\n10.9.3\r\n', 0, True),
+                 (b'1.0.0-rc.1+build.42', 0, True)]
+        for output, code, valid in cases:
+            npm = self.npm_fixture(f'sys.stdout.buffer.write({output!r})\nsys.exit({code})\n')
+            with self.subTest(output=output, code=code), \
+                    patch.object(build.shutil, 'which', side_effect=lambda name: 'node' if name == 'node' else npm), \
+                    patch.object(build.subprocess, 'check_output', return_value='v22.19.0'):
+                if valid:
+                    self.assertEqual(build.check_dependencies(), ('node', npm))
+                else:
+                    with self.assertRaisesRegex(build.StartupError, 'npm --version'):
+                        build.check_dependencies()
+
+    def test_npm_probe_times_out_with_a_child_holding_stdout(self):
+        npm = self.npm_fixture("import subprocess\n"
+                               "subprocess.run([sys.executable, '-c', 'import time; time.sleep(12)'])\n")
+        started = time.monotonic()
+        with patch.object(build, 'NPM_PROBE_TIMEOUT', 1), self.assertRaisesRegex(build.StartupError, 'timed out'):
+            build._check_npm_version(npm)
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_dependency_report_prints_the_version_from_a_single_node_probe(self):
+        with patch.object(build.shutil, 'which', side_effect=lambda name: name), \
+                patch.object(build, '_check_npm_version') as npm_probe, \
+                patch.object(build.subprocess, 'check_output', return_value='v24.0.0+build.42\n') as probe, \
+                redirect_stdout(io.StringIO()) as output:
+            build.dependency_report()
+
+        commands = [call.args[0] for call in probe.call_args_list]
+        self.assertEqual(commands.count(['node', '--version']), 1)
+        npm_probe.assert_called_once_with('npm.cmd' if os.name == 'nt' else 'npm')
+        self.assertIn('Node.js: v24.0.0+build.42', output.getvalue().splitlines())
+
+    def test_unexecutable_node_reports_friendly_error(self):
+        for failure in (OSError('Permission denied'), OSError('Exec format error')):
+            with self.subTest(failure=str(failure)), \
+                    patch.object(build.shutil, 'which', side_effect=lambda name: name), \
+                    patch.object(build.subprocess, 'check_output', side_effect=failure), \
+                    self.assertRaisesRegex(build.StartupError, '22.19'):
+                build.check_dependencies()
+
     def setUp(self):
+        # Desktop fixtures represent an ordinary login, even in root-run CI.
+        uid = patch.object(os, 'geteuid', return_value=1000, create=True)
+        uid.start()
+        self.addCleanup(uid.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="soduwork-start-unit-")
         self.addCleanup(self.temp.cleanup)
         self.state = Path(self.temp.name) / "service"
+
+    def test_live_verifier_uses_default_caches_without_changing_parent_settings(self):
+        choices = {'npm_config_cache': '/operator/npm', 'PIP_CACHE_DIR': '/operator/pip',
+                   'electron_config_cache': '/operator/electron', 'PIP_NO_CACHE_DIR': '1'}
+        with patch.dict(os.environ, choices), patch.object(verify.subprocess, 'Popen') as popen:
+            before = dict(os.environ)
+            _, output = verify.start(self.state, 18989)
+            output.close()
+            self.assertTrue(dict(os.environ) == before, 'Verifier changed the parent environment')
+            child_keys = {key.lower() for key in popen.call_args.kwargs['env']}
+        self.assertFalse(child_keys & {key.lower() for key in choices})
+
+    def test_live_cache_acceptance_requires_payloads_and_the_temporary_directory(self):
+        for name in ('npm', 'pip'):
+            cache = self.state / 'cache' / name
+            cache.mkdir(parents=True)
+            (cache / 'fixture').write_bytes(b'fixture')
+        with self.assertRaisesRegex(AssertionError, 'temporary directory'):
+            verify.install_cache_sizes(self.state, desktop=False)
+        (self.state / 'cache/tmp').mkdir()
+        self.assertEqual(verify.install_cache_sizes(self.state, desktop=False), {'npm': 7, 'pip': 7})
+        with self.assertRaisesRegex(AssertionError, 'electron install cache'):
+            verify.install_cache_sizes(self.state, desktop=True)
+        (self.state / 'cache/electron').mkdir()
+        (self.state / 'cache/electron/archive.zip').write_bytes(b'fixture')
+        self.assertEqual(verify.install_cache_sizes(self.state, desktop=True), {'npm': 7, 'pip': 7, 'electron': 7})
 
     def test_fresh_source_instance_uses_current_name_but_existing_data_stays(self):
         base = Path(self.temp.name) / "user-data"
@@ -141,6 +459,105 @@ class LocalStartupTests(unittest.TestCase):
             marker.write_text("{}", encoding="utf-8")
             self.assertEqual(start.default_state(), fresh)
             self.assertEqual(marker.read_text(encoding="utf-8"), "{}")
+
+    @unittest.skipIf(os.name == 'nt', 'Linux XDG paths use POSIX semantics')
+    def test_linux_default_state_falls_back_for_invalid_xdg_data_home(self):
+        home = Path(self.temp.name) / 'home'
+        expected = home / '.local/share/soduwork/source-service'
+        for value in (None, '', 'relative-data', '~/data'):
+            environment = {} if value is None else {'XDG_DATA_HOME': value}
+            with self.subTest(value=value), patch.dict(os.environ, environment, clear=True), \
+                    patch.object(sys, 'platform', 'linux'), patch.object(Path, 'home', return_value=home):
+                self.assertEqual(start.default_state(), expected)
+        self.assertFalse(home.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'Linux XDG paths use POSIX semantics')
+    def test_linux_default_state_preserves_absolute_xdg_data_and_existing_files(self):
+        for name in ('custom-data', 'custom data with spaces'):
+            base = Path(self.temp.name) / name
+            expected = base / 'soduwork/source-service'
+            expected.mkdir(parents=True)
+            marker = expected / 'local-service.json'
+            marker.write_text('{}', encoding='utf-8')
+            with self.subTest(name=name), patch.dict(os.environ, {'XDG_DATA_HOME': str(base)}), \
+                    patch.object(sys, 'platform', 'linux'):
+                self.assertEqual(start.default_state(), expected)
+            self.assertEqual(marker.read_text(encoding='utf-8'), '{}')
+
+    @unittest.skipIf(os.name == 'nt', 'Linux XDG paths use POSIX semantics')
+    def test_linux_prepare_only_uses_safe_default_with_invalid_xdg_data_home(self):
+        home = Path(self.temp.name) / 'home'
+        expected = (home / '.local/share/soduwork/source-service').resolve()
+        for value in ('', 'relative-data'):
+            with self.subTest(value=value), patch.dict(os.environ, {'XDG_DATA_HOME': value}), \
+                    patch.object(sys, 'platform', 'linux'), patch.object(Path, 'home', return_value=home), \
+                    patch.object(start, 'check_dependencies'), patch.object(start.signal, 'signal'), \
+                    patch.object(start, 'initialize', return_value={}) as initialize, \
+                    patch.object(start, 'exclusive', return_value=nullcontext()), \
+                    patch.object(start, 'prepare') as prepare, redirect_stdout(io.StringIO()), \
+                    patch('sys.stderr', io.StringIO()):
+                self.assertEqual(start.main(['--prepare-only']), 0)
+                initialize.assert_called_once_with(expected, 'admin')
+                prepare.assert_called_once_with(expected, expected / 'startup.log')
+        self.assertFalse(home.exists())
+
+    def test_explicit_data_dir_overrides_invalid_platform_data_home(self):
+        home = Path(self.temp.name) / 'home'
+        chosen = (Path(self.temp.name) / 'chosen data').resolve()
+        chosen.mkdir()
+        marker = chosen / 'local-service.json'
+        marker.write_text('{}', encoding='utf-8')
+        for value in ('', 'relative-data'):
+            with self.subTest(value=value), \
+                    patch.dict(os.environ, {'XDG_DATA_HOME': value, 'LOCALAPPDATA': value}), \
+                    patch.object(Path, 'home', return_value=home), \
+                    patch.object(start, 'check_dependencies'), patch.object(start.signal, 'signal'), \
+                    patch.object(start, 'initialize', return_value={}) as initialize, \
+                    patch.object(start, 'exclusive', return_value=nullcontext()), \
+                    patch.object(start, 'prepare') as prepare, redirect_stdout(io.StringIO()), \
+                    patch('sys.stderr', io.StringIO()):
+                self.assertEqual(start.main(['--prepare-only', '--data-dir', str(chosen)]), 0)
+                initialize.assert_called_once_with(chosen, 'admin')
+                prepare.assert_called_once_with(chosen, chosen / 'startup.log')
+            self.assertEqual(marker.read_text(encoding='utf-8'), '{}')
+        self.assertFalse(home.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'Linux XDG paths use POSIX semantics')
+    def test_linux_absolute_xdg_data_home_inside_checkout_is_still_rejected(self):
+        checkout = (Path(self.temp.name) / 'checkout').resolve()
+        checkout.mkdir()
+        base = checkout / 'xdg-data'
+        with patch.dict(os.environ, {'XDG_DATA_HOME': str(base)}), \
+                patch.object(sys, 'platform', 'linux'), patch.object(start, 'ROOT', checkout), \
+                patch.object(start, 'check_dependencies'), patch.object(start.signal, 'signal'), \
+                patch.object(start, 'initialize') as initialize, patch.object(start, 'exclusive') as exclusive, \
+                patch.object(start, 'prepare') as prepare, redirect_stdout(io.StringIO()), \
+                patch('sys.stderr', io.StringIO()) as errors:
+            self.assertEqual(start.main(['--prepare-only']), 1)
+        self.assertIn('outside the source checkout', errors.getvalue())
+        initialize.assert_not_called()
+        exclusive.assert_not_called()
+        prepare.assert_not_called()
+        self.assertFalse(base.exists())
+
+    def test_windows_default_state_ignores_empty_or_relative_localappdata(self):
+        home = Path(self.temp.name) / "home"
+        expected = home / "AppData/Local/SoduWork/source-service"
+        for value in ("", "relative-data", ".."):
+            with patch.object(start, "os", wraps=os) as platform_os, \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": value}):
+                platform_os.name = "nt"
+                resolved = start.default_state()
+            self.assertEqual(resolved, expected, f"LOCALAPPDATA={value!r} 时解析结果不正确")
+            self.assertTrue(resolved.is_absolute(), f"LOCALAPPDATA={value!r} 时得到相对路径")
+
+    def test_windows_default_state_keeps_an_absolute_localappdata(self):
+        chosen = Path(self.temp.name) / "chosen"
+        with patch.object(start, "os", wraps=os) as platform_os, \
+                patch.dict(os.environ, {"LOCALAPPDATA": str(chosen)}):
+            platform_os.name = "nt"
+            self.assertEqual(start.default_state(), chosen / "SoduWork/source-service")
 
     def test_macos_default_desktop_profile_is_outside_installed_client(self):
         home = Path(self.temp.name)
@@ -460,6 +877,7 @@ class LocalStartupTests(unittest.TestCase):
         state = home / 'Library/Application Support/SoduWork/custom-service'
         with patch.object(Path, 'home', return_value=home), patch.object(sys, 'platform', 'darwin'), \
                 patch.object(start, 'dependency_report'), patch.object(start, 'check_desktop_session'), \
+                patch.object(start, 'assert_available'), \
                 patch.object(start, 'initialize') as initialize, \
                 patch.object(start, 'prepare') as prepare, patch.object(start, 'serve') as serve, \
                 redirect_stdout(io.StringIO()) as output:
@@ -506,6 +924,30 @@ class LocalStartupTests(unittest.TestCase):
             self.assertEqual(stream.tell(), 0)
         with closing(sqlite3.connect(self.state / "soduwork.db")) as db:
             self.assertEqual(db.execute("SELECT password_hash FROM app_user").fetchone()[0], "existing-password-hash")
+
+    def test_damaged_database_reports_startup_error_instead_of_traceback(self):
+        # A truncated/non-SQLite file (disk full, interrupted migration, partial
+        # copy) raises sqlite3.DatabaseError, not the OperationalError subclass.
+        self.state.mkdir()
+        (self.state / "soduwork.db").write_bytes(b"this is not a sqlite database")
+        with self.assertRaisesRegex(start.StartupError, "Cannot inspect the local database"):
+            start.initialized(self.state)
+
+    def test_damaged_database_surfaces_friendly_error_through_password_prompt(self):
+        config = start.initialize(self.state, "admin")
+        (self.state / "soduwork.db").write_bytes(b"\x00\x01not-a-database")
+        with patch("sys.stdin", io.StringIO("must-not-consume\n")) as stream:
+            with self.assertRaisesRegex(start.StartupError, "Cannot inspect the local database"):
+                start.password_for_start(self.state, config, True)
+            self.assertEqual(stream.tell(), 0)
+
+    def test_empty_database_still_means_not_initialized(self):
+        # Regression guard: "no such table" is an OperationalError and must keep
+        # returning False rather than being treated as a damaged database.
+        self.state.mkdir()
+        with closing(sqlite3.connect(self.state / "soduwork.db")):
+            pass
+        self.assertFalse(start.initialized(self.state))
 
     def test_no_inherited_database_or_account_or_remote_store(self):
         config = start.initialize(self.state, "admin")
@@ -611,12 +1053,109 @@ class LocalStartupTests(unittest.TestCase):
         marker = root / 'finished'
         command = [sys.executable, '-c',
                    'import time,pathlib,sys; time.sleep(2); pathlib.Path(sys.argv[1]).touch()', str(marker)]
-        with self.assertRaisesRegex(build.StartupError, 'timed out'):
+        with self.assertRaisesRegex(build.StartupError, 'timed out') as failure:
             build.run(command, cwd=root, log=root / 'download.log', label='Download fixture', timeout=.1)
+        self.assertNotIn('network/proxy', str(failure.exception))
         self.assertFalse(marker.exists())
         build.run([sys.executable, '-c', 'import pathlib,sys; pathlib.Path(sys.argv[1]).touch()', str(marker)],
                   cwd=root, log=root / 'download.log', label='Retry fixture', timeout=5)
         self.assertTrue(marker.exists())
+
+    def test_failed_command_reports_disk_full_without_exposing_output(self):
+        self.state.mkdir()
+        log = self.state / 'startup.log'
+        for diagnostic in ('OSError: [Errno 28] No space left on device',
+                           'npm error code ENOSPC',
+                           'OSError: [WinError 112] There is not enough space on the disk'):
+            with self.subTest(diagnostic=diagnostic), redirect_stdout(io.StringIO()) as console:
+                command = [sys.executable, '-c',
+                           'import sys; print(sys.argv[1], file=sys.stderr); sys.exit(1)',
+                           diagnostic + '\nprivate diagnostic fixture']
+                with self.assertRaisesRegex(build.StartupError, 'Disk full') as failure:
+                    build.run(command, cwd=self.state, log=log, label='Install fixture')
+                message = str(failure.exception)
+                self.assertIn(str(log), message)
+                self.assertNotIn('network/proxy', message)
+                self.assertNotIn('private diagnostic fixture', message + console.getvalue())
+
+    def test_portablegit_download_failure_shows_recovery_options_without_echoing_logs(self):
+        self.state.mkdir()
+        log = self.state / 'startup.log'
+        prefix = 'Error: [SoduWork shell runtime] PortableGit download failed: '
+        for reason in ('Runtime download failed: ECONNREFUSED', 'Runtime download exceeded total time limit',
+                       'Runtime download failed: UND_ERR_BODY_TIMEOUT', 'Runtime download failed: HTTP 503',
+                       'Runtime download failed: UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+                       'Runtime download ended before the expected archive size'):
+            with self.subTest(reason=reason):
+                log.write_text(prefix + reason + '\nprivate diagnostic fixture', encoding='utf-8')
+                message = str(build.command_failure('Preparing the command runtime failed', log, 0))
+                for option in ('HTTP_PROXY', 'HTTPS_PROXY', 'SODUWORK_PORTABLE_GIT_MIRROR',
+                               'SODUWORK_PORTABLE_GIT_ARCHIVE'):
+                    self.assertIn(option, message)
+                self.assertIn(str(log), message)
+                self.assertIn('resume', message)
+                self.assertIn('--prepare-runtime portablegit', message)
+                self.assertNotIn('private diagnostic fixture', message)
+
+        for reason in ('SHA-256 mismatch', 'Runtime download failed: EACCES',
+                       'Runtime download exceeds the expected archive size'):
+            with self.subTest(reason=reason):
+                offset = log.stat().st_size
+                with log.open('ab') as output:
+                    output.write(('\n' + prefix + reason).encode())
+                self.assertNotIn('SODUWORK_PORTABLE_GIT_MIRROR', str(build.command_failure('Failed', log, offset)))
+        with log.open('ab') as output:
+            output.write(b'\nENOSPC')
+        self.assertIsInstance(build.command_failure('Failed', log, 0), build.DiskFullError)
+
+    def test_failed_command_does_not_reuse_an_old_disk_full_diagnostic(self):
+        self.state.mkdir()
+        log = self.state / 'startup.log'
+        log.write_text('Previous attempt: ENOSPC\n', encoding='utf-8')
+        command = [sys.executable, '-c',
+                   'import sys; print("No matching distribution found for fixture", file=sys.stderr); sys.exit(1)']
+        with self.assertRaises(build.StartupError) as failure, redirect_stdout(io.StringIO()):
+            build.run(command, cwd=self.state, log=log, label='Install fixture')
+        self.assertIn(str(log), str(failure.exception))
+        self.assertNotIn('Disk full', str(failure.exception))
+        self.assertNotIn('network/proxy', str(failure.exception))
+
+    def test_electron_download_reports_only_the_current_requests_error_code(self):
+        log = Path(self.temp.name) / 'startup.log'
+        log.write_bytes(b'[SoduWork Electron] Download request failed (ENOTFOUND).\n')
+        offset = log.stat().st_size
+        scripts = log.parent / 'scripts'
+        scripts.mkdir()
+        source = 'console.error("[SoduWork Electron] Download request failed (ECONNRESET). private diagnostic"); process.exit(1);'
+        def run_fixture(file):
+            file.write_text(source, encoding='utf-8')
+            with self.assertRaises(build.StartupError) as failure:
+                build.run(['node', str(file)], cwd=log.parent, log=log, label='Download fixture')
+            return str(failure.exception)
+
+        message = run_fixture(scripts / 'install-electron.cjs')
+        self.assertIn('ECONNRESET', message)
+        self.assertNotIn('ENOTFOUND', message)
+        self.assertNotIn('private diagnostic', message)
+        self.assertNotIn('ECONNRESET', run_fixture(scripts / 'other.cjs'))
+        with log.open('ab') as output:
+            output.write(b'ENOSPC\n')
+        self.assertIsInstance(build.command_failure('Failed', log, offset, electron_download=True), build.DiskFullError)
+
+    def test_electron_http_failure_reports_only_the_current_status(self):
+        log = Path(self.temp.name) / 'startup.log'
+        log.write_bytes(b'HTTPError: Response code 404 (Not Found) for https://mirror.example/previous\n')
+        offset = log.stat().st_size
+        self.assertNotIn('HTTP 404', str(build.command_failure('Failed', log, offset, electron_download=True)))
+        with log.open('ab') as output:
+            output.write(b'[SoduWork Electron] Download request failed (ECONNRESET).\n'
+                         b'HTTPError: Response code 503 (Private reason) for https://mirror.example/private?key=fixture\n')
+
+        message = str(build.command_failure('Failed', log, offset, electron_download=True))
+        self.assertIn('Electron download failed (HTTP 503)', message)
+        for detail in ('HTTP 404', 'ECONNRESET', 'Private reason', 'mirror.example', 'key=fixture'):
+            self.assertNotIn(detail, message)
+        self.assertNotIn('HTTP 503', str(build.command_failure('Failed', log, offset)))
 
     def test_busy_port_is_left_running(self):
         with socket.socket() as listener:
@@ -626,6 +1165,42 @@ class LocalStartupTests(unittest.TestCase):
             with self.assertRaisesRegex(start.StartupError, "already in use"):
                 start.assert_available("127.0.0.1", port)
             self.assertEqual(listener.getsockname()[1], port)
+
+    def test_check_reports_ready_only_after_probing_and_releasing_the_selected_port(self):
+        host = '127.0.0.1'
+        with patch.object(build, '_probe_dependencies', return_value=('node', 'npm', 'v24.0.0')), \
+                patch.object(start, 'check_source_checkout'), patch.object(start, 'check_windows_source_paths'):
+            with socket.socket() as listener:
+                listener.bind((host, 0))
+                listener.listen()
+                port = listener.getsockname()[1]
+                args = ['--check', '--host', host, '--port', str(port), '--data-dir', str(self.state)]
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(start.main(args), 1)
+                self.assertIn(f'Port {port} is already in use', errors.getvalue())
+                self.assertIn('--port', errors.getvalue())
+                self.assertNotIn('Prerequisites are ready', output.getvalue())
+
+            with socket.socket() as probe, patch.object(start.socket, 'socket', return_value=probe), \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(start.main(args), 0)
+                self.assertEqual(probe.fileno(), -1)
+            message = output.getvalue()
+            self.assertLess(message.index(f'Port {port}'), message.index('Prerequisites are ready'))
+        self.assertFalse(self.state.exists())
+
+    def test_check_reports_invalid_idna_host_without_announcing_readiness(self):
+        host = 'é' * 64  # Too long for a single IDNA label.
+        with patch.object(build, '_probe_dependencies', return_value=('node', 'npm', 'v24.0.0')), \
+                patch.object(start, 'check_source_checkout'), patch.object(start, 'check_windows_source_paths'), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(start.main(['--check', '--host', host, '--port', '19001',
+                                         '--data-dir', str(self.state)]), 1)
+        self.assertIn(f'Cannot bind to {host}:19001', errors.getvalue())
+        self.assertIn('--host', errors.getvalue())
+        self.assertNotIn('already in use', errors.getvalue())
+        self.assertNotIn('Prerequisites are ready', output.getvalue())
+        self.assertFalse(self.state.exists())
 
     @unittest.skipUnless(socket.has_ipv6, "IPv6 is not available")
     def test_ipv6_port_is_available_only_after_listener_closes(self):
@@ -652,26 +1227,74 @@ class LocalStartupTests(unittest.TestCase):
                 self.assertEqual(env["HUB_PUBLIC_URL"], expected)
                 self.assertEqual(env["CORS_ORIGINS"], expected + ",null")
 
+    def test_preparation_failure_leaves_first_password_unread(self):
+        config = {"adminUser": "admin"}
+        for desktop in (False, True):
+            args = Namespace(host="127.0.0.1", port=18991, desktop=desktop, password_stdin=True)
+            failure = start.StartupError("download failed")
+            with self.subTest(desktop=desktop), patch.object(start, "assert_available"), \
+                    patch.object(start, "prepare", return_value=(None, None),
+                                 side_effect=None if desktop else failure), \
+                    patch.object(start, "prepare_desktop", side_effect=failure), \
+                    patch("sys.stdin", io.StringIO("fixture-only-password\n")) as stream, \
+                    redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(start.StartupError, "download failed"):
+                    start.serve(self.state, config, args)
+                self.assertEqual(stream.tell(), 0)
+                self.assertNotIn("Create the administrator account", output.getvalue())
+
+    def test_install_command_cannot_read_the_launchers_stdin(self):
+        with patch.object(build.subprocess, "Popen") as popen, patch.object(build, "wait_child", return_value=0):
+            build.run(["installer"], cwd=Path(self.temp.name), log=Path(self.temp.name) / "startup.log",
+                      label="Install fixture")
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    @unittest.skipUnless(os.name == "nt", "Windows batch entry point")
+    def test_windows_password_stdin_returns_errors_with_input_pipe_open(self):
+        env = dict(os.environ, SODUWORK_NO_PAUSE="0")
+        command = ["cmd.exe", "/d", "/c", "start.cmd", "--data-dir", str(self.state / "data with spaces"),
+                   "--port", "1", "--password-stdin"]
+        with subprocess.Popen(command, cwd=build.ROOT, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+            try:
+                self.assertEqual(child.wait(timeout=15), 2)
+                self.assertIn(b"port must be between", child.stdout.read())
+            finally:
+                build.stop_child(child)
+
     def test_serve_uses_ipv6_url_for_readiness_and_browser(self):
         config = {"adminUser": "admin", "authSecret": "x" * 48}
         args = Namespace(host="::1", port=18991, desktop=False, no_browser=False, password_stdin=True)
-        with patch.object(start, "assert_available"), \
-                patch.object(start, "initialized", return_value=True), \
-                patch.object(start, "password_for_start", return_value="fixture-only-password"), \
-                patch.object(start, "prepare", return_value=(Path(sys.executable), self.state / "backend")), \
-                patch.object(start.subprocess, "Popen") as popen, \
-                patch.object(start, "wait_ready") as ready, \
-                patch.object(start, "open_management_page") as browser, \
-                patch.object(start, "wait_child"), patch.object(start, "stop_child"), \
-                redirect_stdout(io.StringIO()):
-            child = popen.return_value
-            child.returncode = 0
-            start.serve(self.state, config, args)
-        expected = "http://[::1]:18991"
-        ready.assert_called_once_with(child, expected, self.state / "startup.log", timeout=90)
-        browser.assert_called_once_with(expected)
-        self.assertEqual(popen.call_args.args[0][-2:], ["--host", "::1"])
-        self.assertEqual(popen.call_args.kwargs["env"]["HUB_PUBLIC_URL"], expected)
+        for unavailable in (False, True):
+            with self.subTest(attach_unavailable=unavailable):
+                with patch.object(start, "assert_available"), \
+                        patch.object(start, "initialized", return_value=True), \
+                        patch.object(start, "password_for_start", return_value="fixture-only-password"), \
+                        patch.object(start, "prepare", return_value=(Path(sys.executable), self.state / "backend")), \
+                        patch.object(start.subprocess, "Popen") as popen, \
+                        patch.object(start, "wait_ready") as ready, \
+                        patch.object(start, "open_management_page") as browser, \
+                        patch.object(start, "wait_browser_session") as wait_desktop, \
+                        patch.object(start, "wait_child") as wait_hub, \
+                        patch.object(start, "browser_desktop_requests", wraps=start.browser_desktop_requests) as channel, \
+                        patch.object(start, "stop_child"), \
+                        redirect_stdout(io.StringIO()):
+                    child = popen.return_value
+                    child.returncode = 0
+                    if unavailable:
+                        channel.side_effect = PermissionError("fixture cannot publish desktop requests")
+                    start.serve(self.state, config, args)
+                expected = "http://[::1]:18991"
+                ready.assert_called_once_with(child, expected, self.state / "startup.log", timeout=90)
+                browser.assert_called_once_with(expected)
+                self.assertEqual(popen.call_args.args[0][-2:], ["--host", "::1"])
+                self.assertEqual(popen.call_args.kwargs["env"]["HUB_PUBLIC_URL"], expected)
+                if unavailable:
+                    wait_hub.assert_called_once_with(child)
+                    wait_desktop.assert_not_called()
+                else:
+                    wait_desktop.assert_called_once()
+                    wait_hub.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "POSIX listener reuse; Windows uses exclusive bind")
     def test_closed_http_connection_allows_restart_but_live_reusable_listener_does_not(self):
@@ -690,9 +1313,13 @@ class LocalStartupTests(unittest.TestCase):
 
     def test_check_is_read_only_even_for_a_new_data_directory(self):
         with patch.dict(os.environ, {'DISPLAY': ':fixture'}), \
-                patch.object(start, 'dependency_report') as report, patch.object(start, 'initialize') as initialize:
+                patch.object(start, 'assert_available') as probe, \
+                patch.object(start, 'dependency_report') as report, patch.object(start, 'initialize') as initialize, \
+                patch.object(start, 'attach_to_browser_session') as attach:
             self.assertEqual(start.main(['--check', '--desktop', '--data-dir', str(self.state)]), 0)
+        probe.assert_called_once_with('127.0.0.1', start.DEFAULT_PORT)
         report.assert_called_once_with(desktop=True)
+        attach.assert_not_called()
         initialize.assert_not_called()
         self.assertFalse(self.state.exists())
 
@@ -707,6 +1334,138 @@ class LocalStartupTests(unittest.TestCase):
         password.assert_not_called()
         serve.assert_not_called()
         self.assertFalse((self.state / 'soduwork.db').exists())
+
+    def test_prepare_runtime_on_a_fresh_instance_and_retry_just_the_other_download(self):
+        source = Path(self.temp.name) / 'checkout'
+        (source / 'client/scripts').mkdir(parents=True)
+        (source / 'client/package-lock.json').write_text('{}')
+        for script in ('install-electron.cjs', 'prepare-shell-runtime.cjs'):
+            (source / 'client/scripts' / script).touch()
+        client = self.state.resolve() / 'application/client'
+        npm_installer = client / 'node_modules/electron/install.js'
+        npm_transport = client / 'node_modules/undici/index.js'
+        commands = []
+
+        def run(command, *, cwd, **_kwargs):
+            self.assertEqual(cwd, client)
+            if command[-1] == '--local-only':
+                return 75
+            if command[0] == 'npm':
+                commands.append('npm ci')
+                self.assertIn('--ignore-scripts', command)
+                npm_installer.parent.mkdir(parents=True, exist_ok=True)
+                npm_installer.touch()
+                npm_transport.parent.mkdir(parents=True, exist_ok=True)
+                npm_transport.touch()
+            else:
+                script = Path(command[-1])
+                self.assertTrue(script.is_file())
+                commands.append(script.name)
+                if script.name == 'install-electron.cjs':
+                    self.install_electron_fixture(client)
+
+        with patch.dict(os.environ, {'SODUWORK_PORTABLE_GIT_ARCHIVE': ''}), \
+                patch.object(build, 'ROOT', source), patch.object(build, 'checkout_files', return_value=None), \
+                patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'run', side_effect=run), patch.object(start, 'check_dependencies'), \
+                patch.object(start, 'prepare') as service, patch.object(start, 'serve') as serve:
+            with patch.object(sys, 'platform', 'win32'):
+                self.assertEqual(start.main(['--prepare-runtime', 'portablegit', '--data-dir', str(self.state)]), 0)
+            self.assertEqual(commands, ['npm ci', 'prepare-shell-runtime.cjs'])
+            self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
+            with patch.object(sys, 'platform', 'win32'):
+                npm_installer.unlink()
+                self.assertEqual(start.main(['--prepare-runtime', 'portablegit', '--data-dir', str(self.state)]), 0)
+                self.assertEqual(commands[-2:], ['prepare-shell-runtime.cjs', 'prepare-shell-runtime.cjs'])
+                npm_installer.touch()
+                npm_transport.unlink()
+                self.assertEqual(start.main(['--prepare-runtime', 'portablegit', '--data-dir', str(self.state)]), 0)
+                self.assertEqual(commands[-2:], ['npm ci', 'prepare-shell-runtime.cjs'])
+            commands.clear()
+            with patch.object(sys, 'platform', 'linux'), patch.dict(os.environ, {'DISPLAY': '', 'WAYLAND_DISPLAY': ''}):
+                for _ in range(2):
+                    self.assertEqual(start.main(['--desktop', '--prepare-runtime', 'electron',
+                                                 '--data-dir', str(self.state)]), 0)
+            self.assertEqual(commands, ['install-electron.cjs'])
+            self.assertTrue((self.state / 'desktop-dependencies.sha256').is_file())
+        service.assert_not_called()
+        serve.assert_not_called()
+        self.assertFalse((self.state / 'soduwork.db').exists())
+
+    def test_prepare_runtime_rejects_unsupported_platform_and_conflicting_modes_before_setup(self):
+        args = ['--prepare-runtime', 'portablegit', '--data-dir', str(self.state)]
+        with patch.object(sys, 'platform', 'linux'), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(start.main(args), 1)
+            self.assertIn('Windows', errors.getvalue())
+            for mode in ('--check', '--prepare-only'):
+                with self.subTest(mode=mode), self.assertRaises(SystemExit) as error:
+                    start.main([mode, *args])
+                self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.state.exists())
+
+    def test_offline_portablegit_only_runs_its_installer_and_leaves_npm_untouched(self):
+        with patch.object(sys, 'platform', 'win32'), patch.dict(os.environ, {'SODUWORK_PORTABLE_GIT_ARCHIVE': ''}), \
+                patch.object(build, 'check_dependencies', return_value=('node', 'npm')), patch.object(build, 'run', return_value=0) as run, \
+                patch.object(build, 'sync_client_source'), patch.object(build, 'check_windows_source_paths'):
+            client = build.prepare_desktop(self.state, self.state / 'startup.log', runtime='portablegit')
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [['node', str(client / 'scripts/prepare-shell-runtime.cjs'), '--local-only']])
+        self.assertFalse((self.state / 'desktop-npm.sha256').exists())
+
+    def test_repairing_portablegit_transport_preserves_the_ready_electron_runtime(self):
+        self.enterContext(patch.object(sys, 'platform', 'win32'))
+        client = self.cached_desktop()
+        # An unrelated change in the lock invalidates both full-tree stamps.
+        (client / 'package-lock.json').write_text('{"packages":{"node_modules/electron":{"version":"44.9.3"}}}')
+        package = client / 'node_modules/undici'
+        package.mkdir()
+        (package / 'package.json').write_text('{}')
+        commands = []
+
+        def repair(command, **_kwargs):
+            if command[-1] == '--local-only':
+                return 75
+            commands.append(command)
+            if command[0] == 'npm':
+                self.assertEqual(command[1], 'install')
+                self.assertFalse(package.exists(), 'npm would retain the incomplete transport')
+                package.mkdir()
+                (package / 'index.js').touch()
+
+        with patch.dict(os.environ, {'SODUWORK_PORTABLE_GIT_ARCHIVE': ''}), \
+                patch.object(build, 'check_dependencies', return_value=('node', 'npm')), patch.object(build, 'run', side_effect=repair), \
+                patch.object(build, 'sync_client_source'), patch.object(build, 'check_windows_source_paths'):
+            build.prepare_desktop(self.state, self.state / 'startup.log', runtime='portablegit')
+        self.assertIn('--ignore-scripts', commands[0])
+        self.assertTrue(build.electron_runtime_ready(client))
+        self.assertTrue((self.state / 'desktop-dependencies.sha256').is_file())
+
+    def test_portablegit_reuses_its_locked_transport_without_stamping_an_uninstalled_dependency_tree(self):
+        client = self.state / 'application/client'
+        package = client / 'node_modules/undici'
+        package.mkdir(parents=True)
+        (package / 'index.js').touch()
+        (package / 'package.json').write_text('{"version":"7.30.1"}')
+        (client / 'package-lock.json').write_text('{"packages":{"node_modules/undici":{"version":"7.30.1"}}}')
+        with patch.object(sys, 'platform', 'win32'), patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_client_source'), patch.object(build, 'check_windows_source_paths'), \
+                patch.object(build, 'run', side_effect=lambda cmd, **kwargs: 75 if cmd[-1] == '--local-only' else 0) as run:
+            build.prepare_desktop(self.state, self.state / 'startup.log', runtime='portablegit')
+        self.assertTrue(all(call.args[0][0] == 'node' for call in run.call_args_list))
+        self.assertFalse((self.state / 'desktop-npm.sha256').exists())
+
+    def test_single_electron_preparation_refuses_linux_root_before_initialization(self):
+        with patch.object(sys, 'platform', 'linux'), patch.object(os, 'geteuid', return_value=0, create=True), \
+                patch.object(start, 'check_dependencies'), patch.object(start, 'prepare_desktop') as prepare, \
+                redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(start.main(['--prepare-runtime', 'electron', '--data-dir', str(self.state)]), 1)
+            self.assertIn('root', errors.getvalue())
+        self.assertFalse(self.state.exists())
+        prepare.assert_not_called()
+
+    def test_cancelled_single_runtime_preparation_returns_an_unsuccessful_status(self):
+        with patch.object(start, 'check_dependencies'), patch.object(start, 'prepare_desktop', side_effect=KeyboardInterrupt):
+            self.assertEqual(start.main(['--prepare-runtime', 'electron', '--data-dir', str(self.state)]), 130)
 
     def test_desktop_profile_targets_the_started_service_without_inherited_credentials(self):
         start.initialize(self.state, 'owner')
@@ -732,6 +1491,78 @@ class LocalStartupTests(unittest.TestCase):
                          {'hub': 'http://127.0.0.1:18990'})
         self.assertEqual(json.loads((self.state / 'desktop-profile/chat-config.json').read_text()),
                          {'workDir': str(self.state / 'workspaces')})
+
+    def test_windows_source_desktop_resolves_native_codex_account_separately_from_hub(self):
+        user_home = Path(self.temp.name) / 'user'
+        legacy = self.state / 'home/.codex'
+        custom = user_home / 'custom-codex'
+        for existing_login, override, expected in (
+                (False, '', user_home / '.codex'), (True, '', legacy), (True, str(custom), custom)):
+            with self.subTest(existing_login=existing_login, override=override):
+                if existing_login:
+                    legacy.mkdir(parents=True, exist_ok=True)
+                    (legacy / 'auth.json').write_text('{}', encoding='utf-8')
+                with patch.object(sys, 'platform', 'win32'), patch.object(Path, 'home', return_value=user_home), \
+                        patch.object(start, 'isolated_paths', return_value={'documents': str(self.state / 'documents')}), \
+                        patch.dict(os.environ, {'CODEX_HOME': override}), patch('shutil.which', return_value='node'), \
+                        patch.object(start.subprocess, 'Popen') as popen:
+                    service = start.runtime_environment(self.state, {'adminUser': 'test', 'authSecret': 'fixture'},
+                                                        'fixture', '127.0.0.1', 18989)
+                    start.launch_desktop(self.state, self.state / 'application/client', service,
+                                         'http://127.0.0.1:18989', io.BytesIO())
+                env = popen.call_args.kwargs['env']
+                self.assertEqual(env.get('CODEX_HOME'), str(expected))
+                self.assertEqual(env['USERPROFILE'], str(user_home))
+                self.assertEqual(service['USERPROFILE'], str(self.state / 'home'))
+                self.assertNotIn('CODEX_HOME', service)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows shell Known Folder integration')
+    def test_windows_desktop_uses_login_known_folders_and_retains_source_workspace(self):
+        from tools.dev.windows_known_folders import isolated_paths
+
+        profile = self.state / 'desktop-profile'
+        profile.mkdir(parents=True)
+        existing = '{"legacyPreference":true}'
+        (profile / 'chat-config.json').write_text(existing, encoding='utf-8')
+        redirection = str(self.state / 'synthetic-cloud-root')
+        with patch.dict(os.environ, {'OneDriveCommercial': redirection, 'OPENAI_API_KEY': 'fixture-only'}):
+            service = start.runtime_environment(self.state, {'adminUser': 'test', 'authSecret': 'synthetic-secret'},
+                                                'synthetic-password', '127.0.0.1', 18990)
+            with patch.object(start.subprocess, 'Popen') as popen:
+                start.launch_desktop(self.state, self.state / 'application/client', service,
+                                     'http://127.0.0.1:18990', io.BytesIO())
+            gui = popen.call_args.kwargs['env']
+            shell = isolated_paths(gui)
+            self.assertTrue(shell['desktop'])
+            self.assertEqual(shell, isolated_paths(dict(os.environ)))
+            self.assertEqual(json.loads(gui['SODUWORK_SOURCE_WINDOWS_PATHS']), isolated_paths(service))
+        self.assertEqual(gui['OneDriveCommercial'], redirection)
+        self.assertEqual(gui['HOME'], service['HOME'])
+        self.assertEqual(service['USERPROFILE'], str(self.state / 'home'))
+        self.assertEqual((profile / 'chat-config.json').read_text(encoding='utf-8'), existing)
+        for key in ('OPENAI_API_KEY', 'ADMIN_PASS', 'AUTH_SECRET', 'DATABASE_URL'):
+            self.assertNotIn(key, gui)
+        for key in ('SODUWORK_SOURCE_WINDOWS_PATHS', 'OneDriveCommercial', 'CODEX_HOME', 'OPENAI_API_KEY'):
+            self.assertNotIn(key, service)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows shell probe timeouts')
+    def test_stalled_windows_shell_probe_leaves_the_existing_source_profile_intact(self):
+        from tools.dev import windows_known_folders
+
+        env = start.runtime_environment(self.state, {'adminUser': 'test', 'authSecret': 'fixture'},
+                                        'fixture', '127.0.0.1', 18989)
+        with patch.object(windows_known_folders, 'Popen') as probe, patch.object(start.subprocess, 'Popen') as launch, \
+                redirect_stderr(io.StringIO()) as errors:
+            child = probe.return_value.__enter__.return_value
+            child.communicate.side_effect = [subprocess.TimeoutExpired('fixture', 5), (b'', b'')]
+            start.launch_desktop(self.state, self.state / 'application/client', env, 'http://127.0.0.1:18989', io.BytesIO())
+            child.kill.assert_called_once()
+            self.assertEqual(child.communicate.call_args_list[0].kwargs, {'timeout': 5})
+        self.assertIn('isolated desktop profile', errors.getvalue())
+        desktop = launch.call_args.kwargs['env']
+        self.assertNotIn('SODUWORK_SOURCE_WINDOWS_PATHS', desktop)
+        for key in ('USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA'):
+            self.assertEqual(desktop[key], env[key])
 
     def test_macos_desktop_preserves_native_home_without_inheriting_service_secrets(self):
         native_home = Path(self.temp.name) / 'native-home'
@@ -815,13 +1646,14 @@ class LocalStartupTests(unittest.TestCase):
             self.assertNotIn(key, desktop_env)
 
     def test_linux_desktop_environment_changes_do_not_apply_to_other_platforms(self):
-        # sys.platform is shared with shutil; keep executable discovery host-independent.
+        # Simulate platform selection without consulting the host shell or executable search.
         for platform in ('win32', 'darwin'):
             with self.subTest(platform=platform), \
                     patch.dict(os.environ, {'XDG_CURRENT_DESKTOP': 'GNOME',
                                            'XDG_SESSION_TYPE': 'wayland',
                                            'XDG_DATA_HOME': '/native-data'}, clear=True), \
                     patch.object(start.sys, 'platform', platform), \
+                    patch.object(start, 'isolated_paths', return_value={'documents': str(self.state / 'home/Documents')}), \
                     patch('shutil.which', return_value='fixture-node'), \
                     patch.object(Path, 'home', return_value=Path(self.temp.name) / 'native-home'), \
                     patch.object(start.subprocess, 'Popen') as popen:
@@ -870,17 +1702,125 @@ class LocalStartupTests(unittest.TestCase):
                 build.prepare_desktop(self.state, self.state / 'startup.log')
         self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
 
+    def test_transient_electron_download_retries_once_with_remaining_time(self):
+        client = self.cached_desktop()
+        build.electron_binary(client).unlink()
+        log = self.state / 'startup.log'
+        attempts = []
+
+        def download(command, **kwargs):
+            if command[-1] != str(client / 'scripts/install-electron.cjs'):
+                return
+            attempts.append(kwargs['timeout'])
+            if len(attempts) == 1:
+                log.write_bytes(b'HTTPError: Response code 503 (Service Unavailable) for fixture\n')
+                raise build.command_failure('Download failed', log, 0, electron_download=True)
+            self.install_electron_fixture(client)
+
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'check_desktop_session'), patch.object(build, 'run', side_effect=download), \
+                patch.object(build, 'electron_download_timeout', return_value=10), \
+                patch.object(build.time, 'monotonic', side_effect=[20, 24]):
+            self.assertEqual(build.prepare_desktop(self.state, log), client)
+        self.assertEqual(attempts, [10, 6])
+
+    def test_electron_download_stops_after_permanent_failure_or_spent_budget(self):
+        client = self.cached_desktop()
+        build.electron_binary(client).unlink()
+        log = self.state / 'startup.log'
+        for diagnostic, elapsed, expected_attempts in (
+                (b'[SoduWork Electron] Download request failed (UND_ERR_BODY_TIMEOUT).\nTypeError: terminated', 4, 2),
+                (b'[SoduWork Electron] Download request failed (UND_ERR_RES_CONTENT_LENGTH_MISMATCH).\n'
+                 b'TypeError: terminated', 4, 2),
+                (b'[SoduWork Electron] Download request failed (ECONNRESET).\nTypeError: fetch failed', 10, 1),
+                (b'HTTPError: Response code 404 (Not Found) for fixture', 4, 1),
+                (b'HTTPError: Response code 429 (Too Many Requests) for fixture', 4, 1),
+                (b'[SoduWork Electron] Download request failed (UND_ERR_SOCKET).\n'
+                 b'Error: Generated checksum for fixture did not match expected checksum.', 4, 1),
+                (b'[SoduWork Electron] Download request failed (CERT_HAS_EXPIRED).\nTypeError: fetch failed', 4, 1)):
+            with self.subTest(diagnostic=diagnostic):
+                log.write_bytes(diagnostic)
+                failure = build.command_failure('Download failed', log, 0, electron_download=True)
+                with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                        patch.object(build, 'check_desktop_session'), patch.object(build, 'run', side_effect=failure) as run, \
+                        patch.object(build, 'electron_download_timeout', return_value=10), \
+                        patch.object(build.time, 'monotonic', side_effect=[20, 20 + elapsed]):
+                    with self.assertRaisesRegex(build.StartupError, '--prepare-runtime electron'):
+                        build.prepare_desktop(self.state, log)
+                self.assertEqual(run.call_count, expected_attempts)
+                self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
+
+    def test_first_electron_download_retry_reuses_successful_npm_install(self):
+        client = self.state / 'application/client'
+        client.mkdir(parents=True)
+        (client / 'package-lock.json').write_text('{}')
+        installer = client / 'node_modules/electron/install.js'
+        installer.parent.mkdir(parents=True)
+        downloads = 0
+
+        def run(command, **_kwargs):
+            nonlocal downloads
+            if command[:2] == ['npm', 'ci']:
+                installer.touch()
+            elif command[-1] == str(client / 'scripts/install-electron.cjs'):
+                downloads += 1
+                if downloads == 1:
+                    raise build.StartupError('fixture download interrupted')
+                self.install_electron_fixture(client)
+
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'check_desktop_session'), patch.object(build, 'run', side_effect=run) as calls:
+            with self.assertRaisesRegex(build.StartupError, 'fixture download interrupted'):
+                build.prepare_desktop(self.state, self.state / 'startup.log')
+            self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
+            for _ in range(2):
+                self.assertEqual(build.prepare_desktop(self.state, self.state / 'startup.log'), client)
+        self.assertEqual(sum(call.args[0][:2] == ['npm', 'ci'] for call in calls.call_args_list), 1)
+        self.assertEqual(downloads, 2)
+
     def cached_desktop(self):
         client = self.state / 'application/client'
         client.mkdir(parents=True)
         lock = client / 'package-lock.json'
         lock.write_text('{}')
-        binary = build.electron_binary(client)
-        binary.parent.mkdir(parents=True)
-        binary.write_text('electron fixture')
+        self.install_electron_fixture(client)
         (self.state / 'desktop-dependencies.sha256').write_text(
             build.hashlib.sha256(lock.read_bytes()).hexdigest())
         return client
+
+    def install_electron_fixture(self, client):
+        package = client / 'node_modules/electron'
+        dist = package / 'dist'
+        binary = build.electron_binary(client)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text('electron fixture')
+        (package / 'install.js').touch()
+        (package / 'package.json').write_text('{"version":"44.9.3"}')
+        (dist / 'version').write_text('v44.9.3')
+        (package / 'path.txt').write_text(binary.relative_to(dist).as_posix())
+
+    def test_cached_desktop_repairs_missing_path_and_stale_electron_version(self):
+        client = self.cached_desktop()
+        package = client / 'node_modules/electron'
+        installer = str(client / 'scripts/install-electron.cjs')
+
+        def run(command, **_kwargs):
+            if command[-1] == installer:
+                self.install_electron_fixture(client)
+
+        for marker, content in ((package / 'path.txt', None), (package / 'dist/version', 'v43.0.0')):
+            with self.subTest(marker=marker.name):
+                if content is None:
+                    marker.unlink()
+                else:
+                    marker.write_text(content)
+                with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                        patch.object(build, 'check_desktop_session'), patch.object(build, 'run', side_effect=run) as calls:
+                    for _ in range(2):
+                        self.assertEqual(build.prepare_desktop(self.state, self.state / 'startup.log'), client)
+                commands = [call.args[0] for call in calls.call_args_list]
+                self.assertEqual(commands.count(['node', installer]), 1)
+                self.assertFalse(any(command[0] == 'npm' for command in commands))
 
     def test_cached_windows_desktop_verifies_shell_on_each_start(self):
         with patch.object(sys, 'platform', 'win32'):
@@ -904,7 +1844,8 @@ class LocalStartupTests(unittest.TestCase):
                     patch.dict(os.environ, {'DISPLAY': ':fixture', **environment}), \
                     patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
                     patch.object(build, 'run') as run:
-                (self.state / 'desktop-dependencies.sha256').unlink(missing_ok=True)
+                for name in ('desktop-dependencies.sha256', 'desktop-npm.sha256'):
+                    (self.state / name).unlink(missing_ok=True)
                 self.assertEqual(build.prepare_desktop(self.state, self.state / 'startup.log'), client)
                 command = next(call.args[0] for call in run.call_args_list if call.args[0][:2] == ['npm', 'ci'])
                 self.assertIn('--include=dev', command)
@@ -917,6 +1858,197 @@ class LocalStartupTests(unittest.TestCase):
                     patch.object(build, 'run', side_effect=build.StartupError('shell fixture failed')):
                 with self.assertRaisesRegex(build.StartupError, 'shell fixture failed'):
                     build.prepare_desktop(self.state, self.state / 'startup.log')
+
+    def test_prepare_keeps_package_caches_inside_the_data_directory(self):
+        state = Path(self.temp.name) / 'cache-state'
+        with patch.object(build.os, 'name', 'nt'), \
+                patch.dict(os.environ, {'PATH': os.environ.get('PATH', '')}, clear=True):
+            environment = build.prepare_environment(state)
+        self.assertEqual(environment['npm_config_cache'], str(state / 'cache/npm'))
+        self.assertEqual(environment['PIP_CACHE_DIR'], str(state / 'cache/pip'))
+        self.assertEqual(environment['electron_config_cache'], str(state / 'cache/electron'))
+        self.assertEqual(environment['PATH'], os.environ['PATH'])
+        for key in ('TEMP', 'TMP', 'TMPDIR'):
+            self.assertEqual(environment[key], str(state / 'cache/tmp'))
+
+    def test_prepare_sets_tmpdir_on_posix(self):
+        state = Path(self.temp.name) / 'cache-state'
+        with patch.object(build.os, 'name', 'posix'), patch.dict(os.environ, {}, clear=True):
+            environment = build.prepare_environment(state)
+        self.assertEqual(environment['TMPDIR'], str(state / 'cache/tmp'))
+        self.assertTrue((state / 'cache/tmp').is_dir())
+
+    def test_prepare_children_really_create_temporary_files_inside_data_directory(self):
+        outside = Path(self.temp.name) / 'user-temp'
+        outside.mkdir()
+        for platform_name in ('nt', 'posix'):
+            with self.subTest(platform=platform_name):
+                state = self.state / platform_name
+                with patch.dict(os.environ, dict.fromkeys(('TEMP', 'TMP', 'TMPDIR'), str(outside))):
+                    before = dict(os.environ)
+                    with patch.object(build.os, 'name', platform_name):
+                        environment = build.prepare_environment(state)
+                    self.assertTrue(dict(os.environ) == before, 'Preparation changed the parent environment')
+                commands = [
+                    [sys.executable, '-c', 'import tempfile; f = tempfile.TemporaryFile(); '
+                     'f.write(b"fixture"); f.close(); print(tempfile.gettempdir())'],
+                    ['node', '-e', 'const fs = require("node:fs"), os = require("node:os"), '
+                     'path = require("node:path"); fs.mkdtempSync(path.join(os.tmpdir(), "fixture-")); '
+                     'console.log(os.tmpdir());'],
+                ]
+                for command in commands:
+                    selected = subprocess.check_output(command, env=environment, text=True).strip()
+                    self.assertEqual(Path(selected).resolve(), (state / 'cache/tmp').resolve())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_prepare_never_overrides_an_explicit_cache_choice(self):
+        state = Path(self.temp.name) / 'cache-state'
+        chosen = {'NPM_CONFIG_CACHE': '/operator/npm', 'PIP_CACHE_DIR': '/operator/pip',
+                  'electron_config_cache': '/operator/electron'}
+        with patch.dict(os.environ, chosen, clear=True):
+            environment = build.prepare_environment(state)
+        lowered = {key.lower(): value for key, value in environment.items()}
+        for key, value in chosen.items():
+            self.assertEqual(lowered[key.lower()], value)
+
+    def test_empty_cache_settings_do_not_fall_back_to_user_profile(self):
+        with patch.dict(os.environ, {'NPM_CONFIG_CACHE': '', 'PIP_CACHE_DIR': '',
+                                     'electron_config_cache': ''}, clear=True):
+            environment = build.prepare_environment(self.state)
+        lowered = {key.lower(): value for key, value in environment.items()}
+        for key, folder in (('npm_config_cache', 'npm'), ('pip_cache_dir', 'pip'),
+                            ('electron_config_cache', 'electron')):
+            self.assertEqual(lowered[key], str(self.state / 'cache' / folder))
+
+    def fake_venv_run(self, state):
+        """Stand in for run() and materialize the interpreter a venv command would create.
+
+        The launcher verifies the interpreter after creating the environment, so a
+        double that only records commands would look like a failed venv creation.
+        """
+        interpreter = state / 'venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+
+        def run(command, **kwargs):
+            if '-m' in command and 'venv' in command:
+                interpreter.parent.mkdir(parents=True, exist_ok=True)
+                interpreter.write_text('', encoding='utf-8')
+
+        return run
+
+    def test_prepare_passes_isolated_caches_to_every_install_command(self):
+        state = Path(self.temp.name) / 'prepare-state'
+        state.mkdir()
+        settings = {'PYTHONHOME': '/host/python', 'PYTHONPATH': '/host/site-packages',
+                    'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': str(state / 'wheels')}
+        with patch.dict(os.environ, settings), \
+                patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_source'), patch.object(build, 'shutil'), \
+                patch.object(build, 'source_files', return_value=[]), \
+                patch.object(build, 'digest_files', return_value='digest'), \
+                patch.object(build, 'read_stamp', return_value=None), \
+                patch.object(build, 'run', side_effect=self.fake_venv_run(state)) as run:
+            cache_env = build.prepare_environment(state)
+            build.prepare(state, state / 'startup.log')
+        installs = run.call_args_list
+        self.assertEqual(len(installs), 5)  # venv, pip, Runner probe, npm ci, build
+        self.assertTrue(any('pip' in call.args[0] for call in installs))
+        for call in installs:
+            command = call.args[0]
+            expected = cache_env.copy()
+            if command[0] != 'npm':
+                self.assertEqual(command[1], '-I', command)
+                expected.pop('PYTHONHOME', None)
+                expected.pop('PYTHONPATH', None)
+                for key in ('PIP_FIND_LINKS', 'PIP_NO_INDEX'):
+                    self.assertEqual(call.kwargs['env'].get(key), settings[key])
+            self.assertTrue(call.kwargs['env'] == expected, 'Unexpected environment for ' + str(command[:3]))
+
+    def test_isolated_runner_readiness_imports_native_tls_dependency(self):
+        with patch.object(build, 'run') as run:
+            build.verify_runner_environment(Path(sys.executable), self.state, self.state / 'startup.log', env={})
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:3], ['-I', '-c'])
+        imports = {module.name for statement in ast.parse(command[3]).body
+                   if isinstance(statement, ast.Import) for module in statement.names}
+        self.assertIn('truststore', imports)
+
+    def test_cached_runner_disk_full_is_not_retried_as_a_dependency_repair(self):
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_source'), patch.object(build, 'shutil'), \
+                patch.object(build, 'source_copy_targets', return_value=()), \
+                patch.object(build, 'digest_files', return_value='digest'), \
+                patch.object(build, 'read_stamp', return_value='digest'), \
+                patch.object(build, 'verify_runner_environment', side_effect=build.DiskFullError('Disk full')), \
+                patch.object(build, 'run', side_effect=self.fake_venv_run(self.state)) as run:
+            with self.assertRaises(build.DiskFullError):
+                build.prepare(self.state, self.state / 'startup.log')
+        self.assertFalse(any('pip' in call.args[0] for call in run.call_args_list))
+
+    def test_venv_command_success_without_interpreter_is_reported_and_logged(self):
+        """创建命令返回成功、解释器仍缺失：必须报错，而且原因要写进 startup.log。"""
+        state = Path(self.temp.name) / 'missing-interpreter'
+        state.mkdir()
+        log = state / 'startup.log'
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_source'), patch.object(build, 'shutil'), \
+                patch.object(build, 'source_copy_targets', return_value=()), \
+                patch.object(build, 'digest_files', return_value='digest'), \
+                patch.object(build, 'read_stamp', return_value='digest'), \
+                patch.object(build, 'run') as run:
+            with self.assertRaises(build.StartupError) as raised:
+                build.prepare(state, log)
+        # 创建命令确实被执行过，然后才因为产物缺失退出
+        self.assertTrue(any('-m' in call.args[0] and 'venv' in call.args[0] for call in run.call_args_list))
+        expected = state / 'venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        message = str(raised.exception)
+        self.assertIn(str(expected), message)
+        self.assertIn('interpreter that created the venv', message)
+        logged = log.read_text(encoding='utf-8') if log.exists() else ''
+        self.assertIn('--- 独立环境诊断 / private environment diagnosis ---', logged)
+        self.assertIn('expected interpreter: ' + str(expected), logged)
+        self.assertIn('interpreter that created the venv: ' + sys.executable, logged)
+
+    def test_missing_interpreter_without_posix_layout_does_not_claim_msys2(self):
+        """没有 POSIX 布局解释器时，不能提示用户去装 Windows 版 Python。"""
+        state = Path(self.temp.name) / 'generic-missing'
+        state.mkdir()
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_source'), patch.object(build, 'shutil'), \
+                patch.object(build, 'source_copy_targets', return_value=()), \
+                patch.object(build, 'digest_files', return_value='digest'), \
+                patch.object(build, 'read_stamp', return_value='digest'), \
+                patch.object(build, 'run'):
+            with self.assertRaises(build.StartupError) as raised:
+                build.prepare(state, state / 'startup.log')
+        message = str(raised.exception)
+        self.assertNotIn('MSYS2', message)
+        self.assertNotIn('python.org', message)  # 非 Windows 不该给装 Windows Python 的建议
+        self.assertIn('-m venv', message)        # 恢复办法仍然给出
+        self.assertIn('os.name=' + os.name, message)
+
+    @unittest.skipUnless(os.name == 'nt', 'MSYS2 布局只能在 Windows 上出现')
+    def test_posix_venv_layout_on_windows_reports_msys2(self):
+        """Windows 上 Scripts/python.exe 缺失而 venv/bin/python.exe 存在，才判定为 MSYS2 布局。"""
+        state = Path(self.temp.name) / 'posix-layout'
+        state.mkdir()
+        posix = state / 'venv' / 'bin' / 'python.exe'
+
+        def run(command, **kwargs):
+            if '-m' in command and 'venv' in command:
+                posix.parent.mkdir(parents=True, exist_ok=True)
+                posix.write_text('', encoding='utf-8')
+
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'sync_source'), patch.object(build, 'shutil'), \
+                patch.object(build, 'source_copy_targets', return_value=()), \
+                patch.object(build, 'digest_files', return_value='digest'), \
+                patch.object(build, 'read_stamp', return_value='digest'), \
+                patch.object(build, 'run', side_effect=run):
+            with self.assertRaises(build.StartupError) as raised:
+                build.prepare(state, state / 'startup.log')
+        message = str(raised.exception)
+        self.assertIn('MSYS2/Cygwin', message)
+        self.assertIn(str(posix), message)
 
     def test_cached_nonwindows_desktop_does_not_prepare_windows_shell(self):
         with patch.object(sys, 'platform', 'darwin'):
@@ -963,9 +2095,7 @@ class LocalStartupTests(unittest.TestCase):
         def run(command, **kwargs):
             calls.append((command, kwargs))
             if command[-1] == str(client / 'scripts/install-electron.cjs'):
-                binary = build.electron_binary(client)
-                binary.parent.mkdir(parents=True)
-                binary.write_text('electron fixture')
+                self.install_electron_fixture(client)
 
         with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
                 patch.object(build, 'run', side_effect=run), \
@@ -974,9 +2104,32 @@ class LocalStartupTests(unittest.TestCase):
             self.assertEqual(build.prepare_desktop(self.state, self.state / 'startup.log'), client)
             self.assertEqual(dict(build.os.environ), environment)
         self.assertEqual(len(calls), 3)
-        self.assertIsNone(calls[0][1].get('env'))
-        self.assertEqual(calls[1][1]['env'], {**environment, 'ELECTRON_GET_USE_PROXY': '1'})
-        self.assertIsNone(calls[2][1].get('env'))
+        for index, (_, kwargs) in enumerate(calls):
+            child = kwargs.get('env', {})
+            self.assertEqual(child.get('npm_config_cache'), str(self.state / 'cache/npm'))
+            self.assertEqual(child.get('PIP_CACHE_DIR'), str(self.state / 'cache/pip'))
+            self.assertEqual(child.get('electron_config_cache'), str(self.state / 'cache/electron'))
+            self.assertEqual(child.get('TMPDIR'), str(self.state / 'cache/tmp'))
+            self.assertEqual(child.get('ELECTRON_GET_USE_PROXY'), '1' if index == 1 else None)
+            for key, value in environment.items():
+                self.assertEqual(child[key], value)
+
+    def test_desktop_disk_full_does_not_add_network_advice_or_stamp_success(self):
+        client = self.state / 'application/client'
+        client.mkdir(parents=True)
+        (client / 'package-lock.json').write_text('{}')
+        real_run = build.run
+        def fail_download(command, **kwargs):
+            if command[-1] == str(client / 'scripts/install-electron.cjs'):
+                real_run([sys.executable, '-c', 'import sys; print("ENOSPC"); sys.exit(1)'], **kwargs)
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'run', side_effect=fail_download), \
+                patch.dict(os.environ, {'DISPLAY': ':fixture'}), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(build.StartupError, 'Disk full') as failure:
+                build.prepare_desktop(self.state, self.state / 'startup.log')
+        self.assertNotIn('ELECTRON_MIRROR', str(failure.exception))
+        self.assertNotIn('network', str(failure.exception).lower())
+        self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
 
     def test_desktop_download_failure_keeps_overrides_and_reports_recovery(self):
         client = self.state / 'application/client'
@@ -995,11 +2148,42 @@ class LocalStartupTests(unittest.TestCase):
                     'DISPLAY': ':fixture', 'ELECTRON_MIRROR': 'https://mirror.example/electron/',
                     'HTTPS_PROXY': 'http://proxy.example:8080',
                 }):
-            with self.assertRaisesRegex(build.StartupError, 'ELECTRON_MIRROR'):
+            with self.assertRaisesRegex(build.StartupError, 'ELECTRON_MIRROR') as failure:
                 build.prepare_desktop(self.state, self.state / 'startup.log')
+        self.assertIn('electron_config_cache', str(failure.exception))
+        self.assertIn('download source', str(failure.exception))
         self.assertEqual(calls[-1][1]['timeout'], build.ELECTRON_DOWNLOAD_TIMEOUT)
         self.assertEqual(calls[-1][0], ['node', str(client / 'scripts/install-electron.cjs')])
         self.assertFalse((self.state / 'desktop-dependencies.sha256').exists())
+
+    def test_desktop_download_honors_timeout_environment_override(self):
+        client = self.state / 'application/client'
+        client.mkdir(parents=True)
+        (client / 'package-lock.json').write_text('{}')
+        calls = []
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            if command[0] == 'node':
+                raise build.StartupError('Download fixture timed out')
+        with patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'run', side_effect=run), patch.dict(os.environ, {
+                    'DISPLAY': ':fixture', 'ELECTRON_DOWNLOAD_TIMEOUT': '123',
+                }), redirect_stdout(io.StringIO()):
+            with self.assertRaises(build.StartupError):
+                build.prepare_desktop(self.state, self.state / 'startup.log')
+        self.assertEqual(calls[-1][1]['timeout'], 123.0)
+
+    def test_electron_download_timeout_rejects_invalid_values(self):
+        with patch.dict(os.environ, {'ELECTRON_DOWNLOAD_TIMEOUT': 'not-a-number'}):
+            with self.assertRaisesRegex(build.StartupError, 'positive number'):
+                build.electron_download_timeout()
+        for invalid in ('0', '-5', 'nan', 'inf'):
+            with self.subTest(invalid=invalid), \
+                    patch.dict(os.environ, {'ELECTRON_DOWNLOAD_TIMEOUT': invalid}):
+                with self.assertRaisesRegex(build.StartupError, 'positive, finite'):
+                    build.electron_download_timeout()
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(build.electron_download_timeout(), build.ELECTRON_DOWNLOAD_TIMEOUT)
 
     def test_desktop_failure_is_reported_and_a_normal_quit_returns(self):
         from unittest.mock import Mock
@@ -1033,6 +2217,279 @@ class LocalStartupTests(unittest.TestCase):
         with start.exclusive(self.state):
             self.assertTrue(True)
 
+    def run_locked_launcher(self, *options, stderr=None):
+        with start.exclusive(self.state), patch.object(start, 'check_dependencies'), \
+                patch.object(start, 'check_desktop_session'), patch.object(start, 'serve') as serve, \
+                patch.object(start, 'prepare') as prepare, patch.object(start, 'launch_desktop') as launch, \
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr or io.StringIO()):
+            code = start.main(['--data-dir', str(self.state), *options])
+        serve.assert_not_called()
+        prepare.assert_not_called()
+        launch.assert_not_called()
+        return code
+
+    def start_fixture_process(self, code, *args):
+        child = subprocess.Popen([sys.executable, '-c', code, *args], cwd=build.ROOT,
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, **build.spawn_options())
+
+        def reap():
+            child.stdin.close()
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+        self.addCleanup(reap)
+        return child
+
+    def request_browser_desktop(self):
+        return self.start_fixture_process(
+            'import sys; from pathlib import Path; from tools.dev import start_local as start; '
+            'result = start.attach_to_browser_session(Path(sys.argv[1])); '
+            'sys.exit(0 if result is True else 1 if result is False else 2)', str(self.state))
+
+    @contextmanager
+    def running_browser_owner(self):
+        config = start.initialize(self.state, 'fixture')
+        env = start.runtime_environment(self.state, config, 'fixture-only-password', '::1', 23456)
+        base = 'http://[::1]:23456'
+        idle = 'import sys; sys.stdin.buffer.read(1)'
+        server = self.start_fixture_process(idle)
+        desktops = []
+        launched = Event()
+        allow_ack = Event()
+        profile = start.desktop_profile(self.state)
+        profile.mkdir()
+        record = profile / 'source-workspace-activation.json'
+        record.write_bytes(b'previous-desktop')
+        client = self.state / 'application/client'
+
+        def launch(state, prepared, environment, address, output):
+            self.assertEqual((state, prepared, address), (self.state, client, base))
+            self.assertEqual(environment['HUB_PUBLIC_URL'], base)
+            desktops.append(self.start_fixture_process(idle))
+            record.write_text(secrets.token_hex(32), encoding='ascii')
+            launched.set()
+            return desktops[-1]
+
+        with start.exclusive(self.state), start.browser_desktop_requests(self.state) as requests, \
+                patch.object(start, 'check_desktop_session'), \
+                patch.object(start, 'prepare_desktop', return_value=client) as prepare, \
+                patch.object(start, 'launch_desktop', side_effect=launch), \
+                patch.object(start, 'request_workspace_activation', side_effect=lambda state: allow_ack.is_set()):
+            errors = []
+
+            def run_owner():
+                try:
+                    start.wait_browser_session(server, self.state, env, base, requests)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            owner = Thread(target=run_owner, daemon=True)
+            owner.start()
+            try:
+                yield server, desktops, prepare, launched, allow_ack
+            finally:
+                allow_ack.set()
+                server.stdin.close()
+                server.wait(timeout=5)
+                owner.join(timeout=10)
+                self.assertFalse(owner.is_alive(), 'browser owner did not stop when the Hub exited')
+                if errors:
+                    raise errors[0]
+
+    def test_concurrent_browser_requests_wait_for_one_desktop_and_can_reattach_after_quit(self):
+        with self.running_browser_owner() as (server, desktops, prepare, launched, allow_ack):
+            first = self.request_browser_desktop()
+            second = self.request_browser_desktop()
+            self.assertTrue(launched.wait(timeout=10))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                first.wait(timeout=.4)
+            self.assertIsNone(second.poll())
+            other = Path(self.temp.name) / 'other-session'
+            self.assertIsNone(start.attach_to_browser_session(other))
+            self.assertFalse(other.exists())
+            allow_ack.set()
+            self.assertEqual(first.wait(timeout=10), 0)
+            self.assertEqual(second.wait(timeout=10), 0)
+            self.assertEqual(len(desktops), 1)
+            self.assertEqual(prepare.call_count, 1)
+
+            desktops[0].stdin.close()
+            desktops[0].wait(timeout=5)
+            self.assertIsNone(server.poll())
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 0)
+            self.assertEqual(len(desktops), 2)
+            self.assertIsNone(server.poll())
+        self.assertIsNotNone(desktops[-1].poll())
+
+    def test_failed_browser_desktop_prepare_preserves_hub_and_can_retry(self):
+        with self.running_browser_owner() as (server, desktops, prepare, launched, allow_ack):
+            prepare.side_effect = start.StartupError('fixture installation failed')
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 1)
+            self.assertIsNone(server.poll())
+            self.assertFalse(desktops)
+            prepare.side_effect = None
+            allow_ack.set()
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 0)
+            self.assertEqual(len(desktops), 1)
+            self.assertIsNone(server.poll())
+
+    def test_cancelled_request_during_preparation_does_not_launch_desktop(self):
+        with self.running_browser_owner() as (server, desktops, prepare, launched, allow_ack):
+            preparing, resume = Event(), Event()
+
+            def slow_prepare(*args):
+                preparing.set()
+                if not resume.wait(timeout=10):
+                    raise AssertionError('test never released desktop preparation')
+                return prepare.return_value
+
+            prepare.side_effect = slow_prepare
+            client = self.start_fixture_process(
+                'import _thread, sys, threading; from pathlib import Path; '
+                'from tools.dev import start_local as start; '
+                'threading.Thread(target=lambda: (sys.stdin.buffer.read(1), _thread.interrupt_main()), '
+                'daemon=True).start()\n'
+                'try: start.attach_to_browser_session(Path(sys.argv[1]))\n'
+                'except KeyboardInterrupt: sys.exit(7)', str(self.state))
+            try:
+                self.assertTrue(preparing.wait(timeout=10))
+                client.stdin.write(b'!')
+                client.stdin.flush()
+                self.assertEqual(client.wait(timeout=5), 7)
+            finally:
+                resume.set()
+            self.assertFalse(launched.wait(timeout=1))
+            self.assertIsNone(server.poll())
+            allow_ack.set()
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 0)
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(len(desktops), 1)
+
+    def test_reply_write_error_keeps_owner_available_for_further_requests(self):
+        with self.running_browser_owner() as (server, desktops, prepare, launched, allow_ack):
+            failed_write = Event()
+            touch = Path.touch
+
+            def fail_first_reply(path, *args, **kwargs):
+                if path.suffix == '.opened' and not failed_write.is_set():
+                    failed_write.set()
+                    raise PermissionError('fixture cannot write this receipt')
+                return touch(path, *args, **kwargs)
+
+            with patch.object(Path, 'touch', fail_first_reply):
+                first = self.request_browser_desktop()
+                self.assertTrue(launched.wait(timeout=10))
+                allow_ack.set()
+                self.assertTrue(failed_write.wait(timeout=10))
+            self.assertEqual(first.wait(timeout=10), 1)
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 0)
+            self.assertEqual(len(desktops), 1)
+            self.assertIsNone(server.poll())
+
+    def test_unowned_copies_and_stale_receipts_do_not_select_a_browser_session(self):
+        start.initialize(self.state, 'fixture')
+        other = Path(self.temp.name) / 'other-instance'
+        start.initialize(other, 'fixture')
+        with start.exclusive(other), start.browser_desktop_requests(other) as live:
+            stale = self.state / live.name
+            stale.mkdir()
+            (stale / 'service.lock').write_bytes(b'0')
+            (stale / ('1' * 32 + '.opened')).touch()
+            self.assertEqual(self.request_browser_desktop().wait(timeout=10), 2)
+            self.assertFalse(list(stale.glob('*.request')))
+            self.assertFalse(list(live.glob('*.request')))
+
+    def test_locked_browser_request_only_falls_back_for_sessions_without_attach_support(self):
+        start.initialize(self.state, 'fixture')
+        for result, exit_code in ((True, 0), (False, 1), (None, 0)):
+            with self.subTest(result=result), patch.object(start, 'attach_to_browser_session', return_value=result), \
+                    patch.object(start, 'request_workspace_activation', return_value=True) as activate:
+                self.assertEqual(self.run_locked_launcher('--desktop'), exit_code)
+                if result is None:
+                    activate.assert_called_once_with(self.state.resolve())
+                else:
+                    activate.assert_not_called()
+
+        with patch.object(start, 'attach_to_browser_session', side_effect=KeyboardInterrupt), \
+                patch.object(start, 'request_workspace_activation') as activate:
+            self.assertEqual(self.run_locked_launcher('--desktop'), 130)
+            activate.assert_not_called()
+
+    def test_repeat_desktop_reopens_the_current_workspace_under_the_existing_lock(self):
+        start.initialize(self.state, 'fixture')
+        profile = start.desktop_profile(self.state)
+        profile.mkdir()
+        endpoint = profile / 'hub-endpoint.json'
+        endpoint.write_text('{"hub":"http://127.0.0.1:23456"}', encoding='utf-8')
+        record = profile / 'source-workspace-activation.json'
+        token = secrets.token_hex(32)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owner, ThreadPoolExecutor(1) as pool:
+            owner.bind(('127.0.0.1', 0))
+            owner.settimeout(4)
+            record.write_text(json.dumps({'port': owner.getsockname()[1], 'token': token}), encoding='ascii')
+            files = [record, endpoint, self.state / 'local-service.json']
+            before = [file.read_bytes() for file in files]
+
+            def receive():
+                message, peer = owner.recvfrom(512)
+                owner.sendto(b'opened', peer)
+                return message
+
+            for _ in range(2):
+                request = pool.submit(receive)
+                self.assertEqual(self.run_locked_launcher('--desktop'), 0)
+                self.assertEqual(request.result(), b'open-workspace ' + token.encode('ascii'))
+        self.assertEqual([file.read_bytes() for file in files], before)
+
+    def test_locked_prepare_and_web_only_requests_do_not_activate_the_desktop(self):
+        start.initialize(self.state, 'fixture')
+        for options in ((), ('--prepare-only',), ('--prepare-only', '--desktop'),
+                        ('--prepare-runtime', 'electron'), ('--prepare-runtime', 'electron', '--desktop')):
+            with self.subTest(options=options), patch.object(start, 'request_workspace_activation') as request, \
+                    patch.object(start, 'attach_to_browser_session') as attach:
+                self.assertEqual(self.run_locked_launcher(*options), 1)
+                attach.assert_not_called()
+                request.assert_not_called()
+
+    def test_locked_session_without_a_desktop_reports_failure(self):
+        start.initialize(self.state, 'fixture')
+        stderr = io.StringIO()
+        self.assertEqual(self.run_locked_launcher('--desktop', stderr=stderr), 1)
+        self.assertIn('wait for it to finish in the original terminal', stderr.getvalue())
+        self.assertFalse(start.desktop_profile(self.state).exists())
+
+    def test_invalid_activation_record_never_contacts_a_service(self):
+        profile = start.desktop_profile(self.state)
+        profile.mkdir(parents=True)
+        token = secrets.token_hex(32)
+        record = profile / 'source-workspace-activation.json'
+        for value in ('{', '[]', '{}', json.dumps({'port': 12345, 'token': 'invalid'}),
+                      *(json.dumps({'port': port, 'token': token}) for port in (0, 65536, True, '12345'))):
+            with self.subTest(value=value), patch.object(start.socket, 'socket') as connection:
+                record.write_text(value, encoding='ascii')
+                self.assertFalse(start.request_workspace_activation(self.state))
+                connection.assert_not_called()
+
+    def test_unresponsive_or_incorrect_activation_reply_is_not_success(self):
+        profile = start.desktop_profile(self.state)
+        profile.mkdir(parents=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as owner, ThreadPoolExecutor(1) as pool:
+            owner.bind(('127.0.0.1', 0))
+            owner.settimeout(4)
+            (profile / 'source-workspace-activation.json').write_text(json.dumps({
+                'port': owner.getsockname()[1], 'token': secrets.token_hex(32)}), encoding='ascii')
+
+            def reject():
+                _, peer = owner.recvfrom(512)
+                owner.sendto(b'opened-extra', peer)
+
+            response = pool.submit(reject)
+            self.assertFalse(start.request_workspace_activation(self.state))
+            response.result()
+            # A stale record can point to a port that never acknowledges the request.
+            self.assertFalse(start.request_workspace_activation(self.state))
+
     def test_server_image_does_not_install_optional_opencode(self):
         dockerfile = (build.ROOT / "ops/self-host/Dockerfile").read_text(encoding="utf-8")
         self.assertNotIn("opencode-ai@", dockerfile)
@@ -1048,7 +2505,7 @@ class LocalStartupTests(unittest.TestCase):
         for name in build.BACKEND_FILES:
             put("hub-backend/" + name)
         for name in ("hub-backend/app/api.py", "tools/dev/local_server.py", "skills/example/SKILL.md",
-                     "client/core/connector-brand.js", "client/components/panels/connector-config.js",
+                     "client/core/connector-brand.js", "client/core/locales/builtin-skills.js", "client/components/panels/connector-config.js",
                      "client/components/client-auth/legal-html.js", "client/components/client-auth/legal-html.css",
                      "client/assets/connector-brands/fixture.svg", "third-party/manifest.json", "LICENSE",
                      "hub-frontend/src/index.jsx", "hub-frontend/package.json", "hub-frontend/package-lock.json",
@@ -1071,6 +2528,7 @@ class LocalStartupTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True); target.write_text("fixture")
         self.state.mkdir()
         with patch.object(build, "ROOT", source), patch.object(build, "check_dependencies", return_value=("node", "npm")), \
+                patch.object(build, 'checkout_files', return_value=None), \
                 patch.object(build, "run", side_effect=run):
             build.prepare(self.state, self.state / "startup.log")
             install = next(command for command in commands if 'pip' in command)
@@ -1093,26 +2551,28 @@ class LocalStartupTests(unittest.TestCase):
             self.assertEqual((self.state / "application/client/assets/connector-brands/fixture.svg").read_text(), "updated artwork")
             for file in generated:
                 self.assertEqual(file.read_bytes(), b'generated runtime fixture')
-            for relative in ('client/components/client-auth/legal-html.js',
+            for relative in ('client/core/locales/builtin-skills.js',
+                             'client/components/client-auth/legal-html.js',
                              'client/components/client-auth/legal-html.css'):
                 with self.subTest(shared_frontend_source=relative):
                     calls.clear()
-                    put(relative, 'updated shared legal document resource')
+                    put(relative, 'updated shared frontend resource')
                     build.prepare(self.state, self.state / 'startup.log')
                     self.assertEqual(calls, [
                         '[Runner] 检查本地运行环境 / Checking the local Runner environment',
                         '[4/4] 构建管理页面 / Building the management UI'])
                     self.assertEqual((self.state / 'application' / relative).read_text(),
-                                     'updated shared legal document resource')
+                                     'updated shared frontend resource')
             calls.clear()
             build.prepare(self.state, self.state / 'startup.log')
             self.assertEqual(calls, ['[Runner] 检查本地运行环境 / Checking the local Runner environment'])
-            before = (self.state / 'python-dependencies.sha256').read_text()
-            put('hub-backend/requirements-runner.txt', 'updated Runner dependencies')
-            commands.clear()
-            build.prepare(self.state, self.state / 'startup.log')
-            self.assertTrue(any('pip' in command for command in commands))
-            self.assertNotEqual((self.state / 'python-dependencies.sha256').read_text(), before)
+            for manifest in ('requirements-runner.txt', 'requirements-image.txt'):
+                before = (self.state / 'python-dependencies.sha256').read_text()
+                put('hub-backend/' + manifest, 'updated dependencies')
+                commands.clear()
+                build.prepare(self.state, self.state / 'startup.log')
+                self.assertTrue(any('pip' in command for command in commands))
+                self.assertNotEqual((self.state / 'python-dependencies.sha256').read_text(), before)
             commands.clear()
             fault['probe_failures'] = 1
             build.prepare(self.state, self.state / 'startup.log')
@@ -1156,6 +2616,313 @@ class LocalStartupTests(unittest.TestCase):
                                                         else {'return_value': failure})), redirect_stdout(output):
                 start.open_management_page('http://127.0.0.1:18990')
             self.assertIn('http://127.0.0.1:18990', output.getvalue())
+
+
+class WindowsPathPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='soduwork-path-unit-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.state = self.root / 'service'
+        self.state.mkdir()
+
+    def relative_target(self, units):
+        """Make a destination of an exact UTF-16 length with ordinary components."""
+        parent = self.state / 'application'
+        while units - len(str(parent).encode('utf-16-le')) // 2 - 1 > 100:
+            parent /= 'segment-' + 'x' * 60
+        remaining = units - len(str(parent).encode('utf-16-le')) // 2 - 1
+        return (parent / ('x' * remaining)).relative_to(self.state)
+
+    def test_windows_path_length_counts_utf16_units(self):
+        for text in ('C:/short/path.py', 'C:/含 空格/文件.py', 'C:/\U0001f600/\U0001f680.py'):
+            with self.subTest(path=text):
+                self.assertEqual(path_check.windows_path_units(Path(text)),
+                                 len(str(Path(text)).encode('utf-16-le')) // 2)
+
+    def test_registry_diagnostic_only_reads_and_handles_unavailable_settings(self):
+        registry = MagicMock()
+        with patch.dict(sys.modules, {'winreg': registry}):
+            for value, expected in ((0, False), (1, True)):
+                with self.subTest(value=value):
+                    registry.QueryValueEx.return_value = (value, 4)
+                    self.assertIs(path_check.windows_long_paths_enabled(), expected)
+            registry.OpenKey.side_effect = PermissionError('registry access unavailable')
+            self.assertIsNone(path_check.windows_long_paths_enabled())
+        registry.CreateKey.assert_not_called()
+        registry.SetValue.assert_not_called()
+        registry.SetValueEx.assert_not_called()
+        registry.DeleteValue.assert_not_called()
+
+    def test_probe_matches_target_utf16_length_without_random_name_overhead(self):
+        self.state = self.state / '含 空格 \U0001f600'
+        self.state.mkdir()
+        existing = {'local-service.json': b'{"adminUser":"fixture"}',
+                    'soduwork.db': b'SQLite format 3\x00historical fixture bytes'}
+        for name, content in existing.items():
+            (self.state / name).write_bytes(content)
+        original_write, original_read = Path.write_bytes, Path.read_bytes
+        written = {}
+
+        def write(path, data):
+            if len(str(path).encode('utf-16-le')) // 2 >= 260:
+                written[path] = data
+                return len(data)
+            return original_write(path, data)
+
+        def read(path):
+            return written[path] if path in written else original_read(path)
+
+        # Simulate a capable process even if its diagnostic registry value is 0.
+        for length in (260, 265, 320):
+            with self.subTest(length=length), patch.object(sys, 'platform', 'win32'), \
+                    patch.object(path_check, 'windows_long_paths_enabled', return_value=False), \
+                    patch.object(Path, 'write_bytes', write), patch.object(Path, 'read_bytes', read):
+                written.clear()
+                path_check.check_windows_source_paths(self.state, [self.relative_target(length)], probe=True)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(len(str(next(iter(written))).encode('utf-16-le')) // 2, length)
+            self.assertEqual({file.name: file.read_bytes() for file in self.state.iterdir()}, existing)
+
+    def test_short_targets_do_not_need_registry_or_write_probes(self):
+        for length in (200, 259):
+            with self.subTest(length=length), patch.object(sys, 'platform', 'win32'), \
+                    patch.object(path_check, 'windows_long_paths_enabled') as registry, \
+                    patch.object(path_check.tempfile, 'TemporaryDirectory') as temporary:
+                path_check.check_windows_source_paths(self.state, [self.relative_target(length)], probe=True)
+            registry.assert_not_called()
+            temporary.assert_not_called()
+
+    def test_long_path_errors_get_actionable_diagnostics_and_keep_existing_data(self):
+        existing = {
+            'local-service.json': b'{"adminUser":"fixture","authSecret":"synthetic-test"}',
+            'soduwork.db': b'SQLite format 3\x00historical fixture bytes',
+        }
+        for name, content in existing.items():
+            (self.state / name).write_bytes(content)
+        original_write = Path.write_bytes
+        for number, winerror in ((errno.ENOENT, None), (errno.ENAMETOOLONG, None),
+                                 (errno.EINVAL, 3), (errno.EINVAL, 206)):
+            failure = OSError(number, 'simulated path failure')
+            if winerror is not None:
+                failure.winerror = winerror
+
+            def write(path, data):
+                if len(str(path).encode('utf-16-le')) // 2 >= 260:
+                    raise failure
+                return original_write(path, data)
+
+            with self.subTest(errno=number, winerror=winerror), \
+                    patch.object(sys, 'platform', 'win32'), patch.object(Path, 'write_bytes', write):
+                target = self.relative_target(265)
+                with self.assertRaises(path_check.WindowsPathError) as raised:
+                    path_check.check_windows_source_paths(self.state, [target], probe=True)
+            message = str(raised.exception)
+            for required in ('265', str(self.state / target), '--data-dir', 'existing data', 'Windows', '长路径'):
+                self.assertIn(required, message)
+            self.assertIs(raised.exception.__cause__, failure)
+            self.assertEqual({file.name: file.read_bytes() for file in self.state.iterdir()}, existing)
+
+    def test_probe_permission_and_disk_errors_are_not_misreported_as_long_paths(self):
+        original_write = Path.write_bytes
+        for number in (errno.EACCES, errno.EPERM, errno.ENOSPC):
+            failure = OSError(number, 'simulated storage failure')
+
+            def write(path, data):
+                if len(str(path).encode('utf-16-le')) // 2 >= 260:
+                    raise failure
+                return original_write(path, data)
+
+            with self.subTest(errno=number), patch.object(sys, 'platform', 'win32'), \
+                    patch.object(Path, 'write_bytes', write):
+                with self.assertRaises(OSError) as raised:
+                    path_check.check_windows_source_paths(self.state, [self.relative_target(265)], probe=True)
+            self.assertIs(raised.exception, failure)
+            self.assertNotIsInstance(raised.exception, path_check.WindowsPathError)
+            self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_missing_short_control_path_is_not_reported_as_a_long_path_failure(self):
+        failure = FileNotFoundError(errno.ENOENT, 'control directory disappeared')
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.object(Path, 'write_bytes', side_effect=failure):
+            with self.assertRaises(FileNotFoundError) as raised:
+                path_check.check_windows_source_paths(self.state, [self.relative_target(265)], probe=True)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_long_directory_creation_error_is_classified_before_file_write(self):
+        original_mkdir = Path.mkdir
+        failure = FileNotFoundError(errno.ENOENT, 'simulated directory length limit')
+        failure.winerror = 3
+
+        def mkdir(path, *args, **kwargs):
+            if len(str(path).encode('utf-16-le')) // 2 >= 248:
+                raise failure
+            return original_mkdir(path, *args, **kwargs)
+
+        with patch.object(sys, 'platform', 'win32'), patch.object(Path, 'mkdir', mkdir):
+            with self.assertRaises(path_check.WindowsPathError) as raised:
+                path_check.check_windows_source_paths(self.state, [self.relative_target(380)], probe=True)
+        self.assertIs(raised.exception.__cause__, failure)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_check_reports_long_path_risk_without_creating_a_new_directory(self):
+        self.state = self.root / 'new-service'
+        output = io.StringIO()
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.object(start, 'check_source_checkout'), patch.object(start, 'dependency_report'), \
+                patch.object(start, 'source_copy_targets', return_value=[self.relative_target(265)]), \
+                patch.object(start, 'assert_available'), \
+                patch.object(path_check, 'windows_long_paths_enabled', return_value=False), \
+                patch.object(Path, 'mkdir') as mkdir, patch.object(Path, 'open') as opened, \
+                patch.object(start, 'initialize') as initialize, redirect_stdout(output):
+            self.assertEqual(start.main(['--check', '--data-dir', str(self.state)]), 0)
+        self.assertIn('265', output.getvalue())
+        self.assertIn('read-only', output.getvalue())
+        self.assertIn('LongPathsEnabled: 0', output.getvalue())
+        for operation in (mkdir, opened, initialize):
+            operation.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_nonwindows_does_not_read_registry_consume_paths_or_write(self):
+        def unexpected_paths():
+            raise AssertionError('Windows path inventory was inspected on another OS')
+            yield
+
+        for platform in ('linux', 'darwin'):
+            for probe in (False, True):
+                with self.subTest(platform=platform, probe=probe), \
+                        patch.object(sys, 'platform', platform), \
+                        patch.object(path_check, 'windows_long_paths_enabled') as registry, \
+                        patch.object(Path, 'mkdir') as mkdir, patch.object(Path, 'open') as opened:
+                    path_check.check_windows_source_paths(self.state, unexpected_paths(), probe=probe)
+                registry.assert_not_called()
+                mkdir.assert_not_called()
+                opened.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_windows_check_preserves_output_encoding_and_handles_unicode_paths(self):
+        for encoding in ('utf-8', 'gbk', 'cp1252', 'ascii'):
+            for name in ('new-service', '中文 路径', '新实例 \U0001f680'):
+                self.state = self.root / name
+                raw_output, raw_errors = io.BytesIO(), io.BytesIO()
+                with self.subTest(encoding=encoding, path=name), \
+                        io.TextIOWrapper(raw_output, encoding=encoding) as output, \
+                        io.TextIOWrapper(raw_errors, encoding=encoding) as errors:
+                    with patch.object(sys, 'platform', 'win32'), \
+                            patch.object(start, 'check_source_checkout'), \
+                            patch.object(start, 'dependency_report'), \
+                            patch.object(start, 'assert_available'), \
+                            patch.object(start, 'source_copy_targets', return_value=[self.relative_target(265)]), \
+                            patch.object(path_check, 'windows_long_paths_enabled', return_value=False), \
+                            patch.object(start, 'initialize') as initialize, \
+                            redirect_stdout(output), redirect_stderr(errors):
+                        result = start.main(['--check', '--data-dir', str(self.state)])
+                    output.flush()
+                    errors.flush()
+                    message = raw_output.getvalue().decode(encoding)
+                    self.assertEqual(result, 0)
+                    self.assertIn('read-only', message)
+                    self.assertIn('Windows long-path limits', message)
+                    self.assertIn(str(self.state).encode(encoding, errors='backslashreplace').decode(encoding), message)
+                    if encoding == 'utf-8':
+                        self.assertIn('源文件最长目标路径', message)
+                        self.assertIn(str(self.state), message)
+                    for stream in (output, errors):
+                        self.assertEqual(stream.encoding, encoding)
+                        self.assertEqual(stream.errors, 'backslashreplace')
+                    self.assertEqual(raw_errors.getvalue(), b'')
+                    initialize.assert_not_called()
+                    self.assertFalse(self.state.exists())
+
+    def test_windows_error_diagnostic_remains_readable_in_legacy_encodings(self):
+        self.state = self.root / '中文 路径 \U0001f680'
+        failure = path_check.WindowsPathError(f'长路径不可用 / Long paths unavailable: {self.state}')
+        for encoding in ('utf-8', 'gbk', 'cp1252', 'ascii'):
+            raw_output, raw_errors = io.BytesIO(), io.BytesIO()
+            with self.subTest(encoding=encoding), \
+                    io.TextIOWrapper(raw_output, encoding=encoding) as output, \
+                    io.TextIOWrapper(raw_errors, encoding=encoding) as errors:
+                with patch.object(sys, 'platform', 'win32'), \
+                        patch.object(start, 'check_source_checkout'), patch.object(start, 'dependency_report'), \
+                        patch.object(start, 'source_copy_targets', return_value=()), \
+                        patch.object(start, 'check_windows_source_paths', side_effect=failure), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    result = start.main(['--check', '--data-dir', str(self.state)])
+                errors.flush()
+                message = raw_errors.getvalue().decode(encoding)
+                self.assertEqual(result, 1)
+                self.assertIn('SoduWork could not start', message)
+                self.assertIn(str(failure).encode(encoding, errors='backslashreplace').decode(encoding), message)
+                self.assertEqual(errors.encoding, encoding)
+                self.assertEqual(errors.errors, 'backslashreplace')
+                self.assertFalse(self.state.exists())
+
+    def test_nonwindows_check_preserves_stream_encoding_and_error_policy(self):
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform), \
+                    io.TextIOWrapper(io.BytesIO(), encoding='cp1252', errors='strict') as output, \
+                    io.TextIOWrapper(io.BytesIO(), encoding='cp1252', errors='strict') as errors:
+                with patch.object(sys, 'platform', platform), \
+                        patch.object(start, 'check_source_checkout'), patch.object(start, 'dependency_report'), \
+                        patch.object(start, 'assert_available'), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(start.main(['--check', '--data-dir', str(self.state)]), 0)
+                for stream in (output, errors):
+                    self.assertEqual(stream.encoding, 'cp1252')
+                    self.assertEqual(stream.errors, 'strict')
+
+    def test_prepare_checks_paths_before_copy_caches_venv_or_downloads(self):
+        failure = path_check.WindowsPathError('path preflight failed')
+        with patch.object(build, 'check_windows_source_paths', side_effect=failure) as check, \
+                patch.object(build, 'check_dependencies') as dependencies, \
+                patch.object(build, 'prepare_environment') as caches, \
+                patch.object(build, 'sync_source') as sync, \
+                patch.object(build.shutil, 'copyfile') as copy, patch.object(build, 'run') as run:
+            with self.assertRaises(path_check.WindowsPathError) as raised:
+                build.prepare(self.state, self.state / 'startup.log')
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(check.call_args.args[0], self.state)
+        self.assertTrue(check.call_args.kwargs['probe'])
+        for operation in (dependencies, caches, sync, copy, run):
+            operation.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_projection_matches_copied_source_and_ignores_missing_or_excluded_files(self):
+        source = self.root / 'checkout'
+        copied = (
+            'hub-backend/app/main.py', 'hub-backend/migrations/versions/0002_example.py',
+            'hub-backend/requirements.txt', 'client/core/model.js', 'skills/example/SKILL.md',
+            'third-party/manifest.json', 'hub-frontend/src/main.jsx', 'hub-frontend/index.html',
+            'LICENSE',
+        )
+        excluded = (
+            'hub-backend/tests/test_unrelated.py', 'client/node_modules/example/index.js',
+            'client/.env', 'client/private.db', 'client/__pycache__/cached.pyc',
+            'hub-frontend/node_modules/vite/index.js',
+        )
+        for name in (*copied, *excluded, 'tools/dev/local_server.py'):
+            file = source / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'public test fixture')
+        with patch.object(build, 'ROOT', source), patch.object(build, 'checkout_files', return_value=None):
+            projected = set(build.source_copy_targets())
+        expected = {Path('application') / name for name in copied}
+        expected.add(Path('application/hub-backend/_soduwork_source_server.py'))
+        self.assertEqual(projected, expected)
+
+    def test_missing_source_keeps_original_copy_error_without_starting_installs(self):
+        source = self.root / 'missing-checkout'
+        source.mkdir()
+        with patch.object(sys, 'platform', 'win32'), patch.object(build, 'ROOT', source), \
+                patch.object(build, 'checkout_files', return_value=None), \
+                patch.object(build, 'check_dependencies', return_value=('node', 'npm')), \
+                patch.object(build, 'run') as run:
+            with self.assertRaises(FileNotFoundError) as raised:
+                build.prepare(self.state, self.state / 'startup.log')
+        self.assertEqual(Path(raised.exception.filename), source / 'hub-backend' / build.BACKEND_FILES[0])
+        self.assertNotIsInstance(raised.exception, path_check.WindowsPathError)
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -391,7 +391,7 @@ test('primary navigation preserves its order while AI team stays hidden', () => 
   const more = shell.match(/const RAIL_MORE_ITEMS = \[([\s\S]*?)\];/);
   assert.ok(more, 'more menu must be declared');
   assert.doesNotMatch(primary + more[1], /\['aidesk'/);
-  assert.match(more[1], /\['memory', '记忆', 'memory'\]/);
+  assert.doesNotMatch(more[1], /\['memory', '记忆', 'memory'\]/);
   assert.doesNotMatch(shell, /const RAIL_COLLAB_ITEMS = \[/);
   assert.doesNotMatch(shell, /ws-rail-separator/);
   assert.match(shell, /const CONVERSATION_KEYS = new Set\(\['create', 'pichat'\]\)/);
@@ -420,7 +420,7 @@ test('资料库与插件共用工作区边界，打开后保留可点击的左�
 test('历史对话和最近任务使用易读字号与清晰滚动条', () => {
   const shellCss = fs.readFileSync(
     path.join(__dirname, '../components/workspace/workspace-shell.css'), 'utf8');
-  assert.match(shellCss, /\.ws-task\{[^}]*font-size:max\(var\(--font-min-readable,\s*14\.5px\),\s*13px\)/);
+  assert.match(shellCss, /\.ws-task\{[^}]*font-size:max\(var\(--font-min-readable,\s*14\.5px\),\s*var\(--ui-font-13,\s*13px\)\)/);
   assert.match(shellCss, /:is\(\.ws-side-scroll,#wsRecent\)::\-webkit-scrollbar\{width:6px;height:6px\}/);
   assert.match(shellCss, /:is\(\.ws-side-scroll,#wsRecent\)::\-webkit-scrollbar-button\{display:none;width:0;height:0\}/);
   assert.match(shellCss, /:is\(\.ws-side-scroll,#wsRecent\)::\-webkit-scrollbar-thumb\{[^}]*border-radius:99px/);
@@ -465,7 +465,7 @@ test('聊天支持按 Hub 隔离的置顶与取消置顶', () => {
   assert.match(shell, /soduwork_work_chat_pins_v1:/);
   assert.match(shell, /取消置顶/);
   assert.match(shellCss, /\.ws-chat-pin/);
-  assert.match(shellCss, /font-size:14\.5px/);
+  assert.match(shellCss, /font-size:var\(--ui-font-14-5,\s*14\.5px\)/);
   assert.ok(shellCss.includes('color:color-mix(in srgb,var(--ink-3) 94%,var(--ink-4))'));
 });
 
@@ -478,7 +478,7 @@ test('新建使用轻量方框斜笔图标', () => {
   assert.doesNotMatch(shell, /create: '<path d="M6 3h8l4 4/);
 });
 
-test('会话底栏以圆环展示上下文并暂时隐藏语音入口', () => {
+test('会话底栏隐藏用量圆环和语音入口，保留上下文用量计算', () => {
   const composer = fs.readFileSync(path.join(__dirname, '../components/panels/work-composer.js'), 'utf8');
   const chat = fs.readFileSync(path.join(__dirname, '../components/panels/panels-chat.js'), 'utf8');
   const chatCss = fs.readFileSync(path.join(__dirname, '../components/panels/panels-chat.css'), 'utf8');
@@ -488,11 +488,12 @@ test('会话底栏以圆环展示上下文并暂时隐藏语音入口', () => {
   assert.match(chat, /_ctxHtml/);
   assert.match(chat, /_toggleChatMic/);
   assert.match(chat, /class="nctx-track"/);
+  assert.match(chatCss, /\.nbox #nchatMeta\{display:none\}/);
   assert.match(chatCss, /\.nctx-value/);
   assert.match(chatCss, /.nctx-pop/);
 });
 
-test('会话底栏把上下文放在模型左侧并保留粘贴附件', () => {
+test('会话底栏保留上下文节点和粘贴附件', () => {
   const composer = fs.readFileSync(path.join(__dirname, '../components/panels/work-composer.js'), 'utf8');
   const chat = fs.readFileSync(path.join(__dirname, '../components/panels/panels-chat.js'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../components/panels/panels-chat.css'), 'utf8');

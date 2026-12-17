@@ -19,7 +19,7 @@ test('AI team and work briefs stay registered while their navigation entries are
   const navigation = [...shell.matchAll(/const (?:HOME_GROUPS|SETTINGS_GROUPS|RAIL_ITEMS|RAIL_MORE_ITEMS) = \[([\s\S]*?)\n  \];/g)];
   assert.equal(navigation.length, 4);
   for (const [, entries] of navigation) assert.doesNotMatch(entries, /'(?:aidesk|briefs|team)'/);
-  assert.match(shell, /\['memory', '记忆', 'memory'\]/);
+  assert.match(shell, /\['memory', 'archive'\]/);
   assert.doesNotMatch(shell, /'approvals', 'history', 'team', 'aidesk', 'briefs'/);
   assert.match(boot, /briefs: 'briefPanel'/);
   assert.match(boot, /aidesk: 'aiDeskPanel'/);
@@ -47,7 +47,7 @@ test('brief screen exposes period and scope without fictional data', () => {
 
 test('brief typography keeps a readable selectable floor', () => {
   const css = read('components', 'reports', 'work-briefs.css');
-  assert.match(css, /\.br-narrative pre\{[^}]*14\.5px\/1\.82/);
+  assert.match(css, /\.br-narrative pre\{[^}]*var\(--ui-font-14-5,\s*14\.5px\)\/1\.82/);
   assert.match(css, /user-select:text/);
   assert.match(css, /prefers-reduced-motion:reduce/);
   const declarations = [...css.matchAll(/font(?:-size)?:([^;}]+)/g)].map(([, value]) => value.trim());

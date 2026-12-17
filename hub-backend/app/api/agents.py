@@ -8,12 +8,14 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..agent_catalog import AGENTS, managed_provider
 from ..db import get_session
 from ..deps import current_client
 from ..models import Client
-from ..agent_catalog import AGENTS
 from ..services import agent_setup, model_catalog, runner_hub
-from ..services.agent_messages import decorate_many as _decorate_agents, runtime_descriptor as _runtime_descriptor
+from ..services.agent_messages import decorate_many as _decorate_agents
+from ..services.agent_messages import runtime_descriptor as _runtime_descriptor
+from ..services.agent_python_packages import RETIRED_QWENPAW
 from ..services.cluster_bus import bus
 from ..services.runner_inventory_scope import scope_for
 
@@ -32,6 +34,8 @@ def _runner_job_parts(jid: str) -> tuple[str, str]:
 async def _runner_call(r, op: str, data: dict, timeout: int = 60) -> dict:
     res = await r.call(op, data, timeout=timeout)
     if not res.get("ok"):
+        if op == "agent.job" and res.get("code") == "AGENT_JOB_NOT_FOUND":
+            raise HTTPException(status_code=410, detail="没有这个作业（执行机可能重启过）")
         raise HTTPException(status_code=503, detail=res.get("error") or "桌宠执行机没有应答")
     return dict(res.get("data") or {})
 
@@ -66,26 +70,58 @@ async def get_agent_setup(
 
 
 
-    data["models"] = [{"name": m["name"], "label": m.get("label") or m["name"],
+    data["models"] = [{"name": m.get("selectionName") or m["name"],
+                       **({"modelName": m["name"]} if m.get("selectionName") else {}),
+                       "label": m.get("label") or m["name"],
+                       "providerId": m.get("providerId", ""),
                        "provider": m.get("providerName") or m.get("providerId", ""),
                        "providerKind": m.get("providerKind", ""),
-                       "keyFrom": m.get("keyFrom", "")} for m in usable]
-    default_model = usable[0]["name"] if usable else ""
+                       "keyFrom": m.get("keyFrom", ""), "own": m.get("own") is True} for m in usable]
     for m in machines:
         for a in m.get("agents") or []:
             if not isinstance(a, dict):
                 continue
-            managed = (AGENTS.get(str(a.get("key") or "")) or {}).get("modelMode") == "managed"
+            declaration = {} if a.get("cleanupOnly") else AGENTS.get(str(a.get("key") or "")) or {}
+            a["modelMode"] = declaration.get("modelMode", "account")
+            a["cliModelConfig"] = declaration.get("cliModelConfig") is True
+            install = declaration.get("install") or {}
+            if "accountArgs" in install:
+                # Use the Hub's reviewed guidance even when an older Runner lacks a login command.
+                a["accountGuide"] = install.get("accountGuide") or install.get("source", "")
+                a["setupCommandKind"] = install.get("setupCommandKind", "account")
+                a["accountHow"] = install.get("accountHow") or install.get("config_how", "")
+                a["configHow"] = install.get("config_how", "")
+            a["vendorModels"] = bool(m.get("isCurrentDevice") and a.get("vendorModels") is True and
+                                     (declaration.get("runner") or {}).get("vendorModels"))
+            managed = declaration.get("modelMode") == "managed"
+            adapter = (declaration.get("runner") or {}).get("managedProvider")
+            reported_adapter = a.pop("managedProvider", "")
+            if adapter and reported_adapter == adapter:
+                a["managedProvider"] = adapter
+            elif adapter:
+                from ..services.enterprise_acp import UPDATE_REQUIRED
+                managed = False
+                a.update(why=UPDATE_REQUIRED, whyMessage=_runtime_descriptor(UPDATE_REQUIRED))
+                if a.get("installed"):
+                    a.update(state="unknown", setupState="unknown")
             a["modelPick"] = managed
             if not managed:
                 # Account runtimes never inherit the Hub model directory or its defaults.
                 a.update(model="", modelEffective="", modelGone=False)
                 continue
-            picked = model_catalog.agent_model(client, a.get("key", ""))
+            picked, provider = model_catalog.agent_choice(client, a.get("key", ""))
+            a["modelProviderId"] = provider
             a["model"] = picked
             # Report unavailable selections immediately, before dispatch.
-            a["modelGone"] = bool(picked and not any(x["name"] == picked for x in usable))
+            choices = model_catalog.agent_model_rows(usable, a["key"])
+            a["modelGone"] = bool(picked and not model_catalog.agent_choice_row(choices, picked, provider))
+            default_model = choices[0]["name"] if choices and not (provider or (adapter and picked)) else ""
             a["modelEffective"] = picked if (picked and not a["modelGone"]) else default_model
+            if adapter and not a["modelEffective"] and a.get("installed") and (
+                a.get("setupState") or a.get("state")
+            ) in {"ready", "ok"}:
+                reason = "请选择可用的 OpenAI Chat Completions 兼容模型。"
+                a.update(state="nollm", setupState="nollm", why=reason, whyMessage=_runtime_descriptor(reason))
     return data
 
 
@@ -131,7 +167,14 @@ async def _machines(session: AsyncSession, client: Client, has_model: bool,
                                 "whyMessage": _runtime_descriptor(reason)},
                         "agents": []})
             continue
-        agents = _decorate_agents(data.get("agents") or [])
+        reported = data.get("agents")
+        rows = runner_hub.clean_agent_inventory(reported)
+        # Old Runners may still advertise QwenPaw as executable. Only the explicit
+        # receipt-backed management record is accepted, with no executable fields.
+        if isinstance(reported, list) and any(isinstance(row, dict) and row.get("key") == RETIRED_QWENPAW
+                and row.get("cleanupOnly") is True and row.get("canUninstall") is True for row in reported):
+            rows.append(agent_setup.retired_cleanup_row())
+        agents = _decorate_agents(agent_setup.management_inventory(rows))
         out.append({"runnerId": r.id, "machineKey": mkey,
                     "scope": scope_for(client, r),
                     "label": labels.get(mkey) or r.host or r.id[:12],
@@ -152,7 +195,7 @@ async def _machines(session: AsyncSession, client: Client, has_model: bool,
                     or agent_naming.auto_machine_label(host=host, fallback="服务端"),
                     "host": host, "os": "", "execution": "backend",
                     "env": env,
-                    "agents": agent_setup.detect_all(has_model=has_model)})
+                    "agents": agent_setup.management_agents(has_model=has_model)})
     return out
 
 
@@ -185,16 +228,24 @@ async def put_agent_model(
     key = str(body.get("key") or "").strip().lower()
     if key not in agent_setup._SPECS:
         raise HTTPException(status_code=404, detail="该执行底座已不可用，请选择其他底座")
-    name = str(body.get("model") or "").strip()[:160]
+    name = str(body.get("model") or "").strip()
+    provider = str(body.get("providerId") or "").strip()
     if name and (AGENTS.get(key) or {}).get("modelMode") != "managed":
         raise HTTPException(status_code=422, detail="该底座使用独立账号模型，不能选择 Hub 模型")
     if name:
         lst = await model_catalog.usable(session, client)
-        if not any(m["name"] == name for m in lst):
+        choices = model_catalog.agent_model_rows(lst, key)
+        matches = [row for row in choices if model_catalog.match_choice(row, name)
+                   and (not provider or row.get("providerId") == provider)]
+        if len(matches) > 1:
+            raise HTTPException(status_code=422, detail="同名模型对应多项配置，请在模型选择器中指定具体条目。")
+        if not matches:
+            if model_catalog.agent_choice_row(lst, name, provider):
+                raise HTTPException(status_code=422, detail="这个底座需要 OpenAI Chat Completions 兼容模型。")
             raise HTTPException(status_code=422, detail="这个模型你现在用不了，换一个或先去「我的模型」配 key")
     table = dict(getattr(client, "agent_models", None) or {})
     if name:
-        table[key] = name
+        table[key] = {"name": name, "providerId": provider} if provider else name
     else:
         table.pop(key, None)
     client.agent_models = table
@@ -214,9 +265,10 @@ async def post_agent_install(
     """
     key = str(body.get("key") or "").strip()
     action = str(body.get("action") or "install").strip()
-    if key not in agent_setup._SPECS:
+    cleanup = key == RETIRED_QWENPAW and action == "uninstall"
+    if key not in agent_setup._SPECS and not cleanup:
         raise HTTPException(status_code=404, detail="该执行底座已不可用，请选择其他底座")
-    if action not in ("install", "update", "uninstall", "check", "login", "login-isolated", "login-cancel") or (action.startswith("login") and key != "codex"):
+    if action not in ("install", "update", "uninstall", "check", "login", "login-reuse", "login-isolated", "login-cancel") or (action.startswith("login") and key != "codex"):
         raise HTTPException(status_code=400, detail="不认识的操作")
     if action == "uninstall" and key == "pi":
         raise HTTPException(status_code=409, detail="Pi 是 SoduWork 必需组件，不能单独卸载。")
@@ -235,19 +287,36 @@ async def post_agent_install(
             return agent_setup.cancel_login(jid, owner_id=str(client.id))
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+    repair = {"repair": True} if key == "codex" and action == "update" and body.get("repair") is True else {}
     if runner is not None:
-        payload = {"key": key, "action": action}
+        # Legacy Runners reject this action, even if their execution catalog
+        # still includes the retired package.
+        payload = {"key": key, "action": "uninstall-retired" if cleanup else action, **repair}
         if action.startswith("login"):
             payload["ownerId"] = str(client.id)
         data = await _runner_call(runner, "agent.install", payload, timeout=60)
         return {"jobId": _runner_job(runner.id, str(data.get("jobId") or ""))}
-    installer = str((agent_setup._SPECS.get(key) or {}).get("installer") or "npm")
-    if not action.startswith("login") and not agent_setup.is_bundled(key) and installer == "npm":
-        env = agent_setup.node_env()
-        if not env["ok"]:
-            raise HTTPException(status_code=400, detail=env["why"])
+    # Installation provisions its own pinned interpreter on the target machine.
+    if cleanup:
+        try:
+            return {"jobId": agent_setup.start_install(key, "uninstall")}
+        except ValueError:
+            raise HTTPException(status_code=404, detail="找不到该执行机的受管安装记录。") from None
+    if repair:
+        return {"jobId": agent_setup.start_install(key, action, repair=True)}
     return {"jobId": agent_setup.start_install(key, action, owner_id=str(client.id))
             if action.startswith("login") else agent_setup.start_install(key, action)}
+
+
+async def _setup_model(session, client, key, name):
+    llm = await model_catalog.resolve_for_agent(session, client, key, name)
+    if not llm:
+        selected, provider = model_catalog.agent_choice(client, key, name)
+        if provider or (selected and managed_provider(key)):
+            raise HTTPException(422, "所选服务商的模型已不可用，请重新选择")
+        if managed_provider(key):
+            raise HTTPException(422, "请先选择可用的 OpenAI Chat Completions 兼容模型。")
+    return llm
 
 
 @router.post("/agent-setup/probe")
@@ -263,7 +332,7 @@ async def post_agent_probe(
         raise HTTPException(status_code=404, detail="该执行底座已不可用，请选择其他底座")
     # Native account runtimes choose their own model. Do not send managed keys
     # or claim that an unused company model was exercised by their probe.
-    llm = (await model_catalog.resolve_for_agent(session, client, key, str(body.get("model") or ""))
+    llm = (await _setup_model(session, client, key, str(body.get("model") or ""))
            if (agent_setup._PROFILES.get(key) or {}).get("needs_llm") else {})
     runner = _pick_runner(client, body.get("runnerId"))
     jid = (str((await _runner_call(runner, "agent.probe", {"key": key, "llm": llm}, timeout=60)).get("jobId") or "")
@@ -286,7 +355,7 @@ async def post_agent_configure(
     key = str(body.get("key") or "").strip()
     if key not in agent_setup._SPECS:
         raise HTTPException(status_code=404, detail="该执行底座已不可用，请选择其他底座")
-    llm = (await model_catalog.resolve_for_agent(session, client, key, str(body.get("model") or ""))
+    llm = (await _setup_model(session, client, key, str(body.get("model") or ""))
            if (AGENTS.get(key) or {}).get("modelMode") == "managed" else {})
     runner = _pick_runner(client, body.get("runnerId"))
     if runner is not None:
@@ -303,16 +372,35 @@ async def get_my_git(
     """Return the client's Git identity, masked credential metadata, and configured repository URLs
     suitable for a connection probe.
     """
-    from sqlalchemy import select
-
-    from ..models import Repo
     from ..services import code_creds
-    repos = (await session.execute(select(Repo))).scalars().all()
-    return {
-        "git": code_creds.api_view(client),
-        "repos": [{"id": r.id, "name": r.name, "url": r.git_url}
-                  for r in repos if (r.git_url or "").strip()],
-    }
+    return {"git": code_creds.api_view(client), "repos": await _visible_git_repos(client, session)}
+
+
+async def _visible_git_repos(client: Client, session: AsyncSession) -> list[dict]:
+    from sqlalchemy import or_, select
+
+    from ..models import Project, Repo, User
+    from ..services import rbac
+    from ..services.repo_urls import git_probe_url
+
+    result = []
+    user = await session.get(User, client.user_ref) if client.user_ref else None
+    if not user or not user.is_active or user.account_deleted_at:
+        return result
+
+    scope = await rbac.scope_org_ids(session, user)
+    query = select(Repo.id, Repo.name, Repo.git_url).join(Project, Repo.project_id == Project.id)
+    if scope is not None:
+        # A legacy NULL repository org does not make its private parent project public.
+        query = query.where(
+            or_(Repo.org_id.is_(None), Repo.org_id.in_(scope)),
+            or_(Project.org_id.is_(None), Project.org_id.in_(scope)),
+        )
+    for repo in await session.execute(query):
+        url = git_probe_url(repo.git_url)
+        if url:
+            result.append({"id": repo.id, "name": repo.name, "url": url})
+    return result
 
 
 @router.put("/my-git")
@@ -349,6 +437,12 @@ async def test_my_git(
     git = code_creds.resolve(client)
     if not git:
         raise HTTPException(status_code=400, detail="还什么都没配")
+    host = code_creds.https_host(url)
+    if host:
+        repos = await _visible_git_repos(client, session)
+        match = next((repo for repo in repos if code_creds.https_host(repo["url"]) == host), None)
+        if match:
+            git = code_creds.for_repo(client, match["url"])
     return await _aio.to_thread(code_creds.probe_sync, git, url)
 
 

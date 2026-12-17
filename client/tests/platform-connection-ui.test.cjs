@@ -9,12 +9,29 @@ function fixture(api,notifications=[]){
  const window={soduWorkAPI:{platformConnections:api},SoduWorkCapabilityPlugins:{snapshot:()=>catalog},addEventListener:(name,handler)=>events.set(name,handler),dispatchEvent:event=>notifications.push(event.type)};
  window.SoduWorkPluginPlatforms=require('../core/plugin-platforms');
  vm.runInNewContext(source,{window,CustomEvent:class{constructor(type){this.type=type;}},setTimeout:fn=>{timers.set(++next,fn);return next;},clearTimeout:id=>timers.delete(id)});
- const ctx={closeModal(){if(layer)layer.isConnected=false;},openModal(_title,_subtitle,body,footer){
+ const ctx={closeModal(){if(layer){layer.isConnected=false;layer.connectorDirectoryCleanup?.();}},openModal(_title,_subtitle,body,footer){
   const nodes=new Map([...((body+footer).matchAll(/id="([^"]+)"/g))].map(m=>[m[1],{textContent:'',value:'',dataset:{},disabled:false,hidden:false}]));
   layer={isConnected:true,querySelector:sel=>nodes.get(sel.slice(1))||null};return layer;
  },refresh(){}};
  return{ui:window.SoduWorkPlatformConnections,timers,catalog,scopeChanged(){events.get('soduwork-data-scope-changed')();},direct(key,options){window.SoduWorkPlatformConnections.openProvider(key,ctx,options);const opened=layer;return {get:id=>opened.querySelector('#'+id)};},open(key,options){const item=typeof key==='string'?{key,personal:true}:key;window.SoduWorkPlatformConnections.open(item,ctx,options);const opened=layer;return{item,hide(){opened.hidden=true;},get:id=>opened.querySelector('#'+id)};}};
 }
+
+test('a QR viewer cannot discard an existing draft when closing the dialog',async()=>{
+ const target={connectionId:'default',draftToken:'fixture-generation'};
+ for(const key of ['feishu','wecom']){
+  const calls=[];
+  const f=fixture({
+   refresh:async (provider,input)=>{calls.push(['refresh',provider,{...input}]);return status(key,{...target,draft:true});},
+   discard:async (provider,input)=>{calls.push(['discard',provider,{...input}]);return {ok:true};},
+  });
+  const viewer=f.direct(key,{...target,draft:true});await tick();
+  viewer.get('capPlatformClose').onclick();
+  assert.deepEqual(calls,[['refresh',key,target]]);
+  const owner=f.direct(key,{...target,draft:true,createdHere:true});await tick();
+  owner.get('capPlatformClose').onclick();
+  assert.deepEqual(calls.slice(1),[['refresh',key,target],['discard',key,target]]);
+ }
+});
 
 test('business plugin authorization covers all platforms and hydration shares checks',async()=>{
  const calls=[];const f=fixture({status:async key=>{calls.push(key);return status(key,{connected:key==='wecom'});}});
@@ -174,6 +191,20 @@ test('disconnect failure reports the local barrier and can retry without claimin
  assert.equal(page.get('capPlatformDisconnect').hidden,false);
  page.get('capPlatformDisconnect').onclick();await page.get('capPlatformDisconnectApply').onclick();
  assert.equal(calls,2);assert.equal(page.get('capPlatformState').dataset.state,'disconnected');
+});
+
+test('Feishu damaged state offers explicit disconnect even when the runtime is missing',async()=>{
+ let disconnected=0,connects=0;
+ const f=fixture({refresh:async key=>status(key,{state:'error',installed:false,recoveryRequired:true}),
+  disconnect:async key=>{disconnected++;return status(key,{state:'disconnected',disconnected:true});},
+  connect:async key=>{connects++;return status(key,{state:'awaiting_user'});}});
+ const page=f.direct('feishu');await tick();
+ assert.equal(page.get('capPlatformDisconnect').hidden,false);
+ assert.equal(page.get('capPlatformStart').disabled,true);
+ await page.get('capPlatformStart').onclick();assert.equal(connects,0);
+ page.get('capPlatformDisconnect').onclick();await page.get('capPlatformDisconnectApply').onclick();
+ assert.equal(disconnected,1);assert.equal(page.get('capPlatformStart').disabled,false);
+ await page.get('capPlatformStart').onclick();assert.equal(connects,1);
 });
 
 test('rapid confirmation sends once and a late disconnect cannot overwrite a replacement modal',async()=>{

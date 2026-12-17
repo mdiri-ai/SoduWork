@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import threading
 import time
 import uuid
+from typing import TypeGuard
 
+from ..agent_catalog import AGENTS, managed_provider
 from . import execution_capabilities
 from .runner_identity_error import RunnerIdentityConflict
-from ..agent_catalog import AGENTS
 
 log = logging.getLogger("uvicorn.error")
 
@@ -20,6 +23,7 @@ _RPC_TIMEOUT = 60.0          # Default RPC timeout; dispatch can request a longe
 _BEAT_DEAD_S = 90            # Heartbeat expiry interval.
 CLIENT_TAG = "soduwork-client"   # Reserved tag identifying desktop-embedded Runners.
 _MAX_CONCURRENT_LIMIT = 20
+_PORTABLE_AGENT_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]*)?')
 
 
 def clean_protocol_caps(value) -> list[str]:
@@ -59,6 +63,27 @@ def clean_percent(value, default: float = 0.0) -> float:
     return max(0.0, min(100.0, number))
 
 
+def is_portable_agent_key(value: object) -> TypeGuard[str]:
+    """Recognize a portable Agent key with an optional legacy namespace."""
+    return isinstance(value, str) and _PORTABLE_AGENT_KEY.fullmatch(value) is not None
+
+
+def enterprise_route_error(caps: list, op: str, data: dict) -> dict:
+    """Check the live connection before sending model credentials to older adapters."""
+    if op in {"agent.configure", "agent.probe"}:
+        key, llm = data.get("key"), data.get("llm")
+    elif op in {"job.dispatch", "job.comment"}:
+        cfg = data.get("cfg") or {}
+        key, llm = data.get("cli") or cfg.get("local_cli"), cfg.get("llm")
+    else:
+        return {}
+    adapter = managed_provider(str(key or "").removeprefix("local:"))
+    if llm and adapter and "managedProvider:" + adapter not in caps:
+        from .enterprise_acp import UPDATE_REQUIRED
+        return {"ok": False, "code": "RUNNER_MODEL_ADAPTER_REQUIRED", "error": UPDATE_REQUIRED, "uncertain": False}
+    return {}
+
+
 def clean_agent_inventory(value) -> list[dict]:
     """Keep runner inventory aligned with the active Agent catalog.
 
@@ -74,8 +99,10 @@ def clean_agent_inventory(value) -> list[dict]:
     for row in value:
         if not isinstance(row, dict):
             continue
-        key = str(row.get("key") or row.get("id") or "").strip()
-        base = key.split(":", 1)[-1].strip()
+        key = row.get("key") or row.get("id")
+        if not is_portable_agent_key(key):
+            continue
+        base = key.split(":", 1)[-1]
         if base not in active and not base.startswith("custom-"):
             continue
         result.append(row)
@@ -170,6 +197,10 @@ class _Runner:
 
     def __init__(self, ws, info: dict):
         self.ws = ws
+        self.connection_id = uuid.uuid4().hex[:12]
+        self.close_reason = "peer_disconnect"
+        self.local_connection_removed = False
+        self.ownership_released = False
         self.id = str(info.get("runnerId") or "")[:64]
         self.host = str(info.get("host") or "")[:80]
         self.os = str(info.get("os") or "")[:40]
@@ -257,6 +288,8 @@ class _Runner:
         if not self.ready:
             return {"ok": False, "error": f"执行机 {self.host} 仍在建立控制通道",
                     "code": "RUNNER_NOT_READY", "uncertain": False}
+        if error := enterprise_route_error(self.caps, op, data):
+            return error
         if op == "job.dispatch":
             from .cluster_runtime import check_admission
             if not await check_admission(self):
@@ -379,6 +412,7 @@ def add(ws, info: dict) -> _Runner:
         if str(old.client_id or "") != str(r.client_id or ""):
             raise RunnerIdentityConflict()
         # Replace the previous connection when the same Runner reconnects.
+        old.close_reason = "connection_replaced"
         log.info("执行机 %s 重连，替换旧连接", r.id)
         for fut in list(old._waiters.values()):
             if not fut.done():
@@ -390,6 +424,20 @@ def add(ws, info: dict) -> _Runner:
             pass
     _RUNNERS[r.id] = r
     return r
+
+
+def log_connection(runner, event, *, close_code=None):
+    """Emit bounded facts without hostnames, peer reason text or credentials."""
+    from .cluster_bus import bus
+    log.info("runner_connection %s", json.dumps({
+        "event": event, "runnerId": runner.id, "connectionId": runner.connection_id,
+        "version": runner.version, "hubNode": bus.node,
+        "closeCode": close_code, "cause": runner.close_reason if event != "online" else "",
+        "onlineSeconds": round(max(0, time.time() - runner.connected_at), 2),
+        "lastBeatAgeSeconds": round(max(0, time.time() - runner.last_beat), 2),
+        "removedLocalConnection": runner.local_connection_removed,
+        "releasedOwnership": runner.ownership_released,
+    }, ensure_ascii=True))
 
 
 async def _close_quietly(ws, code: int) -> None:
@@ -406,6 +454,7 @@ def drop(runner_id: str, ws=None) -> bool:
     cur = _RUNNERS.get(runner_id)
     if cur is not None and (ws is None or cur.ws is ws):
         _RUNNERS.pop(runner_id, None)
+        cur.local_connection_removed = True
         for fut in list(cur._waiters.values()):
             if not fut.done():
                 fut.set_result({"ok": False, "error": "执行机连接已断开",
@@ -421,6 +470,7 @@ async def disconnect_client(client_id: str, code: int = 4403, *, _local: bool = 
         await bus.broadcast({"kind": "revoke", "device": client_id, "code": code})
     targets = [r for r in list(_RUNNERS.values()) if r.client_id == client_id]
     for runner in targets:
+        runner.close_reason = "device_revoked"
         drop(runner.id, runner.ws)
         try:
             await runner.ws.close(code=code)
@@ -433,6 +483,7 @@ async def disconnect_runner(runner_id: str, code: int = 4401) -> bool:
     runner = _RUNNERS.get(str(runner_id or ""))
     if runner is None:
         return False
+    runner.close_reason = "runner_revoked"
     removed = drop(runner.id, runner.ws)
     try:
         await runner.ws.close(code=code)

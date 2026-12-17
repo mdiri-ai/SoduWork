@@ -63,7 +63,7 @@ async function trashWithRecovery(shell, filePath) {
   }
 }
 
-function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHistory, accountHistory, sharedHistory, trash = trashWithRecovery }) {
+function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHistory, accountHistory, sharedHistory, retireFirstSends, trash = trashWithRecovery }) {
   if (sharedHistory) {
     const importHistory = require('../conversation/import-local-history.cjs').create({ app, session,
       history: sharedHistory, dialog, BrowserWindow });
@@ -73,8 +73,20 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
     });
   }
   const localAction = sharedHistory ? require('./local-history-actions.cjs').create({
-    app, session, history: sharedHistory, BrowserWindow, shell, trash }) : async () => null;
+    app, session, history: sharedHistory, BrowserWindow, shell, trash, retireFirstSends }) : async () => null;
   const { authorize } = require('./history-lifecycle.cjs').create({ app, session, accountHistory, BrowserWindow });
+  async function completeDeletion(guard, result, synced = {}) {
+    guard();
+    const sources = [...new Set([...guard.aliasIds, ...(guard.row?.historyAliasIds || []), ...(synced.aliasIds || [])])];
+    const copies = await sharedHistory?.deleteCloudCaches(sources) || [];
+    guard();
+    require('./skill-failure-context.cjs').remove(app, guard.readScope,
+      [...sources, guard.nativeId, ...copies]);
+    if (guard.nativeId && !guard.accountOnly && !guard.cacheOnly) require('../conversation/workspace-binding.cjs').forget(app, guard.nativeId);
+    if (guard.nativeId) retireFirstSends?.(guard.captured, guard.nativeId);
+    // These IDs describe this completed deletion, not permanent identity aliases.
+    return guard.complete('delete', result, { ...synced, aliasIds: [...(synced.aliasIds || []), ...copies] });
+  }
   function deletionFailure(guard, result, staged) {
     if (!staged?.found) return result;
     // Keep an actionable archive if local cleanup or the final Hub deletion
@@ -94,7 +106,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       guard();
       if (!cleaned?.ok) return cleaned || { ok: false, reason: '清理会话记录失败，请重试' };
     }
-    return committed?.ok ? guard.complete('delete', result, committed)
+    return committed?.ok ? completeDeletion(guard, result, committed)
       : deletionFailure(guard, committed, staged);
   }
   async function checkMissing(guard, id) {
@@ -108,21 +120,32 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
   function removeTitles(ids) {
     for (const id of ids) conversationTitles.remove(app, id);
   }
-  ipcMain.handle('pi-session-history-rename', async (_event, rawId, rawTitle) => {
+  function desktopLifecycle(name, handle) {
+    ipcMain.handle(name, async (event, rawId, ...options) => {
+      try {
+        const trusted = require('../access-control/preferences').isTrusted(event);
+        const access = require('../conversation/history-access');
+        const actor = trusted && access.actor(app);
+        if (trusted) require('../conversation/requirement-partitions.cjs').assertVisible(app, rawId, actor);
+        return await handle(event, rawId, ...options);
+      } catch (error) { return { ok: false, reason: String(error.message || error) }; }
+    });
+  }
+  desktopLifecycle('pi-session-history-rename', async (_event, rawId, rawTitle) => {
     try {
       if (typeof rawId !== 'string' || !rawId.trim() || rawId.length > 512) throw Error('会话标识无效');
       const guard = await authorize(rawId);
       const title = conversationTitles.normalize(rawTitle);
       const live = session.findBySessionId(rawId);
       const row = live ? live.historyRow() : await session.archivedConversation(app, rawId);
-      if (!row) return { ok: false, reason: '找不到这条会话，请刷新列表后重试' };
+      if (!live && !row) return { ok: false, reason: '找不到这条会话，请刷新列表后重试' };
       guard();
       const saved = conversationTitles.save(app, rawId, title);
-      const presence = { ...row, ...saved };
+      const update = row ? { presence: { ...row, ...saved } } : { presence: null, draftTitle: saved };
       BrowserWindow.getAllWindows().forEach(win => {
         try {
           if (!win.isDestroyed()) win.webContents.send('pi-session-event', {
-            kind: 'renamed', sessionId: rawId, ref: live?.ref || '', presence,
+            kind: 'renamed', sessionId: rawId, ref: live?.ref || '', ...update,
           });
         } catch (_) { /* A closing window must not turn a saved rename into a failure. */ }
       });
@@ -131,7 +154,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       return { ok: false, reason: '改名未保存：' + String(error.message || error) };
     }
   });
-  ipcMain.handle('pi-session-history-delete', async (event, rawId, rawOptions) => {
+  desktopLifecycle('pi-session-history-delete', async (event, rawId, rawOptions) => {
     const requestedId = String(rawId || '').trim();
     if (!requestedId) return { ok: false, reason: '没有指定要删除的会话' };
     let staged, target;
@@ -156,7 +179,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       const piEntry = found && found.ok && found.entry && found.entry.path ? found.entry : null;
       /* Search runtime records when the conversation is absent from Pi archives. */
       let runnerRow = missingOnly ? guard.row || { title: '这条会话' } : guard.accountOnly ? guard.row
-        : switched || piEntry ? null : await session.findRunnerRow(id, { strict: true });
+        : switched || piEntry ? null : await session.findRunnerRow(id, { strict: true, metadataOnly: true });
       const accountOnly = guard.accountOnly || (!switched && !piEntry &&
         (!runnerRow || runnerRow.accountConversation) && guard.account?.found === true);
       if (accountOnly) runnerRow = guard.account?.projection || guard.row || { title: '这条会话' };
@@ -213,7 +236,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
         if (!checked.ok) return checked;
         if (guard.cacheOnly) {
           if (active?.close) await active.close();
-          return guard.complete('delete', { alreadyDeleted: true, missingContent: true, displayOnly: true });
+          return await completeDeletion(guard, { alreadyDeleted: true, missingContent: true, displayOnly: true });
         }
       }
       const synced = await guard.commit(accountOnly || missingOnly ? 'delete' : 'archive');
@@ -221,7 +244,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       if (!accountOnly && !missingOnly) staged = synced;
       if (accountOnly) {
         if (active?.close) await active.close();
-        return guard.complete('delete', { missingContent: missingOnly }, synced);
+        return await completeDeletion(guard, { missingContent: missingOnly }, synced);
       }
       if (active && typeof active.close === 'function') await active.close();
       guard();
@@ -230,7 +253,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
         guard();
         if (!deleted?.ok) return deleted;
         removeTitles(guard.aliasIds);
-        return guard.complete('delete', { ...deleted, missingContent: true }, synced);
+        return await completeDeletion(guard, { ...deleted, missingContent: true }, synced);
       }
       if (switched) {
         // Reuse the archive boundary and multi-segment deletion transaction;
@@ -263,7 +286,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       catch (_) { return failed; }
     }
   });
-  ipcMain.handle('pi-session-history-archive', async (_event, rawId) => {
+  desktopLifecycle('pi-session-history-archive', async (_event, rawId) => {
     const id = String(rawId || '').trim();
     if (!id) return { ok: false, reason: '没有指定要归档的会话' };
     try {
@@ -286,7 +309,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
       return { ok: false, reason: '归档没有完成：' + String(error && error.message || error) };
     }
   });
-  ipcMain.handle('pi-session-history-restore', async (_event, rawId) => {
+  desktopLifecycle('pi-session-history-restore', async (_event, rawId) => {
     const id = String(rawId || '').trim();
     if (!id) return { ok: false, reason: '没有指定要恢复的会话' };
     try {
@@ -304,20 +327,23 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
     }
     catch (error) { return { ok: false, reason: '恢复没有完成：' + String(error && error.message || error) }; }
   });
-  ipcMain.handle('pi-session-history-archived', async () => {
+  ipcMain.handle('pi-session-history-archived', async event => {
     try {
+      const { isTrusted } = require('../access-control/preferences'), desktop = isTrusted(event);
       const captured = historyAccess.actor(app);
       const result = await session.archivedHistory(app);
-      historyAccess.assertCurrent(app, captured);
+      if (desktop && !captured.readScope) historyAccess.assertLocalCurrent(app, captured);
+      else historyAccess.assertCurrent(app, captured);
       const identity = require('../conversation/requirement-context').cachedIdentity(app);
-      const rows = require('../conversation/work-conversation-cards').visibleHistory(app, result.chats || [], identity);
-      return { ...result, chats: rows.map(row => conversationTitles.decorate(app,
-        require('../conversation/requirement-context').decorate(app, row, identity))) };
+      if (desktop && !isTrusted(event)) throw Error('页面已变化，请重新读取会话');
+      const rows = require('../conversation/work-conversation-cards').visibleHistory(app, result.chats || [], identity, desktop);
+      const chats = rows.map(row => conversationTitles.decorate(app, require('../conversation/requirement-context').decorate(app, row, identity)));
+      return { ...result, chats: desktop ? require('../conversation/requirement-partitions.cjs').visibleRows(app, chats, captured) : chats };
     } catch (error) {
       return { ok: false, reason: '读取归档历史失败：' + String(error && error.message || error), chats: [] };
     }
   });
-  ipcMain.handle('pi-session-history-permanent-delete', async (_event, rawId) => {
+  desktopLifecycle('pi-session-history-permanent-delete', async (_event, rawId) => {
     const id = String(rawId || '').trim();
     if (!id) return { ok: false, reason: '没有指定要彻底删除的会话' };
     let staged, target;
@@ -341,7 +367,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
         if (!checked.ok) return checked;
         if (guard.cacheOnly) {
           if (active?.close) await active.close();
-          return guard.complete('delete', { alreadyDeleted: true, missingContent: true, displayOnly: true });
+          return await completeDeletion(guard, { alreadyDeleted: true, missingContent: true, displayOnly: true });
         }
       }
       const synced = await guard.commit(guard.accountOnly || guard.missingContent ? 'delete' : 'archive');
@@ -359,7 +385,7 @@ function install({ app, ipcMain, session, BrowserWindow, dialog, shell, cloudHis
         removeTitles(guard.aliasIds);
       }
       if (guard.missingContent) return result?.ok
-        ? guard.complete('delete', { ...result, missingContent: true }, synced) : result;
+        ? await completeDeletion(guard, { ...result, missingContent: true }, synced) : result;
       return await finishDeletion(guard, result, synced, guard.accountOnly);
     } catch (error) {
       const failed = { ok: false, reason: '彻底删除没有完成：' + String(error && error.message || error) };

@@ -83,15 +83,8 @@ module.exports = async function ({js, click, type, navigate, until, report, win,
     await navigate('library'); await navigate('memory');
     assert.equal(await js('document.querySelector("[data-personal-content]").value'), 'Personal audit draft');
   });
-  await scenario('usage', 'range and refresh failure preserve data', async () => {
-    await js('fixtureData.myUsage={days:7,summary:{tokens:12345,sessions:3,durationMs:90000},quality:{coveragePct:100},byAgent:[],bySource:[],recent:[],trend:[]};void 0;');
-    await click('[data-days="7"]'); await until('document.querySelector("#usageBody").textContent.includes("1.2")');
-    await js('fixtureFailures.add("myUsage");void 0;'); await click('#usageRefresh');
-    await until('document.querySelector("#usageRefresh").classList.contains("has-error")');
-    assert.ok(await js('document.querySelector("#usageBody").textContent.includes("1.2")'));
-    await js('fixtureFailures.delete("myUsage");void 0;'); await click('#usageRefresh');
-    await until('!document.querySelector("#usageRefresh").classList.contains("has-error")');
-  });
+  await scenario('usage', 'personal totals, source and rank filters, quota details and history', () =>
+    require('./page-audit-usage.cjs')({js, click, until, win, delay, shot}));
   await scenario('agents', 'Agent/Runner tabs and refresh', async () => {
     await click('[data-agtab=runners]'); await until('document.querySelector("[data-agtab=runners]").getAttribute("aria-selected")==="true"');
     await click('#agRefresh'); await click('[data-agtab=agents]');
@@ -130,23 +123,24 @@ module.exports = async function ({js, click, type, navigate, until, report, win,
     await click('[data-archive-sort=alpha]'); assert.equal(await js('document.querySelector("#archiveHistoryList").textContent.includes("No archived match")'), false);
   });
   await scenario('skin', 'local skin switches and theme tokens', async () => {
-    await click('.skin-card[data-id=flat-azure]'); assert.equal(await js('document.documentElement.dataset.theme'), 'azure');
+    await click('#fontSeg [data-font=large]');
+    await click('.skin-card[data-id=jade-orb]'); assert.equal(await js('document.documentElement.dataset.theme'), 'jade');
     await click('.skin-card[data-id=bear-ruby]'); assert.equal(await js('document.documentElement.dataset.theme'), 'ruby');
   });
-  await scenario('settings', 'display flags, reminder/font, work root and locale', async () => {
+  await scenario('settings', 'display flags, work root and locale', async () => {
     for (const id of ['petVisibleChk','dockVisibleChk','trayVisibleChk']) {
       const before = await js(`document.getElementById('${id}').checked`); await click('#' + id);
       assert.equal(await js(`document.getElementById('${id}').checked`), !before);
     }
-    await click('#remindSeg [data-remind=off]'); await click('#fontSeg [data-font=large]');
-    assert.equal(await js('document.querySelector("#workRootInput").readOnly'), true);
+    assert.equal(await js('document.querySelector("#remindSeg") === null'), true);
+    assert.equal(await js('document.querySelector("#workRootPath").matches("output")'), true);
     await js('fixtureOverrides.pickWorkdir=async()=>({ok:true,dir:"D:/isolated/page-audit/custom"});void 0;');
     await click('#workRootSave');
     assert.equal(await js('workRoot()'), 'D:/isolated/page-audit/custom');
     await js('fixtureOverrides.pickWorkdir=async()=>({ok:false,canceled:true});void 0;');
     await click('#workRootSave');
     assert.equal(await js('workRoot()'), 'D:/isolated/page-audit/custom');
-    assert.equal(await js('document.querySelector("#workRootInput").value'), 'D:/isolated/page-audit/custom');
+    assert.equal(await js('document.querySelector("#workRootPath").value'), 'D:/isolated/page-audit/custom');
     await js('SoduWorkI18n.setLocale("en-US");void 0;'); await delay(50);
     await js('SoduWorkI18n.setLocale("zh-CN");void 0;');
   });

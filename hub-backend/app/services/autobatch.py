@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from .. import models
 from ..config import get_settings
-from . import ai_prompts
+from . import ai_exec, ai_prompts, repository_catalog, task_requirements
 
 log = logging.getLogger("uvicorn.error")
 
 _MAX_PER_BATCH = 20
 _KINDS_DISPATCHED = ("ai.dispatched", "multica.dispatched")
+_REPO_BUSY_REASON = "这个工程上还有没干完的批次（同工程不许并行）"
 
 
 def _cfg() -> tuple[bool, int, int]:
@@ -25,72 +28,58 @@ def _cfg() -> tuple[bool, int, int]:
 
 
 async def pick_assignee(session: AsyncSession, client_id: str = "") -> tuple[dict | None, str]:
-    """Behavior and constraints for this operation."""
+    """Choose an online Agent on the source account's current device."""
     import asyncio as _aio
 
     from . import ai_exec
-    ctx = await ai_exec.load(session, force=True)
-    rows = await _aio.to_thread(ai_exec.list_assignees_sync, ctx)
-    agents = (rows or {}).get("agents") or []
+    ctx = ai_exec.with_client_runner_scope(await ai_exec.load(session, force=True), client_id)
     want = str(getattr(get_settings(), "autobatch_assignee", "") or "").strip()
     if want:
-        hit = (await _aio.to_thread(ai_exec.resolve_kind, ctx, want, client_id)
-               if want.startswith("local:") else
-               next((a for a in agents if a.get("id") == want), None))
+        hit = await _aio.to_thread(ai_exec.resolve_requested_sync, ctx, want, "agent", client_id)
         if hit is None:
-            return None, f"配置里指定的执行器 {want} 不在了"
+            return None, f"负责人的设备上找不到配置指定的执行器 {want}"
         return hit, "按配置指定"
-    locals_ = [a for a in agents
-               if str(a.get("id") or "").startswith("local:") and a.get("online")]
-    if not locals_:
-        return None, "这台机器上没有可用的本机执行器（自动派活的工作目录是本机路径，托管执行器不认）"
-    # Use local CLI ordering to select a type, then resolve_kind to select its machine.
-    resolved = []
-    for a in locals_:
-        hit = await _aio.to_thread(ai_exec.resolve_kind, ctx, a.get("id") or "", client_id)
-        if hit is not None:
-            resolved.append(hit)
-    if not resolved:
-        return None, "没有可用的执行器"
-    idle = next((a for a in resolved if not a.get("busy")), None)
-    chosen = idle or resolved[0]
-    where = ("归属人的桌宠" if chosen.get("remote") and chosen.get("clientId") == client_id else
-             "在线执行机" if chosen.get("remote") else "后端本机")
-    return chosen, ("优先使用" + where if idle else where + "正忙，仍按顺序派发")
+    roster = await _aio.to_thread(ai_exec.list_assignees_sync, ctx)
+    agents = [agent for agent in roster.get("agents", [])
+              if agent.get("online") and agent.get("clientId") == client_id]
+    if not agents:
+        return None, "负责人的设备上没有可用的在线 Agent"
+    idle = next((agent for agent in agents if not agent.get("busy")), None)
+    return idle or agents[0], "优先使用负责人的空闲 Agent" if idle else "负责人的 Agent 正忙，按顺序派发"
 
 
 async def _dispatched_ids(session: AsyncSession) -> set[str]:
     """Exclude previously AI-dispatched tasks, including historical multica.* events, and tasks
     already assigned to a batch.
     """
-    rows = (await session.execute(
-        select(models.TaskEvent.task_id).where(
-            models.TaskEvent.kind.in_((*_KINDS_DISPATCHED, "ai.batched"))))).scalars().all()
+    event = models.TaskEvent
+    failure = aliased(event)
+    released = select(failure.id).where(
+        failure.task_id == event.detail["batchId"].as_string(),
+        failure.kind == ai_exec.EV_DISPATCH_FAILED,
+        failure.detail["confirmedNotStarted"].as_boolean().is_(True),
+        failure.detail["attemptId"].as_string() == failure.task_id,
+    ).exists()
+    rows = (await session.scalars(select(event.task_id).where(
+        event.kind.in_(_KINDS_DISPATCHED) | ((event.kind == "ai.batched") & ~released)
+    ))).all()
     return set(rows)
 
 
 async def _busy_repos(session: AsyncSession) -> set[str]:
-    """Find repositories with unfinished automatic batches. Resolve each batch shell's repository
-    through its source-task milestones.
-    """
-    busy: set[str] = set()
-    batches = (await session.execute(
-        select(models.Task).where(models.Task.status.in_(("todo", "doing")),
-                                  models.Task.origin == "local"))).scalars().all()
-    if not batches:
-        return busy
-    bids = [b.id for b in batches]
-    ms = (await session.execute(
-        select(models.Milestone).where(models.Milestone.task_id.in_(bids)))).scalars().all()
-    src_ids = [m.src_task_id for m in ms if (m.src_task_id or "").strip()]
-    if not src_ids:
-        return busy
-    srcs = (await session.execute(
-        select(models.Task).where(models.Task.id.in_(src_ids)))).scalars().all()
-    for t in srcs:
-        rid = (getattr(t, "repo_id", "") or "").strip()
-        if rid:
-            busy.add(rid)
+    """Prefer an unfinished batch's execution repository, with a fallback for older batches."""
+    source = aliased(models.Task)
+    repositories = await session.execute(select(models.Task.repo_id, source.repo_id).select_from(models.Task)
+        .join(models.Milestone, models.Milestone.task_id == models.Task.id)
+        .outerjoin(source, source.id == models.Milestone.src_task_id)
+        .where(models.Task.status.in_(("todo", "doing")), models.Task.origin == "local",
+               models.Milestone.src_task_id != "")
+        .distinct())
+    busy = set()
+    for batch_repo, source_repo in repositories:
+        repo_id = (batch_repo or "").strip() or (source_repo or "").strip()
+        if repo_id:
+            busy.add(repo_id)
     return busy
 
 
@@ -102,14 +91,18 @@ async def group(session: AsyncSession) -> list[dict]:
     skip = await _dispatched_ids(session)
     busy = await _busy_repos(session)
     rows = (await session.execute(
-        select(models.Task).where(models.Task.status == "todo",
-                                  models.Task.integration_id.is_not(None),
-                                  models.Task.owner_client_id.is_not(None))
+        select(models.Task).join(models.Client, models.Client.id == models.Task.owner_client_id)
+        .where(models.Task.status == "todo", models.Task.integration_id.is_not(None),
+               models.Task.owner_user_id.is_not_distinct_from(models.Client.user_ref))
         .order_by(models.Task.created_at))).scalars().all()
     now = datetime.now(timezone.utc)
     buckets: dict[tuple[str, str], dict] = {}
     for t in rows:
         rid = (getattr(t, "repo_id", "") or "").strip()
+        try:
+            task_requirements.ensure_executable(t)
+        except ValueError:
+            continue
         if t.id in skip:
             continue
         if not rid:
@@ -146,7 +139,7 @@ async def group(session: AsyncSession) -> list[dict]:
             g["reason"] = (f"工程「{repo.name or repo.id}」既没绑交付流程插件、"
                            "也没配 AI 干活目录（ai_work_dir），不能自动派")
         elif g["repoId"] in busy:
-            g["reason"] = "这个工程上还有没干完的批次（同工程不许并行）"
+            g["reason"] = _REPO_BUSY_REASON
         elif n >= min_n:
             g["ready"], g["reason"] = True, f"攒够 {n} 条（阈值 {min_n}）"
         elif n >= 2 and g["oldestAgeMin"] >= wait_min:
@@ -194,18 +187,28 @@ async def _dispatch_flow(session: AsyncSession, g: dict, client, repo) -> dict:
     Preserve one source-task milestone per bug; task_status propagates completed batch state to
     members.
     """
+    from fastapi import HTTPException
+
     from .. import automation_models as am
     from ..realtime import hub
+    from . import batch_dispatch, workflow_runs
     from . import task_events as ev
-    from . import workflow_engine
 
     binding = await session.get(am.PluginBinding, g["flowBindingId"])
     if binding is None or not binding.enabled:
         return {**g, "dispatched": False, "error": "交付流程绑定不在了（可能刚被停用）"}
-    rows = [t for t in [await session.get(models.Task, x) for x in g["taskIds"]]
-            if t is not None and t.status == "todo"]
+    try:
+        rows = await batch_dispatch.lock_members(session, g["taskIds"], client)
+        await batch_dispatch.require_unassigned(session, g["taskIds"])
+        for task in rows:
+            task_requirements.ensure_executable(task)
+            if task.status != "todo" or task.repo_id != repo.id:
+                raise ValueError("源任务状态或工程已变更，这轮先不派")
+    except (ValueError, HTTPException) as error:
+        await session.rollback()
+        return {**g, "dispatched": False, "error": str(error)}
     if len(rows) < 2:
-        return {**g, "dispatched": False, "error": "源任务状态刚变了（不足两条待办），这轮先不派"}
+        return {**g, "dispatched": False, "error": "不足两条待办，这轮先不派"}
     # Include every source task's title and description, matching batch_dispatch.
     # Use plain-text emphasis because the detail panel does not render Markdown.
     parts = ["本批合并自测试平台推来的 %d 条 bug，请「一条一条修、每条单独提交」：" % len(rows)]
@@ -217,13 +220,13 @@ async def _dispatch_flow(session: AsyncSession, g: dict, client, repo) -> dict:
         if getattr(t, "external_url", None):
             parts.append("   原文：" + str(t.external_url))
     batch = models.Task(
-        owner_client_id=client.id, status="todo",
+        id=str(uuid.uuid4()),
+        owner_client_id=client.id, owner_user_id=client.user_ref, status="todo",
         title=f"合并修复 {len(rows)} 条 bug · {repo.name or '同一工程'}",
         note="\n".join(parts)[:8000])
     batch.project_id = repo.project_id
     batch.repo_id = repo.id
     session.add(batch)
-    await session.flush()
     for i, t in enumerate(rows):
         session.add(models.Milestone(task_id=batch.id, seq=i, title=t.title[:300],
                                      accept=(t.note or "").strip()[:2000], src_task_id=t.id))
@@ -236,9 +239,9 @@ async def _dispatch_flow(session: AsyncSession, g: dict, client, repo) -> dict:
                    "一条一条修、每条单独提交，提交信息里带上对应的 bug 序号或标题；"
                    "不要顺手重构或改动无关代码。")
     try:
-        run = await workflow_engine.start(session, batch, binding, {},
-                                          actor_id="autobatch",
-                                          instruction=instruction, repo_id=repo.id)
+        run = await workflow_runs.start_new_task(session, batch, binding, {},
+                                               actor_id="autobatch",
+                                               instruction=instruction, repo_id=repo.id)
     except ValueError as e:
         # Roll back the batch shell, milestones, and deduplication markers together if startup fails.
         await session.rollback()
@@ -269,60 +272,67 @@ async def run_once(session: AsyncSession, dry: bool | None = None) -> dict:
         if dry:
             done.append({**g, "dispatched": False, "dry": True})
             continue
-        client = await session.get(models.Client, g["ownerClientId"])
-        repo = await session.get(models.Repo, g["repoId"])
-        if client is None or repo is None:
-            done.append({**g, "dispatched": False, "error": "负责人或工程不在了"})
-            continue
-        # Use a bound delivery plugin when available; otherwise use direct batch dispatch.
-        if g.get("flowBindingId"):
-            done.append(await _dispatch_flow(session, g, client, repo))
-            continue
-        picked, why = await pick_assignee(session, str(g.get("ownerClientId") or ""))
-        if picked is None:
-            done.append({**g, "dispatched": False, "error": why})
-            continue
-        # Prefer the owner's configured workspace, falling back to repository ai_work_dir when absent.
-        from . import workdirs
-        work_dir, _why = workdirs.auto_dir(client, repo)
-        if not work_dir:
-            done.append({**g, "dispatched": False,
-                         "error": "没有可用的干活目录（负责人那台 SoduWork 没设工作目录，工程也没配）"})
-            continue
-        # Reuse the manual dispatch implementation for instructions, milestones, and events.
-        # Match api.tasks._repo_ctx fields: path, branch, and flow.
-        # An empty path would omit the execution directory from the instructions.
-        from ..api import tasks as tasks_api
-        body = {
-            "taskIds": g["taskIds"],
-            "title": f"合并处理 {len(g['taskIds'])} 条 bug · {repo.name or '同一工程'}",
-            "repo": {"path": work_dir, "name": repo.name, "kind": repo.kind,
-                     "gitUrl": repo.git_url, "branch": repo.default_branch,
-                     "note": repo.note, "flow": True,   # flow enables branch creation, implementation, verification, commit, and push.
-                     # Unattended mode overrides screenshot settings to disable GUI capture.
-                     # GUI capture can hang without an operator to recover it.
-                     "unattended": True},
-            # Include the explicit unattended-execution instructions.
-            # This prevents GUI steps from stalling until timeout.
-            "brief": ("这一批是测试平台推过来的 bug，按里程碑一条条修，"
-                      "每条单独提交，别把几条揉进一个提交里。\n"
-                      + ai_prompts.UNATTENDED),
-            # Select the executor explicitly.
-            # The selected machine must be able to use the supplied workspace path.
-            "assigneeId": picked.get("id"), "assigneeType": picked.get("type") or "agent",
-        }
         try:
-            r = await tasks_api.batch_dispatch(body=body, client=client, session=session)
-            done.append({**g, "dispatched": bool(r.get("ok")), "batchId": r.get("batchId", ""),
-                         "assignee": picked.get("name") or picked.get("id")})
-            log.info("自动合并派活：%s 条 → 批次 %s（派给 %s，%s）", len(g["taskIds"]),
-                     r.get("batchId", ""), picked.get("name"), why)
+            done.append(await _dispatch_ready_group(session, g))
         except Exception as e:  # noqa: BLE001 - A failed group must not prevent dispatching other groups.
-            await session.rollback()
             done.append({**g, "dispatched": False, "error": f"{type(e).__name__}: {e}"[:200]})
             log.warning("自动合并派活失败：%s", e)
+        finally:
+            # Dispatch commits its own admissions. Release locks on early returns
+            # and after post-commit reads before proceeding to another group.
+            await session.rollback()
     return {"enabled": enabled, "dry": dry, "min": min_n, "waitMin": wait_min,
             "groups": len(groups), "ready": len(ready), "results": done, "all": groups}
+
+
+async def _dispatch_ready_group(session: AsyncSession, g: dict) -> dict:
+    client = await session.get(models.Client, g["ownerClientId"])
+    # The preview is a snapshot. Serialize admissions and check the latest
+    # state before starting execution, including across concurrent sweeps.
+    repo = await repository_catalog.lock_deployment_repository(session, g["repoId"])
+    if client is None or repo is None:
+        return {**g, "dispatched": False, "error": "负责人或工程不在了"}
+    if repo.id in await _busy_repos(session):
+        return {**g, "dispatched": False, "error": _REPO_BUSY_REASON}
+    # Use a bound delivery plugin when available; otherwise use direct batch dispatch.
+    if g.get("flowBindingId"):
+        return await _dispatch_flow(session, g, client, repo)
+    picked, why = await pick_assignee(session, str(g.get("ownerClientId") or ""))
+    if picked is None:
+        return {**g, "dispatched": False, "error": why}
+    # Prefer the owner's configured workspace, falling back to repository ai_work_dir when absent.
+    from . import workdirs
+    work_dir, _why = workdirs.auto_dir(client, repo)
+    if not work_dir:
+        return {**g, "dispatched": False,
+                "error": "没有可用的干活目录（负责人那台 SoduWork 没设工作目录，工程也没配）"}
+    # Reuse the manual dispatch implementation for instructions, milestones, and events.
+    # Match api.tasks._repo_ctx fields: path, branch, and flow.
+    # An empty path would omit the execution directory from the instructions.
+    from ..api import tasks as tasks_api
+    body = {
+        "taskIds": g["taskIds"],
+        "title": f"合并处理 {len(g['taskIds'])} 条 bug · {repo.name or '同一工程'}",
+        "repo": {"id": repo.id, "path": work_dir, "name": repo.name, "kind": repo.kind,
+                 "gitUrl": repo.git_url, "branch": repo.default_branch,
+                 "note": repo.note, "flow": True,   # flow enables branch creation, implementation, verification, commit, and push.
+                 # Unattended mode overrides screenshot settings to disable GUI capture.
+                 # GUI capture can hang without an operator to recover it.
+                 "unattended": True},
+        # Include the explicit unattended-execution instructions.
+        # This prevents GUI steps from stalling until timeout.
+        "brief": ("这一批是测试平台推过来的 bug，按里程碑一条条修，"
+                  "每条单独提交，别把几条揉进一个提交里。\n"
+                  + ai_prompts.UNATTENDED),
+        # Select the executor explicitly.
+        # The selected machine must be able to use the supplied workspace path.
+        "assigneeId": picked.get("id"), "assigneeType": picked.get("type") or "agent",
+    }
+    result = await tasks_api.batch_dispatch(body=body, client=client, session=session)
+    log.info("自动合并派活：%s 条 → 批次 %s（派给 %s，%s）", len(g["taskIds"]),
+             result.get("batchId", ""), picked.get("name"), why)
+    return {**g, "dispatched": bool(result.get("ok")), "batchId": result.get("batchId", ""),
+            "assignee": picked.get("name") or picked.get("id")}
 
 
 async def tick_loop() -> None:

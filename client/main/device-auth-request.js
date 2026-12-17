@@ -8,7 +8,15 @@
  * that installation may now belong to a different account.
  */
 let identityRefresher = null;
+let requestAdmission = null;
+function setRequestAdmission(admit) { requestAdmission = typeof admit === 'function' ? admit : null; }
 function setIdentityRefresher(refresh) { identityRefresher = typeof refresh === 'function' ? refresh : null; }
+// The local login lifetime survives token renewal and aborts on logout, Hub
+// switch or account replacement. No server request is made for a grant.
+function grantLifetime(identity) {
+  try { return requestAdmission?.(identity)?.signal; }
+  catch { return AbortSignal.abort(); }
+}
 function accountId(identity) {
   // Provenance only: tokens here came from Hub through trusted main-process
   // code. Expired tokens still identify the account; Hub verifies signatures.
@@ -54,7 +62,9 @@ function authHeaders(identity, preferSecret = false) {
 function mergeHeaders(options, identity, preferSecret) {
   const current = (options && options.headers) || {};
   const merged = {};
-  if (current && typeof current.forEach === 'function') {
+  if (Array.isArray(current)) {
+    new Headers(current).forEach((value, key) => { merged[key] = value; });
+  } else if (current && typeof current.forEach === 'function') {
     current.forEach((value, key) => { merged[key] = value; });
   } else Object.assign(merged, current);
   // Do not leave an expired Authorization header beside the secret fallback.
@@ -67,13 +77,22 @@ function mergeHeaders(options, identity, preferSecret) {
 async function fetchWithDeviceAuthRetry(identity, url, options = {}, fetchImpl = global.fetch) {
   const context = require('./agent-runtime/process-context').current();
   if (context) return context.authFetch(identity, url, options);
+  const { noAuthReplay, ...fetchOptions } = options;
   const original = { ...identity };
-  const send = current => fetchImpl(url, {
-    ...options,
-    headers: mergeHeaders(options, current, false),
-  });
+  const send = async current => {
+    const admitted = requestAdmission?.(current);
+    const signal = admitted ? (options.signal ? AbortSignal.any([options.signal, admitted.signal]) : admitted.signal) : options.signal;
+    signal?.throwIfAborted();
+    const response = await fetchImpl(url, {
+      ...fetchOptions, signal,
+      headers: mergeHeaders(options, admitted?.identity || current, false),
+    });
+    if (signal?.aborted) await response.body?.cancel?.().catch(() => {});
+    signal?.throwIfAborted();
+    return response;
+  };
   let response = await send(original);
-  if (response && Number(response.status) === 401 && original.session) {
+  if (!noAuthReplay && response && Number(response.status) === 401 && original.session) {
     const refreshed = await refreshIdentity(original, options.signal);
     if (refreshed) {
       await response.body?.cancel?.().catch(() => {});
@@ -84,5 +103,5 @@ async function fetchWithDeviceAuthRetry(identity, url, options = {}, fetchImpl =
   return response;
 }
 
-module.exports = { authHeaders, fetchWithDeviceAuthRetry, setIdentityRefresher, accountId, accountScopeKey,
+module.exports = { authHeaders, fetchWithDeviceAuthRetry, setIdentityRefresher, setRequestAdmission, grantLifetime, accountId, accountScopeKey,
   refreshAccountIdentity: refreshIdentity };

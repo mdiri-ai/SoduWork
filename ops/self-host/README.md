@@ -72,6 +72,8 @@ python3 ops/self-host/deploy.py up --no-build
 
 `deployment.json` contains instance credentials and keys. Keep it private. Business data and files live in Docker named volumes prefixed by its `project` value. **The configuration directory alone is not a business-data backup.** Stopping preserves volumes; Docker Desktop resets, uninstallation, or manual volume deletion can destroy them.
 
+This launcher uses the instance's own PostgreSQL volume and settings from its private `deployment.json`. Docker client and proxy settings are still available to the Docker CLI. Environment variables and `.env` files from other deployments cannot select an additional database for this stack.
+
 ## Team access and execution
 
 Hub binds to loopback; PostgreSQL has no published host port. For team access, configure your own HTTPS reverse proxy to `127.0.0.1:18989`, supporting WebSockets and long-lived streaming. Set the public origin when first initializing:
@@ -83,6 +85,12 @@ python3 ops/self-host/deploy.py up --public-url https://work.example.com
 Replace the example domain with your own. For an existing instance, stop it, change `publicUrl` in its private `deployment.json`, then run `up --no-build`. Use an HTTPS origin without `/api`, credentials, or query parameters. The helper does not provision certificates, DNS, or firewall rules. Verify HTTPS login, uploads, WebSockets, and streaming after configuring the proxy.
 
 Connect the desktop to this Hub URL. Users supply model and connector authorization. Agents do not automatically execute in the management container: register a separate Runner for cloud execution; the client's Runner handles local execution. The management container runs as a non-root user without a Docker socket mount or automatic access to host SSH credentials.
+
+### Enable WeCom bot conversations
+
+With a public HTTPS origin configured, set `"imEnabled": true` in this instance's private `deployment.json` and run `python3 ops/self-host/deploy.py up --no-build` with the same data directory. This enables the Hub's remote conversation service and worker. For a Hub running directly from source, set `IM_ENABLED=true` in the Hub environment, configure `HUB_PUBLIC_URL` and `CONNECTOR_OAUTH_KEY`, and restart the Hub.
+
+In the desktop Connectors page, refresh **Remote conversations**, connect a **WeCom internal application**, and copy the callback URL to the application's message reception settings. Verify and enable the application, link a task and its execution computer, then send the one-time pairing command in the application's direct chat. Send a short task and check that its reply arrives in the same chat.
 
 ## Updates, backups, and rollback
 

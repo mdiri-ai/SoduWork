@@ -20,6 +20,58 @@ from app.services.model_errors import UpstreamError
 
 
 class PersonalModelQuotaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_provider_alias_survives_a_reorder_and_fails_closed_after_removal(self):
+        async def save(rows):
+            catalog = (await self.http.get("/api/v1/my-models", headers=self.headers)).json()
+            result = await self.http.put("/api/v1/my-models", headers=self.headers,
+                json={"expectedRevision": catalog["revision"], "models": rows})
+            self.assertEqual(result.status_code, 200, result.text)
+            return (await self.http.get("/api/v1/my-models", headers=self.headers)).json()
+
+        shared = {"providerId": "custom-local", "name": "local-model"}
+        catalog = await save([{**shared, "label": "First", "ctxWindow": 32768},
+                              {**shared, "label": "Second", "ctxWindow": 65536}])
+        first, second = [row for row in catalog["usable"] if row["providerId"] == "custom-local"]
+        self.assertNotEqual(first["selectionName"], second["selectionName"])
+        choice = second["selectionName"]
+        from app.api import agents
+        self.http._transport.app.include_router(agents.router)
+        machine = {"agents": [{"key": "pi"}], "execution": "runner", "env": {}}
+        with patch.object(agents, "_machines", new=AsyncMock(return_value=[machine])):
+            response = await self.http.get("/api/v1/agent-setup", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        setup = response.json()
+        choices = [row for row in setup["models"] if row["providerId"] == "custom-local"]
+        self.assertEqual({row["name"] for row in choices}, {first["selectionName"], choice})
+        self.assertTrue(all(row["modelName"] == "local-model" for row in choices))
+        setting = {"key": "pi", "providerId": "custom-local", "model": "local-model"}
+        ambiguous = await self.http.put("/api/v1/agent-setup/model", headers=self.headers, json=setting)
+        self.assertEqual(ambiguous.status_code, 422)
+        saved = await self.http.put("/api/v1/agent-setup/model", headers=self.headers, json={**setting, "model": choice})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        params = {"agent": "custom-acp", "model": choice, "provider": "custom-local"}
+        config = (await self.http.get("/api/v1/ai-proxy/config", headers=self.headers, params=params)).json()
+        self.assertEqual((config["model"], config["label"], config["selectionName"]),
+                         ("local-model", "Second", choice))
+        ticket = {"Authorization": "Bearer " + config["key"]}
+        body = {"model": "local-model", "messages": [{"role": "user", "content": "hello"}]}
+        from app.services import multimodal_proxy
+        response = SimpleNamespace(read=AsyncMock(return_value=b'{"choices":[]}'))
+        with patch.object(multimodal_proxy, "open_request", new=AsyncMock(return_value=response)) as send:
+            result = await self.http.post("/api/v1/ai-proxy/v1/chat/completions", headers=ticket, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(send.await_args.args[0]["contextWindow"], 65536)
+            self.assertEqual(send.await_args.args[0]["model"], "local-model")
+        rows = catalog["myModels"]
+        reordered = await save([dict(rows[1], label="Renamed"), rows[0]])
+        self.assertEqual(next(row["selectionName"] for row in reordered["usable"]
+                              if row["label"] == "Renamed"), choice)
+        await save([rows[0]])
+        self.assertFalse((await self.http.get("/api/v1/ai-proxy/config",
+                              headers=self.headers, params=params)).json()["ok"])
+        blocked = await self.http.post("/api/v1/ai-proxy/v1/chat/completions", headers=ticket, json=body)
+        self.assertEqual(blocked.status_code, 409, blocked.text)
+
     asyncTearDown = quota_fixture.TokenQuotaTests.asyncTearDown
     policy = quota_fixture.TokenQuotaTests.policy
     override = quota_fixture.TokenQuotaTests.override
@@ -45,6 +97,54 @@ class PersonalModelQuotaTests(unittest.IsolatedAsyncioTestCase):
     async def config(self, model="local-model", agent="pi"):
         return await self.http.get("/api/v1/ai-proxy/config", headers=self.headers,
                                    params={"model": model, "agent": agent})
+
+    async def test_agent_provider_persists_through_setup_and_proxy_forwarding(self):
+        from app.api import agents
+        from app.services import multimodal_proxy
+        self.http._transport.app.include_router(agents.router)
+        second_key = secrets.token_urlsafe(24)
+        async with self.sessions.begin() as session:
+            session.add(models.ModelProvider(id="second", name="Second", kind="openai-compat",
+                base_url="http://127.0.0.1:1/v1", api_key=second_key, enabled=True))
+            session.add(models.ModelDef(id="second:shared-model", provider_id="second", name="shared-model"))
+        choice = {"key": "pi", "model": "shared-model", "providerId": "second"}
+        saved = await self.http.put("/api/v1/agent-setup/model", headers=self.headers, json=choice)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        with patch.object(agents, "_machines", new=AsyncMock(return_value=[{"agents": [{"key": "pi"}], "execution": "runner", "env": {}}])):
+            setup = await self.http.get("/api/v1/agent-setup", headers=self.headers)
+        self.assertEqual(setup.status_code, 200, setup.text)
+        self.assertEqual(setup.json()["agents"][0]["modelProviderId"], "second")
+        self.assertEqual({row["providerId"] for row in setup.json()["models"] if row["name"] == "shared-model"},
+                         {"shared", "second"})
+        config = (await self.config("")).json()
+        self.assertEqual(config["providerKey"], "second")
+        for provider in ("shared", "second", "removed"):
+            admitted = await self.http.get("/api/v1/client-auth/authorize-ai", headers=self.headers,
+                params={"agent": "pi", "model": "shared-model", "provider": provider})
+            if provider == "removed":
+                self.assertEqual(admitted.status_code, 400)
+            else:
+                self.assertEqual(admitted.status_code, 200, admitted.text)
+                self.assertEqual(admitted.json()["providerId"], provider)
+        response = SimpleNamespace(read=AsyncMock(return_value=b'{"choices":[]}'))
+        with patch.object(multimodal_proxy, "open_request", new=AsyncMock(return_value=response)) as forward:
+            sent = await self.http.post("/api/v1/ai-proxy/v1/chat/completions",
+                headers={"Authorization": "Bearer " + config["key"]},
+                json={"model": "shared-model", "messages": []})
+            self.assertEqual(sent.status_code, 200, sent.text)
+            routed, _, payload, _ = forward.await_args.args
+            self.assertEqual((routed["provider"], payload["model"]), ("second", "shared-model"))
+            self.assertTrue(routed["key"] == second_key)
+        async with self.sessions.begin() as session:
+            (await session.get(models.ModelProvider, "second")).enabled = False
+        for params in ({"agent": "pi"}, {"agent": "pi", "ignore_preference": "1"}):
+            unavailable = (await self.http.get("/api/v1/ai-proxy/config",
+                headers=self.headers, params=params)).json()
+            self.assertFalse(unavailable["ok"])
+            self.assertTrue(unavailable["providerPinned"])
+        cleared = await self.http.put("/api/v1/agent-setup/model", headers=self.headers, json={"key": "pi", "model": ""})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual((await self.config("shared-model")).json()["providerKey"], "shared")
 
     async def receipt(self, count, *, key="mixed", token="", provider="shared", model="shared-model", **fields):
         return await self.http.post("/api/v1/usage/events", headers=self.headers, json={

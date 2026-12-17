@@ -11,7 +11,7 @@ SetFont "Segoe UI" 9
   !define SODUWORK_EXECUTABLE_NAME "SoduWork.exe"
 !endif
 Name "SoduWork"
-Caption "SoduWork 正在更新"
+Caption "SoduWork"
 OutFile "${SODUWORK_LAUNCHER_OUT}"
 Icon "${SODUWORK_ICON}"
 !include "LogicLib.nsh"
@@ -33,6 +33,7 @@ Var updateRoot
 Var updatePhase
 Var updateBusy
 Var updateMutex
+!include "install-context.nsh"
 !include "launcher-progress.nsh"
 Function CheckUpdateLock
   StrCpy $updateBusy 0
@@ -87,6 +88,8 @@ Function .onInit
   ; updateRoot is final here; both the observer window and the failure
   ; message box below pick their strings from this single decision.
   Call ReadUpdateLocale
+  StrCpy $installContextRoot "$updateRoot"
+  Call ReadInstallContext
 FunctionEnd
 Section
   StrCpy $count 0
@@ -103,11 +106,17 @@ Section
     ${EndIf}
   Call LaunchPayload
 SectionEnd
+Function ClearRecoverySelection
+  ; Never inherit another launcher's recovery selection.
+  System::Call 'kernel32::SetEnvironmentVariableW(w "SODUWORK_LAUNCHER_RECOVERY_PAYLOAD", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "SODUWORK_LAUNCHER_FAILED_ACTIVE", p 0)'
+FunctionEnd
 Function LaunchPayload
   ${If} $arguments == "--soduwork-update-wait"
     SetErrorLevel 0
     Quit
   ${EndIf}
+  Call ClearRecoverySelection
   StrCpy $pointer ".soduwork-active"
   readPointer:
   StrCpy $target ""
@@ -132,11 +141,17 @@ Function LaunchPayload
   ${AndIf} ${FileExists} "$EXEDIR\.soduwork-versions\$target\.soduwork-release"
   ${AndIf} ${FileExists} "$EXEDIR\.soduwork-versions\$target\$exeName"
     SetOutPath "$EXEDIR\.soduwork-versions\$target"
+    ${If} $pointer == ".soduwork-previous"
+      System::Call 'kernel32::SetEnvironmentVariableW(w "SODUWORK_LAUNCHER_RECOVERY_PAYLOAD", w "$EXEDIR\.soduwork-versions\$target\$exeName")'
+    ${EndIf}
     ClearErrors
     Exec '"$EXEDIR\.soduwork-versions\$target\$exeName" $arguments'
     ${IfNot} ${Errors}
       SetErrorLevel 0
       Quit
+    ${EndIf}
+    ${If} $pointer == ".soduwork-active"
+      System::Call 'kernel32::SetEnvironmentVariableW(w "SODUWORK_LAUNCHER_FAILED_ACTIVE", w "$EXEDIR\.soduwork-versions\$target\$exeName")'
     ${EndIf}
   ${EndIf}
   !if "${SODUWORK_EXECUTABLE_NAME}" == "SoduWork.exe"
@@ -147,6 +162,7 @@ Function LaunchPayload
   ; Interrupted first migration: original binary/resources have not been deleted.
   ${If} ${FileExists} "$EXEDIR\SoduWork.previous.exe"
     SetOutPath "$EXEDIR"
+    Call ClearRecoverySelection
     ClearErrors
     Exec '"$EXEDIR\SoduWork.previous.exe" $arguments'
     ${IfNot} ${Errors}

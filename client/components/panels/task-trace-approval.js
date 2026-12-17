@@ -52,10 +52,11 @@
   // Show review entry points from actual pending work and creator fallback, regardless of the execution device.
   function canAcceptTask(task, context) {
     const R = global.Requirements;
-    if (!task || !R || R.stage(task) !== 'reviewing' || task.reviewedAt || task.canViewExecution === false) return false;
+    if (!task || !R || R.stage(task) !== 'reviewing' || task.reviewedAt) return false;
     const creator = R.canReview(task) ||
       (Boolean(global.__teamCap?.meId) && String(task.createdBy || '') === String(global.__teamCap.meId));
     const item = R.approval(task, context);
+    if (task.canViewExecution === false && !(task.canReview === true && item)) return false;
     if (item) return item.action === 'review' && creator &&
       (!item.status || item.status === 'pending') && !item.myDecision;
     return task.status === 'done' && creator && !R.waitingOn(task, context).length;
@@ -97,19 +98,25 @@
     // Serialize changed choices for an approval without opening conversations concurrently.
     // Only identical mode, note and file choices share a completed or pending request.
     const epoch = acceptanceEpoch, key = [id, approvalId, epoch].join(':');
-    const signature = JSON.stringify([mode, acceptanceInstruction, [...acceptanceAttachmentIds].sort()]);
+    const signature = JSON.stringify([mode, acceptanceInstruction, [...acceptanceAttachmentIds].sort(), opts.expectedArtifactVersionId]);
     const inFlight = acceptanceOpens.get(key);
-    if (inFlight?.signature === signature) return inFlight.promise;
+    const stale = inFlight?.isCurrent && !inFlight.isCurrent();
+    if (!stale && inFlight?.signature === signature) return inFlight.promise;
     const recent = recentAcceptanceOpens.get(key);
-    if (!inFlight && recent?.signature === signature && recent.expiresAt > Date.now()) return recent.promise;
+    // A sidebar reopen may have dropped the previous composer's review binding.
+    if (!opts.reopenDraft && !inFlight && recent?.signature === signature && recent.expiresAt > Date.now()) return recent.promise;
     if (recent) recentAcceptanceOpens.delete(key);
     const open = async () => {
-      const assertCurrent = () => { if (epoch !== acceptanceEpoch) throw new Error('账号或服务已变化，请重新打开需求后重试'); };
+      const assertCurrent = (beforeNavigation = true) => {
+        if (epoch !== acceptanceEpoch || (beforeNavigation && opts.isCurrent && !opts.isCurrent()))
+          throw new Error('账号或服务已变化，请重新打开需求后重试');
+      };
       assertCurrent();
       if (!id || typeof global.openTaskConversation !== 'function') throw new Error('验收会话暂时无法打开，请重试');
       const latest = global.SoduWorkAPI?.getTask ? await global.SoduWorkAPI.getTask(id) : task;
       assertCurrent();
-      if (global.Requirements && (!latest || global.Requirements.stage(latest) !== 'reviewing' || latest.reviewedAt || latest.canViewExecution === false))
+      if (global.Requirements && (!latest || global.Requirements.stage(latest) !== 'reviewing' || latest.reviewedAt ||
+          (latest.canViewExecution === false && !(latest.canReview === true && approvalId))))
         throw new Error('需求状态或验收权限已变化，请刷新后重试');
       let context = null;
       if (typeof global.SoduWorkAPI?.getAcceptanceContext === 'function') {
@@ -117,6 +124,10 @@
         assertCurrent();
       }
       if (mode === 'auto') {
+        if (latest?.canReview === false || context?.canDecide === false ||
+            (approvalId && context?.approvalId && context.approvalId !== approvalId) ||
+            (opts.expectedArtifactVersionId && opts.expectedArtifactVersionId !== context?.artifactVersionId))
+          throw new Error('需求状态或验收权限已变化，请刷新后重试');
         const translated = message => global.SoduWorkI18n?.translateText?.(message) || message;
         if (typeof global.SoduWorkAPI?.getAcceptanceContext !== 'function')
           throw new Error(translated('暂时无法读取验收条件，请刷新后重试'));
@@ -135,17 +146,19 @@
       assertCurrent();
       if (global.Requirements?.canReview && !global.Requirements.canReview(latest) &&
           String(latest?.createdBy || '') !== String(capability?.meId || ''))
-        throw new Error('只有需求创建人可以验收交付成果');
+        throw new Error('当前验收已处理或不由你确认，请刷新后重试');
       let assignment = null;
       if (approvalId && global.SoduWorkAPI?.approvalDetail) {
         const response = await global.SoduWorkAPI.approvalDetail(approvalId), item = response?.item;
         assertCurrent();
-        if (!item || item.action !== 'review' || item.status !== 'pending' || !item.assignment || item.myDecision)
+        if (!item || item.action !== 'review' || item.status !== 'pending' || !item.assignment || item.myDecision ||
+            (item.id && item.id !== approvalId) || (item.taskId && item.taskId !== id) ||
+            (mode === 'auto' && item.artifactVersionId && item.artifactVersionId !== context.artifactVersionId))
           throw new Error('当前验收已处理或不由你确认，请刷新后重试');
         assignment = item.assignment;
       }
       const direct = !approvalId;
-      const samePerson = sameExecutorReviewer(latest, assignment, direct, capability);
+      const samePerson = latest.canViewExecution !== false && sameExecutorReviewer(latest, assignment, direct, capability);
       const preferred = samePerson && global.TaskConversationNavigation?.preferredConversation
         ? await global.TaskConversationNavigation.preferredConversation(latest) : '';
       assertCurrent();
@@ -164,23 +177,35 @@
         acceptanceSession: !reuseExecutionSession,
         ...(reuseExecutionSession ? {chatId: originalId, reuseExecutionSession: true, acceptanceExecutionSession: true} : {}),
         acceptanceMode: mode, approvalId,
+        // Both modes must identify the same frozen delivery when switching an unsent draft.
+        ...(context?.artifactVersionId ? {acceptanceArtifactVersionId: context.artifactVersionId} : {}),
         acceptanceInstruction,
         ...(context?.requirementTimeline ? {requirementTimeline:context.requirementTimeline} : {}),
         ...(acceptanceAttachmentIds.length ? {acceptanceAttachmentIds} : {}),
-      });
+      }, opts.isCurrent);
       if (!opened) throw new Error('验收会话未能打开，需求仍保留在待验收，可重试');
-      assertCurrent();
+      assertCurrent(false);
+      const session = global.NativeChat?.sessionInfo?.();
+      const reviewId = String(opts.approvalId || '') || 'direct:' + id;
+      if (mode === 'auto' && session?.acceptanceSession === true && String(session.acceptanceTaskId || '') === id &&
+          (String(session.acceptanceApprovalId || '') || 'direct:' + id) === reviewId) {
+        // Navigation can reset the source renderer. Persist the opened-review receipt
+        // against the confirmed target and frozen version before calling its old UI.
+        global.ChatAcceptanceResults?.rememberHandoff?.({ sessionId: session.sessionId, taskId: id,
+          approvalId: reviewId,
+          artifactVersionId: context?.artifactVersionId, mode });
+      }
       await opts.onOpened?.(opts.approvalId || '', mode);
-      assertCurrent();
+      assertCurrent(false);
       return true;
     };
-    const run = inFlight ? inFlight.promise.catch(() => {}).then(open) : open();
+    const run = inFlight && !stale ? inFlight.promise.catch(() => {}).then(open) : open();
     const tracked = run.then((result) => {
-      if (epoch === acceptanceEpoch)
+      if (epoch === acceptanceEpoch && acceptanceOpens.get(key) === pending)
         recentAcceptanceOpens.set(key, {signature, promise: tracked, expiresAt: Date.now() + ACCEPTANCE_OPEN_DEDUPE_MS});
       return result;
     }, (error) => { throw error; });
-    const pending = {signature, promise: tracked};
+    const pending = {signature, promise: tracked, isCurrent: opts.isCurrent};
     acceptanceOpens.set(key, pending);
     tracked.then(() => {
       if (acceptanceOpens.get(key) === pending) acceptanceOpens.delete(key);
@@ -201,6 +226,7 @@
     if (typeof global.petSay === 'function') global.petSay(message);
   }
   function humanError(error, fallback) {
+    if (error?.code === 'hub.input.release_environment') return error.message;
     return typeof global._humanErr === 'function'
       ? global._humanErr(error, fallback) : fallback;
   }
@@ -324,7 +350,7 @@
         ['manual', 'auto'].map(value => '<label><input type="radio" name="tfd-acceptance-' + esc(requestId(item)) + '" data-tfd-acceptance-mode value="' + value + '"' +
           (mode === value ? ' checked' : '') + (manualOnly && value === 'auto' ? ' disabled' : '') + '><span>' + (value === 'manual' ? '手动验收' : '自动验收') + '</span></label>').join('') +
         '</div><p data-tfd-mode-manual>在新会话中核对本次固定版本与证据，不重新执行原需求；分析完成后回到此卡提交确认或退回。</p>' +
-        '<p data-tfd-mode-auto>打开独立验收会话，由 SoduWork 核对本次固定版本。只有完整报告且每项标准可证实才会自动提交；失败或未通过保留待验收并附逐项证据。原交付物不重新执行或修改，启动失败可重试。</p></fieldset>' : '') +
+        '<p data-tfd-mode-auto>打开验收会话并填入草稿。核对验收要求后，点击「发送」开始验收。固定版本的每项标准均可证实且报告完整时才会自动提交。失败或未通过时保留待验收状态与逐项证据。原交付物不重新执行或修改。</p></fieldset>' : '') +
       (verify ? '<label class="tfd-inline-verify"' + (review && taskId ? ' data-tfd-mode-manual' : '') + '><input type="checkbox" data-tfd-approval-verify><span>我已核对本次版本、证据与环境范围</span></label>' : '') +
       (review ? noteField : '') +
       '<details class="tfd-inline-approval-form"' + (review && taskId ? ' data-tfd-mode-manual' : '') + (review && taskId && mode === 'manual' ? ' open' : '') + ' data-tfd-open="inline-approval-form"><summary>说明与审批依据<svg viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></svg></summary>' +
@@ -337,7 +363,7 @@
       '<p class="tfd-inline-error" data-tfd-approval-error role="alert" hidden></p>' +
       '<div class="tfd-inline-actions"><small class="tfd-inline-hint">' + (direct ? '由需求创建人确认' : '仅指定审批人可处理') + '</small>' +
       (review && taskId ? '<button type="button" class="tfd-inline-secondary" data-tfd-mode-manual data-tfd-acceptance-session="1">在会话中分析</button>' +
-        '<button type="button" class="primary" data-tfd-mode-auto data-tfd-acceptance-session="auto">开始自动验收</button>' : '') +
+        '<button type="button" class="primary" data-tfd-mode-auto data-tfd-acceptance-session="auto">打开自动验收草稿</button>' : '') +
       '<button type="button" class="danger"' + (review && taskId ? ' data-tfd-mode-manual' : '') + ' data-tfd-approval-action="reject">退回修改</button>' +
       '<button type="button" class="primary"' + (review && taskId ? ' data-tfd-mode-manual' : '') + ' data-tfd-approval-action="approve"' + ((verify || notice) ? ' disabled' : '') + '>' +
       (blocking ? '批准' + (required > 1 ? '（我的意见）' : '并继续') : '确认验收') + '</button></div></div></section>';
@@ -531,7 +557,8 @@
         : await global.SoduWorkAPI.decideApproval(id, decision, text, undefined, reworkAttachmentIds);
       if (!result || result.ok === false) throw new Error('审批未被接受');
       block.dataset.approvalSubmitted = 'true';
-      dismissAcceptanceCard(block, state, { decision, note: text, status: result.request?.status || '' });
+      dismissAcceptanceCard(block, state, { decision, note: text, status: result.request?.status || '',
+        ...(direct && decision === 'reject' ? { reworkRequestId: result.task?.workRouting?.reworkPending?.requestId } : {}) });
       const request = result.request || {};
       const blocking = block.getAttribute('data-tfd-blocking') !== 'false';
       const rework = (result || {}).rework || {};
@@ -574,6 +601,8 @@
         acceptanceMode: button.getAttribute('data-tfd-acceptance-session') === 'auto' ? 'auto' : 'manual',
         acceptanceInstruction: String(block.querySelector('[data-tfd-approval-note]')?.value || '').trim(),
         approvalId: id, onOpened: state?.opts?.onAcceptanceOpened,
+        isCurrent: state?.opts?.isCurrent,
+        expectedArtifactVersionId: state?.trace?.approvals?.find(row => row.id === id)?.artifactVersionId,
       });
       dismissAcceptanceCard(block, state, {
         decision: button.getAttribute('data-tfd-acceptance-session') === 'auto' ? 'auto' : 'manual',
@@ -585,6 +614,15 @@
       submitting.delete(id); block.removeAttribute('aria-busy');
       if (button.isConnected) button.disabled = false;
       syncActions(block, state);
+      // Navigation can replace the card while its submission lock is held.
+      // Re-evaluate the replacement against its own current permission state.
+      if (!block.isConnected) {
+        for (const next of document.querySelectorAll?.('[data-tfd-approval-id]') || []) {
+          if (next.getAttribute('data-tfd-approval-id') !== id) continue;
+          const active = boundStates.get(cardRoots.get(next));
+          if (active) syncActions(next, active);
+        }
+      }
     }
   }
 

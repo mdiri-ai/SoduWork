@@ -18,6 +18,9 @@ let _connectionState = 'stopped';
 let _lastConfig = '';
 let _processCredential = '';
 let _identityOf = null;
+let _sessionOf = null;
+let _localOwnerOf = null;
+let _canConnect = () => true;
 const _ownedRunners = new Map();
 const _runnerStops = new Set();
 const LOCAL_RPC_PREFIX = '@@SODUWORK_LOCAL_RPC@@';
@@ -32,7 +35,6 @@ const CONNECTION_ERRORS = Object.freeze({
 });
 const _rpcPending = new Map();
 let _rpcSeq = 0;
-let _stdoutRest = '';
 const CAPABILITY_KEYS = new Set(['browser', 'computer']);
 const CAPABILITY_GRANT_VERSION = 2;
 const DEFAULT_CAPABILITY_GRANTS = Object.freeze(['browser']);
@@ -56,6 +58,7 @@ const RUNNER_INSTANCE_ENV_DENY = Object.freeze([
   'SODUWORK_HUB', 'SODUWORK_CLIENT_ID', 'SODUWORK_DATA_ROOT', 'SODUWORK_WORK_ROOT',
   'SODUWORK_RUNNER_ID', 'SODUWORK_RUNNER_KEY', 'SODUWORK_RUNNER_TOKEN', 'SODUWORK_DEVICE_SECRET',
   'SODUWORK_RUNNER_TAGS', 'SODUWORK_RUNNER_MAX_CONCURRENT', 'SODUWORK_HUB_HTTP_BASE',
+  'SODUWORK_DESKTOP_SKILL_CACHE',
 ]);
 
 function _bundledPi(app, resourceRoot = process.resourcesPath) {
@@ -95,15 +98,17 @@ function _skillRoots(app, resourceRoot = process.resourcesPath) {
 }
 
 function _runnerEnv(base, deviceSecret, app, resourceRoot) {
-  const env = { ...(base || {}) };
+  const env = require('./source-windows-profile.cjs').childEnvironment(app, base, { ...(base || {}) });
   const denied = new Set([...RUNNER_ENV_DENY, ...RUNNER_INSTANCE_ENV_DENY]);
   Object.keys(env).forEach(key => { if (denied.has(key.toUpperCase())) delete env[key]; });
+  require('./runner-museapp-environment.cjs').applyToRunner(env);
   env.SODUWORK_DEVICE_SECRET = String(deviceSecret || '');
   /*
    * Expose the local personal-plugin store for read-only current-version resolution by
    * scheduled Runner tasks; plugin content stays local.
    */
   try {
+    env.SODUWORK_DESKTOP_SKILL_CACHE = path.join(app.getPath('userData'), 'skill-cache');
     env.SODUWORK_PERSONAL_PLUGINS = path.join(app.getPath('userData'), 'personal-plugins.json');
   } catch (_) { /* Treat test app objects without getPath as having no personal-plugin store. */ }
   const bundled = _bundledPi(app, resourceRoot);
@@ -231,10 +236,28 @@ function _clean(raw, dataRoot = '', secureIdentity = null) {
     dataRoot: String(dataRoot || x.dataRoot || '').trim() };
 }
 
+function desktopAccountScope(app, id) {
+  const owner = id && _localOwnerOf?.(app);
+  if (!/^[a-f0-9]{32}$/.test(owner || '')) return '';
+  return crypto.createHash('sha256').update(JSON.stringify([new URL(id.hub).origin, owner])).digest('hex');
+}
+
 function _stored(cfg) {
   return { hub: cfg.hub, clientId: cfg.clientId, workRoot: cfg.workRoot,
     tags: cfg.tags, capabilityGrantVersion: CAPABILITY_GRANT_VERSION,
     capabilityGrants: cfg.capabilityGrants, dataRoot: cfg.dataRoot };
+}
+
+function _activationConfirmed(app, saved, id) {
+  if (!_canConnect(app, id.hub, id.clientId)) return false;
+  // Old configurations could be written before first login. Once Hub has issued
+  // a session for this device, it can also start offline on later desktop boots.
+  return (saved.activationConfirmed === true && saved.hub === id.hub && saved.clientId === id.clientId)
+    || !!_sessionOf(app, id.hub, id.clientId);
+}
+
+function _encodeConfig(cfg) {
+  return JSON.stringify({ ..._stored(cfg), activationConfirmed: true });
 }
 
 function _credentialFingerprint(cfg) {
@@ -295,9 +318,10 @@ function _readConfig(app) {
     const raw = JSON.parse(encodedFile);
     const migrated = _migrateRaw(raw);
     const id = _identityOf ? _identityOf(app, raw.hub, raw.clientId) : null;
+    if (id && !_activationConfirmed(app, raw, id)) return null;
     const clean = _clean(migrated, path.join(_dir(app), 'data'), id);
     _prepareWorkRoot(clean.workRoot);
-    const encoded = JSON.stringify(_stored(clean));
+    const encoded = _encodeConfig(clean);
     /*
      * Persist configuration migrations before spawning Runner. Updating only memory can let it
      * register stale settings while later comparisons incorrectly suppress restart.
@@ -311,7 +335,7 @@ function _readConfig(app) {
 }
 
 function _rejectRpc(message = 'Runner stopped') {
-  const error = message instanceof Error ? message : new Error(String(message || 'Runner stopped'));
+  const error = message instanceof Error ? message : Object.assign(new Error(String(message)), { code: 'RUNNER_PROCESS_EXITED' });
   for (const pending of _rpcPending.values()) {
     clearTimeout(pending.timer);
     pending.reject(error);
@@ -322,10 +346,7 @@ function _rejectRpc(message = 'Runner stopped') {
 let _mobileCapabilities = null;
 function setMobileCapabilities(handler) { _mobileCapabilities = handler; }
 
-function _consumeRunnerOutput(chunk, logPath, child = _proc) {
-  _stdoutRest += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
-  const lines = _stdoutRest.split(/\r?\n/);
-  _stdoutRest = lines.pop() || '';
+function _consumeRunnerLines(lines, logPath, child) {
   const logLines = [];
   lines.forEach((line) => {
     if (line.startsWith(STATUS_PREFIX)) {
@@ -372,19 +393,48 @@ function _consumeRunnerOutput(chunk, logPath, child = _proc) {
   }
 }
 
-function rpc(op, payload = {}, timeoutMs = 30000) {
+const modelCapabilitiesByProcess = new WeakMap();
+async function rpc(op, payload = {}, timeoutMs = 30000) {
   const child = _proc;
   if (!child || child.killed || !child.stdin || !child.stdin.writable) {
     return Promise.reject(Object.assign(new Error(_lastError || 'Runner is not running'), {
       code: 'RUNNER_NOT_RUNNING',
     }));
   }
+  const vendor = payload.cfg?.agentModelSource === 'vendor', llm = payload?.cfg?.llm || payload?.llm;
+  if (vendor || llm) {
+    const key = payload.cfg?.local_cli || payload.key || payload.cli;
+    const spec = require('./agent-runtime/runtime-catalog').runtime(key);
+    if (vendor && (!spec?.vendorModels || llm))
+      return { ok: false, uncertain: false, error: '厂商模型请求包含无效的模型来源' };
+    if (vendor || spec?.managedProvider) {
+      let verified = modelCapabilitiesByProcess.get(child);
+      if (!verified) modelCapabilitiesByProcess.set(child, verified = new Map());
+      let capabilities = verified.get(key);
+      if (!capabilities) {
+        const probe = await rpc('runtime.detect', { key, accessControlOnly: true }, 15000);
+        capabilities = _proc === child && probe?.ok ? probe.data : null;
+      }
+      if (vendor && capabilities?.vendorModels !== true)
+        return { ok: false, uncertain: false, error: '此执行机尚未支持厂商模型，请更新并重启执行机后重试。' };
+      if (llm && capabilities?.managedProvider !== spec.managedProvider)
+        return { ok: false, uncertain: false, code: 'MANAGED_PROVIDER_UNAVAILABLE',
+          error: '此执行机尚未支持所选底座的企业模型，请更新或重启执行机后重试。' };
+      if (llm?.thinkingLevel && spec.managedReasoning?.length && !capabilities?.managedReasoning?.includes(llm.thinkingLevel))
+        return { ok: false, uncertain: false, error: '此执行机未声明支持所选思考强度，请更新执行机或重新选择。' };
+      verified.set(key, capabilities);
+    }
+  }
   const id = Date.now().toString(36) + '-' + (++_rpcSeq).toString(36);
   const message = { ...(payload && typeof payload === 'object' ? payload : {}), op: String(op || '') };
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       _rpcPending.delete(id);
-      reject(new Error('Runner request timed out'));
+      const error = new Error('Runner request timed out');
+      // A later absence check orders after this write only on the original pipe.
+      if (op === 'job.dispatch')
+        error.sameDispatchConnection = () => _proc === child && !child.killed && child.stdin?.writable === true;
+      reject(error);
     }, Math.max(1000, Number(timeoutMs) || 30000));
     _rpcPending.set(id, { resolve, reject, timer });
     const line = LOCAL_RPC_PREFIX + JSON.stringify({ id, message }) + '\n';
@@ -413,7 +463,6 @@ function _retire(child) {
 function _stop() {
   if (_restartTimer) { clearTimeout(_restartTimer); _restartTimer = null; }
   _rejectRpc('Runner stopped');
-  _stdoutRest = '';
   const p = _proc;
   _proc = null;
   _processCredential = '';
@@ -466,15 +515,22 @@ function _start(app) {
       _ownedRunners.set(child, require('./runner-process-lifecycle.cjs').supervise(child));
     }
     _connectionState = 'connecting';
-    if (child.stdout) child.stdout.on('data', (chunk) => {
-      if (_proc === child) _consumeRunnerOutput(chunk, logPath);
-    });
+    if (child.stdout) {
+      let remainder = '';
+      child.stdout.setEncoding('utf8').on('data', (text) => {
+        if (_proc !== child) return;
+        const lines = (remainder + text).split(/\r?\n/);
+        remainder = lines.pop();
+        _consumeRunnerLines(lines, logPath, child);
+      });
+    }
     if (child.stdin) child.stdin.on('error', (error) => {
       if (_proc === child) _rejectRpc(error);
     });
     // The same private pipe already owns local RPC. Pass one bounded startup
     // frame before any RPC; the Runner never reopens an Electron-written JSON.
     child.stdin.write('@@SODUWORK_RUNNER_CONFIG@@' + JSON.stringify({ ..._stored(cfg),
+      codexAccountScope: desktopAccountScope(app, _identityOf?.(app)),
       customAgents: require('./agent-runtime/custom-runtime-store.cjs').startupAgents(app) }) + '\n', 'utf8');
     child.once('error', (e) => {
       if (_proc !== child) return;
@@ -483,7 +539,6 @@ function _start(app) {
       _proc = null;
       _processCredential = '';
       _rejectRpc(e);
-      _stdoutRest = '';
       _schedule(app);
     });
     child.once('exit', (code) => {
@@ -496,7 +551,6 @@ function _start(app) {
       _connectionState = 'error';
       if (!_lastError) _lastError = '本机 Runner 已退出（' + String(code ?? '未知') + '），正在自动重启。';
       _rejectRpc('Runner exited');
-      _stdoutRest = '';
       _schedule(app);
     });
   } catch (e) {
@@ -529,12 +583,16 @@ function pauseForHubChange() {
 
 function _applyConfig(app, raw) {
   try {
-    const merged = _mergeRaw(_migrateRaw(_rawConfig(app)), raw);
+    const saved = _rawConfig(app);
+    const merged = _mergeRaw(_migrateRaw(saved), raw);
     const id = _identityOf
       ? _identityOf(app, merged && merged.hub, merged && merged.clientId) : null;
+    if (id && !_activationConfirmed(app, saved, id)) {
+      return { ok: false, running: false, error: '请先登录以激活本机 Runner。' };
+    }
     const cfg = _clean(merged, path.join(_dir(app), 'data'), id);
     _prepareWorkRoot(cfg.workRoot);
-    const encoded = JSON.stringify(_stored(cfg));
+    const encoded = _encodeConfig(cfg);
     _writeConfig(app, encoded);
     _wanted = true;
     if (encoded !== _lastConfig || (_proc && _processCredential !== _credentialFingerprint(cfg))) {
@@ -555,8 +613,16 @@ function _applyConfig(app, raw) {
   }
 }
 
-function install({ app, ipcMain, identityOf }) {
+function install({ app, ipcMain, identityOf, sessionOf, canConnect, localOwnerOf, onSessionIssued }) {
+  _localOwnerOf = localOwnerOf;
+  onSessionIssued?.(() => {
+    if (!_proc) return;
+    const scope = desktopAccountScope(app, _identityOf?.(app));
+    if (scope) void rpc('runtime.codexAccount.bind', { scope }).catch(() => {});
+  });
+  _canConnect = canConnect || (() => true);
   _identityOf = identityOf || null;
+  _sessionOf = sessionOf;
   ipcMain.handle('runner-configure', async (_event, raw) => _applyConfig(app, raw || {}));
   ipcMain.handle('runner-capability-set', async (event, rawKey, enabled) => {
     const key = String(rawKey || '').trim().toLowerCase();
@@ -619,7 +685,7 @@ function install({ app, ipcMain, identityOf }) {
   app.whenReady().then(() => {
     const cfg = _readConfig(app);
     if (cfg) {
-      _lastConfig = JSON.stringify(_stored(cfg));
+      _lastConfig = _encodeConfig(cfg);
       _wanted = true;
       _start(app);
     }

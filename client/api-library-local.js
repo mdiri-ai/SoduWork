@@ -114,7 +114,7 @@
         throw nativeFailure(error);
       }
       assertScope(requestScope);
-      if (action === 'exportFile' && result?.cancelled === true) return result;
+      if (action === 'exportFile' && (payload?.requestId || result?.cancelled === true)) return result;
       if (result?.ok === false) throw failure(result.code || 'LOCAL_LIBRARY_ERROR', result.message || result.reason || '本机资料库操作失败');
       if (['deleteItem', 'deleteItems', 'restoreItem', 'purgeItem', 'emptyTrash'].includes(action)) {
         global.dispatchEvent?.(new CustomEvent('soduwork-library-changed'));
@@ -296,6 +296,7 @@
       var requestScope = scope(); storage = storage || 'local'; checkFolder(folderId, storage);
       if (!isLocalStorage(storage)) return remote.uploadLibraryFile(file, folderId, requireRemote(storage), source);
       if (!file) throw new Error('请选择文件');
+      if (global.ConnectorSecretFile) await global.ConnectorSecretFile.assertUpload(file);
       if (Number(file.size) > BINARY_LIMIT) throw failure('LOCAL_LIBRARY_FILE_TOO_LARGE', '文件超过 64MB，暂时无法保存到本机资料库');
       var context = await localContext(requestScope);
       var encoded = await dependencies.blobToBase64(file);
@@ -318,6 +319,10 @@
     api.readLibraryBinary = async function (id) { return isLocal(id) ? localBinary(id, scope()) : remote.readLibraryBinary(id); };
     api.readLibraryContent = async function (id, options) {
       return isLocal(id) ? invoke('readContent', { id: id, preview: options?.preview === true }) : remote.readLibraryContent(id, options);
+    };
+    api.repairLocalLibraryFilename = async function (id, filename) {
+      if (!isLocal(id)) throw failure('LOCAL_LIBRARY_INVALID', '只能修复这台电脑上的资料文件名');
+      return invoke('repairFilename', { id: id, filename: filename });
     };
     api.updateLibraryItem = async function (id, body) {
       body = Object.assign({}, body);
@@ -470,10 +475,12 @@
         return invoke(method === 'openLibraryExternally' ? 'openExternal' : 'reveal', { id: id });
       };
     });
-    api.downloadLibraryItem = async function (id, filename, member) {
-      if (!isLocal(id)) return remote.downloadLibraryItem(id, filename, member);
+    api.downloadLibraryItem = async function (id, filename, member, options) {
+      if (!isLocal(id)) return remote.downloadLibraryItem(id, filename, member, options);
       if (member?.path) noArchive();
-      return invoke('exportFile', { id: id, filename: filename || '' });
+      var payload = { id: id, filename: filename || '' };
+      if (options?.requestId) payload.requestId = options.requestId;
+      return invoke('exportFile', payload);
     };
     api.copyLocalLibraryItemToRemote = async function (id, target) {
       var requestScope = scope(), destination = typeof target === 'string' ? { storage: target } : target || {};

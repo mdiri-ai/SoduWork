@@ -44,13 +44,36 @@ function fixture(t, adapterId = 'pi') {
     select: value => { selection = value; }, online: value => { online = value; } };
 }
 
+for (const [label, requested, selected, expected] of [
+  ['explicit dispatch', 'company', {providerId:'old'}, 'company'],
+  ['same-name archive', '', {providerId:'company'}, 'company'],
+  ['versioned resolution', '', {model:{quotaVersion:2,providerId:'company'}}, 'company'],
+  ['unversioned metadata', '', {model:{providerId:'legacy'}}, ''],
+  ['different name', '', {name:'unrelated',providerId:'old'}, ''],
+]) test('native task freezes the provider before loading task data: ' + label, async t => {
+  const f = fixture(t), model = 'shared-model';
+  f.select({name:model,...selected});
+  const preparing = prepare(f.identity, 'task', 'chat', 'turn', 'Work',
+    {source:'task-dispatch', model, modelProviderId:requested}, f.runtime);
+  f.select({name:model, providerId:'other'});
+  const input = await preparing;
+  const selection = require('../main/conversation/model-selection').create({
+    name:model, providerId:'other', model:{id:model},
+  });
+  const turn = selection.captureTurn({...input, taskId:'task'});
+  assert.equal(turn.modelName, model);
+  assert.equal(turn.modelProviderId, expected);
+  assert.equal(f.received.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.received), /company|other|device:private/);
+});
+
 test('native preparation freezes the verified local model and sends only a generic source through its full lifecycle', async t => {
   const f = fixture(t);
   const input = await prepare(f.identity, 'task', 'chat', 'turn', 'Implement the requirement', {}, f.runtime);
   assert.equal(input.modelName, f.ref);
   f.select({ name: 'hub-model', model: { id: 'hub-model' } });
   await input.beforeTurn(); await input.onStarted(); await input.afterTurn('completed');
-  assert.deepEqual(f.received.map(row => row.action), ['prepare', 'start', 'started', 'complete']);
+  assert.deepEqual(f.received.map(row => row.action), ['prepare', 'start', 'started', 'wait', 'complete']);
   assert.ok(f.received.every(row => row.modelSource === 'device' && row.agentId === 'local:pi'));
   assert.doesNotMatch(JSON.stringify(f.received), /local:model-|private-wire-model|8686|"usage"/);
   assert.equal(input.modelName, f.ref, 'changing the future selection cannot change this queued turn');
@@ -149,7 +172,7 @@ test('production recovery and queue application keep receipt ownership bound to 
       assert.deepEqual(authorized, target === 'managed' ? [admitted] : [initial],
         'production quota admission observes the frozen queue choice rather than the future picker');
       const receipts = f.received.filter(row => row.turnId !== 'first');
-      assert.deepEqual(receipts.map(row => row.action), ['prepare', 'start', 'complete']);
+      assert.deepEqual(receipts.map(row => row.action), ['prepare', 'start', 'wait', 'complete']);
       assert.ok(receipts.every(row => (row.modelSource === 'device') === applied.at(-1).localOnly));
       assert.doesNotMatch(JSON.stringify(receipts), /local:model-|private-wire-model/);
     });
@@ -184,7 +207,7 @@ test('device-owned start and terminal receipts survive offline recreation withou
   f.online(true); f.receipts.dispose();
   const restored = create(f.options); t.after(() => restored.dispose());
   await restored.flush();
-  assert.deepEqual(f.received.map(row => row.action), ['prepare', 'start', 'started', 'complete']);
+  assert.deepEqual(f.received.map(row => row.action), ['prepare', 'start', 'started', 'wait', 'complete']);
   assert.ok(f.received.every(row => row.modelSource === 'device'));
   assert.equal(fs.readdirSync(directory).filter(name => name.endsWith('.json')).length, 0);
 });

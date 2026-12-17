@@ -44,13 +44,40 @@ test('返修新会话提供基于上一轮交付的修复草稿并保留精确�
   const draft = window.ChatTaskController.reworkDraft({id: 't-1', title: '修复导出页', attachments: [
     {id:'old', filename:'报告.md', role:'output', sourceRef:'conversation:old', createdAt:'2026-10-17T10:00:00Z', evidenceMeta:{round:1, verification:{state:'passed'}}},
     {id:'new', filename:'报告.md', role:'output', sourceRef:'conversation:new', createdAt:'2026-10-18T10:00:00Z', evidenceMeta:{round:1, verification:{state:'passed'}}},
+    {id:'added-brief', filename:'additional-brief.md', role:'input', createdAt:'2026-10-19T10:00:00Z'},
   ]}, '补充空状态与边界处理');
   assert.match(draft, /修复导出页/);
   assert.match(draft, /补充空状态与边界处理/);
   assert.match(draft, /附件 ID: new/);
   assert.match(draft, /交付批次: conversation:new/);
   assert.doesNotMatch(draft, /附件 ID: old/);
+  assert.doesNotMatch(draft, /附件 ID: added-brief/);
   assert.match(draft, /禁止从头重做/);
+});
+
+test('rework draft keeps undated delivery selection after a later material upload', () => {
+  const window = {};
+  vm.runInNewContext(source, {window});
+  const draft = window.ChatTaskController.reworkDraft({attachments: [
+    {id:'old', filename:'old.md', role:'output', sourceRef:'old-batch', round:2},
+    {id:'current', filename:'current.md', role:'output', sourceRef:'new-batch', round:1},
+    {id:'added-brief', filename:'additional-brief.md', role:'input'},
+  ]});
+  assert.match(draft, /附件 ID: current/);
+  assert.doesNotMatch(draft, /附件 ID: old|附件 ID: added-brief/);
+});
+
+test('rework draft retains legacy attachments without delivery version metadata', () => {
+  const window = {};
+  vm.runInNewContext(source, {window});
+  const draft = window.ChatTaskController.reworkDraft({attachments: [
+    {id:'legacy-output', filename:'result.md', role:'output', createdAt:100},
+    {id:'brief', filename:'brief.md', role:'input', createdAt:200},
+    {id:'old-rework', filename:'old-rework.md', role:'rework_input', createdAt:300},
+  ]});
+  assert.match(draft, /附件 ID: legacy-output/);
+  assert.match(draft, /附件 ID: brief/);
+  assert.doesNotMatch(draft, /附件 ID: old-rework/);
 });
 
 test('同人验收借用原执行会话时仍以验收上下文发送，不升级普通会话存储', () => {
@@ -116,6 +143,53 @@ function executionReviewFixture(bind) {
       acceptanceExecutionSession: true, acceptanceMode: mode, approvalId: 'pending-review',...options }) };
 }
 
+test('a new version cannot inherit unsent review edits before or during native binding', async () => {
+  for (const phase of ['before', 'during']) {
+    const f = executionReviewFixture(async () => {
+      if (phase === 'during') savePrior();
+      return {ok:true};
+    });
+    const key = f.ctx._sessionId;
+    f.ctx._conversationDrafts = new Map();
+    f.ctx._draftOwnerScope = () => 'current-owner';
+    function savePrior() {
+      f.input.value = 'old edits';
+      f.ctx._conversationDrafts.set(key,{text:f.input.value,review:{owner:'current-owner',
+        taskId:f.task.id,approvalId:'pending-review',version:'v1'}});
+    }
+    if (phase === 'before') savePrior();
+    assert.equal(await f.open('auto',{acceptanceArtifactVersionId:'v2'}),false);
+    assert.equal(f.input.value,'old edits');
+    assert.match(f.ctx._taskOpenError,/清空输入框/);
+    assert.equal(f.ctx._taskOpenPending,false);
+    assert.equal(f.calls.length,phase === 'before' ? 0 : 1);
+  }
+});
+
+test('a cached previous review cannot clear the newly opened acceptance context', async () => {
+ const f=executionReviewFixture();
+ f.ctx._collabTasks.get(f.task.id).trace={approvals:[{id:'old-review',action:'review',status:'rejected'}]};
+ let finish;
+ f.window.SoduWorkAPI.taskTrace=()=>new Promise(resolve=>finish=resolve);
+ assert.equal(await f.open('auto'),true);
+ await new Promise(setImmediate);
+ assert.equal(f.ctx._sessionOptions.acceptanceExecutionSession,true);
+ assert.equal(f.ctx._sessionOptions.approvalId,'pending-review');
+ finish({approvals:[{id:'pending-review',action:'review',status:'pending'}]});
+ await new Promise(setImmediate);
+ assert.equal(f.ctx._sessionOptions.acceptanceMode,'auto');
+});
+
+test('scoped acceptance clears only when its own approval is terminal', () => {
+ const window={}; vm.runInNewContext(source,{window});
+ const resolved=window.ChatTaskController.acceptanceResolution;
+ for (const status of ['approved','rejected','cancelled','revoked']) {
+  assert.equal(resolved({}, {approvals:[{id:'old',action:'review',status}]}, 'current'),false);
+  assert.equal(resolved({}, {approvals:[{id:'current',action:'review',status}]}, 'current'),true);
+ }
+ assert.equal(resolved({}, {approvals:[{id:'current',action:'review',status:'pending',myDecision:{decision:'approve'}}]}, 'current'),false);
+});
+
 const timeline=()=>({schemaVersion:1,revision:'revision-a',executionContextIncluded:true,rows:[
   {id:'original',kind:'requirement',at:null,text:'Original request: blue background'},
   {id:'supplement',kind:'supplement',at:'2026-11-14T01:00:00Z',text:'Supplement: red background'},
@@ -149,6 +223,89 @@ test('a fresh timeline replaces only the unedited generated prefill for the same
   await f.open('auto',{requirementTimeline:fresh,acceptanceInstruction:'Fresh approval note'});
   assert.notEqual(f.input.value,before);assert.match(f.input.value,/Newest saved note/);assert.match(f.input.value,/Fresh approval note/);
   assert.equal(f.ctx._sessionOptions.acceptanceDraft,f.input.value);
+});
+
+test('a versioned switch keeps edits made before or during binding and updates only the manual instructions', async () => {
+  for (const edit of ['append', 'inside']) {
+    let finish, bindings = 0;
+    const f = executionReviewFixture(() => ++bindings === 2 ? new Promise(done => { finish = done; }) : {ok:true});
+    const options = {acceptanceArtifactVersionId:'v1', acceptanceInstruction:'Check the wording'};
+    assert.equal(await f.open('manual', options), true);
+    if (edit === 'append') f.input.value += '\n\nAlso verify the ending';
+    const opening = f.open('auto', options);
+    await new Promise(setImmediate);
+    if (edit === 'inside') f.input.value = f.input.value.replace('Review delivery', 'Review the ending');
+    finish({ok:true});
+    assert.equal(await opening, true);
+    assert.match(f.input.value, /^【自动验收】/);
+    assert.match(f.input.value, /自动验收约定/);
+    assert.doesNotMatch(f.input.value, /最终由我确认/);
+    assert.match(f.input.value, /the ending/);
+    assert.equal(f.input.value.split('Check the wording').length, 2);
+    const shown = f.input.value;
+    assert.equal(await f.open('auto', options), true);
+    assert.equal(f.input.value, shown);
+  }
+});
+
+test('switching a draft with an edited note leaves quoted review instructions intact', async () => {
+  const f = executionReviewFixture();
+  const quote = '请先分析并输出验收建议；本轮不改变需求状态，最终由我确认。';
+  f.task.note = 'Quote: ' + quote;
+  const options = {acceptanceArtifactVersionId:'v1', acceptanceInstruction:'Check length'};
+  await f.open('manual', options);
+  f.input.value = 'Keep my preface\n' + f.input.value.replace('Review delivery', 'Edited subject').replace('Check length', 'Check punctuation');
+  assert.equal(await f.open('auto', options), true);
+  assert.match(f.input.value, /^Keep my preface\n【自动验收】/);
+  assert.ok(f.input.value.includes('Quote: ' + quote));
+  assert.equal(f.input.value.split(quote).length, 2);
+  assert.match(f.input.value, /Edited subject/);
+  assert.match(f.input.value, /自动验收约定/);
+  assert.match(f.input.value, /Check punctuation/);
+  assert.doesNotMatch(f.input.value, /Check length|【验收分析】/);
+});
+
+test('a restored manual draft without its template cannot silently authorize automatic review', async () => {
+  for (const editIntro of [false, true]) {
+    const f = executionReviewFixture();
+    const options = {acceptanceArtifactVersionId:'v1'};
+    await f.open('manual', options);
+    const before = 'Preserved comment\n' + (editIntro ? f.input.value.replace('请核对', '请仔细核对') : f.input.value);
+    f.input.value = before;
+    f.ctx._sessionOptions = {adapterId:'pi'};
+    assert.equal(await f.open('auto', options), false);
+    assert.equal(f.input.value, before);
+    assert.equal(f.ctx._sessionOptions.acceptanceMode, undefined);
+    assert.match(f.ctx._taskOpenError, /清空输入框/);
+  }
+});
+
+test('changing the manual confirmation clause during binding cancels a pending mode switch', async () => {
+  let finish, bindings = 0;
+  const f = executionReviewFixture(() => ++bindings === 2 ? new Promise(done => { finish = done; }) : {ok:true});
+  const options = {acceptanceArtifactVersionId:'v1'};
+  await f.open('manual', options);
+  const opening = f.open('auto', options);
+  await new Promise(setImmediate);
+  const edited = f.input.value.replace('最终由我确认', 'I will confirm after checking the report');
+  f.input.value = edited;
+  finish({ok:true});
+  assert.equal(await opening, false);
+  assert.equal(f.ctx._sessionOptions.acceptanceMode, 'manual');
+  assert.equal(f.input.value, edited);
+});
+
+test('an unsent manual template must not become an automatic review for another delivery', async () => {
+  const f = executionReviewFixture();
+  assert.equal(await f.open('manual', {acceptanceArtifactVersionId:'v1'}), true);
+  const before = f.input.value;
+  assert.equal(await f.open('auto', {acceptanceArtifactVersionId:'v2'}), false);
+  assert.equal(f.ctx._sessionOptions.acceptanceMode, 'manual');
+  assert.equal(f.input.value, before);
+  assert.match(f.ctx._taskOpenError, /清空输入框/);
+  f.input.value = '';
+  assert.equal(await f.open('auto', {acceptanceArtifactVersionId:'v2'}), true);
+  assert.match(f.input.value, /^【自动验收】/);
 });
 
 test('reopening an edited review without a new card note preserves the baseline-note pair',async()=>{

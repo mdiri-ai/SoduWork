@@ -2,25 +2,30 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
+import errno
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
 from .local_environment import (ROOT, StartupError, check_dependencies, check_desktop_session, dependency_report,
-                                prepare, prepare_desktop, spawn_options, stop_child, wait_child)
+                                prepare, prepare_desktop, source_copy_targets, spawn_options, stop_child, wait_child)
+from .local_path_check import check_windows_source_paths
+from .windows_known_folders import isolated_paths
 
 
 STATE_VERSION = 1
@@ -51,13 +56,21 @@ def check_source_checkout(root: Path) -> None:
 
 def default_state() -> Path:
     if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        # os.environ.get() substitutes the default only for an absent variable: an empty
+        # value becomes Path('.') and a relative value stays relative. The launcher then
+        # resolves the default data directory beneath whatever directory it was started
+        # from, and its own safety guard rejects that with advice the user cannot act on.
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+        if not base.is_absolute():
+            base = Path.home() / "AppData/Local"
         current, previous = base / "SoduWork/source-service", base / "SoduWork/source-service"
     elif sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
         current, previous = base / "SoduWork/source-service", base / "SoduWork/source-service"
     else:
-        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        if not base.is_absolute():
+            base = Path.home() / ".local/share"
         current, previous = base / "soduwork/source-service", base / "soduwork/source-service"
     # Preserve existing source-service data in place; only fresh installs use the new name.
     return previous if not current.exists() and (previous / "local-service.json").is_file() else current
@@ -71,7 +84,6 @@ def secure_directory(state: Path) -> None:
         result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
                                 capture_output=True, check=True,
                                 **spawn_options())
-        import re
         match = re.search(rb"S-\d+(?:-\d+)+", result.stdout)
         if not match:
             raise StartupError("Could not determine your Windows account for private data permissions.")
@@ -106,6 +118,10 @@ def initialize(state: Path, username: str) -> dict:
     return config
 
 
+class DataDirectoryInUse(StartupError):
+    """Another source launcher holds the OS lock for this state directory."""
+
+
 @contextmanager
 def exclusive(state: Path):
     """OS-held lock is released on Ctrl+C, errors, or a killed launcher."""
@@ -119,16 +135,16 @@ def exclusive(state: Path):
                 handle.write(b"0")
                 handle.flush()
             handle.seek(0)
-            try:
+        try:
+            if os.name == "nt":
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise StartupError("This SoduWork data directory is already running. Use its existing window.") from exc
-        else:
-            import fcntl
-            try:
+            else:
+                import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise StartupError("This SoduWork data directory is already running. Use its existing window.") from exc
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                raise
+            raise DataDirectoryInUse("Another SoduWork launcher is using this data directory.") from exc
         locked = True
         yield
     finally:
@@ -150,8 +166,11 @@ def initialized(state: Path) -> bool:
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
             return bool(conn.execute("SELECT COUNT(*) FROM app_user").fetchone()[0])
-    except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc):
+    except sqlite3.DatabaseError as exc:
+        # OperationalError ("no such table") is a subclass of DatabaseError, so this
+        # also covers a damaged/non-SQLite file, which raises DatabaseError directly
+        # (for example "file is not a database") instead of an OperationalError.
+        if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc):
             return False
         raise StartupError("Cannot inspect the local database. See the data directory; no data was reset.") from exc
 
@@ -163,7 +182,7 @@ def password_for_start(state: Path, config: dict, stdin: bool) -> str:
     print(f"首次创建管理员 / Create the administrator account: {config['adminUser']}", flush=True)
     if stdin:
         password = sys.stdin.readline().rstrip("\r\n")
-    elif sys.stdin.isatty():
+    else:
         print("请设置并记住自己的密码；输入时不显示字符或星号，输入后按回车。\n"
               "Choose and remember your own password. Typing is hidden; press Enter when done.", flush=True)
         while True:
@@ -174,9 +193,6 @@ def password_for_start(state: Path, config: dict, stdin: bool) -> str:
             if password == getpass.getpass("再输一次 / Confirm password: "):
                 break
             print("两次密码不一致，请重试 / Passwords did not match; please try again.", flush=True)
-    else:
-        raise StartupError("Run from an interactive terminal to choose the administrator password. "
-                           "Automation may explicitly pass --password-stdin.")
     if not 12 <= len(password) <= 128 or password.isspace():
         raise StartupError("Choose an administrator password of 12-128 characters. No default password is provided.")
     return password
@@ -193,9 +209,13 @@ def assert_available(host: str, port: int) -> None:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind((host, port))
-        except OSError as exc:
-            raise StartupError(f"Port {port} is already in use. Existing services were left running. "
-                               "Choose another port with --port.") from exc
+        except (OSError, TypeError, UnicodeError) as exc:
+            # bind() can fail during hostname encoding before Winsock or POSIX returns an errno.
+            if getattr(exc, "errno", None) == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048:
+                raise StartupError(f"Port {port} is already in use. Existing services were left running. "
+                                   "Choose another port with --port.") from exc
+            raise StartupError(f"Cannot bind to {host}:{port}: {exc}. "
+                               "Check --host and your network configuration.") from exc
 
 
 def runtime_environment(state: Path, config: dict, password: str, host: str, port: int) -> dict:
@@ -269,16 +289,19 @@ def open_management_page(base: str) -> None:
 def serve(state: Path, config: dict, args) -> None:
     assert_available(args.host, args.port)
     initializing = not initialized(state)
-    password = password_for_start(state, config, args.password_stdin)
+    if initializing and not args.password_stdin and not sys.stdin.isatty():
+        raise StartupError("Run from an interactive terminal to choose the administrator password. "
+                           "Automation may explicitly pass --password-stdin.")
     log = state / "startup.log"
     python, backend = prepare(state, log)
     client = prepare_desktop(state, log) if args.desktop else None
+    password = password_for_start(state, config, args.password_stdin)
     env = runtime_environment(state, config, password, args.host, args.port)
     base = env["HUB_PUBLIC_URL"]
     print("正在启动服务并准备数据库 / Starting SoduWork and applying database migrations...", flush=True)
     desktop = None
     desktop_output = None
-    with log.open("ab") as output:
+    with log.open("ab") as output, ExitStack() as session:
         child = subprocess.Popen([str(python), str(backend / "_soduwork_source_server.py"),
                                   "--port", str(args.port), "--host", args.host],
                                  cwd=backend, env=env, stdin=subprocess.PIPE,
@@ -287,6 +310,12 @@ def serve(state: Path, config: dict, args) -> None:
         try:
             # Cold migrations need a larger bounded budget on slower filesystems.
             wait_ready(child, base, log, timeout=600 if initializing else 90)
+            requests = None
+            if client is None:
+                try:
+                    requests = session.enter_context(browser_desktop_requests(state))
+                except (StartupError, OSError) as exc:
+                    print(f"Desktop attachment is unavailable: {exc}", file=sys.stderr, flush=True)
             print(f"\nSoduWork is ready: {base}\nAdministrator: {config['adminUser']}"
                   f"\nData and logs: {state}\nKeep this window open. Press Ctrl+C to stop."
                   f"\n启动成功！管理页面：{base}\n登录账号：{config['adminUser']}；密码为刚才自己设置的密码。"
@@ -297,23 +326,21 @@ def serve(state: Path, config: dict, args) -> None:
                 open_management_page(base)
             if client is not None:
                 desktop_output = (state / 'desktop.log').open('ab')
-                desktop = launch_desktop(state, client, env, base, desktop_output)
+                options = {'preview_flow': True} if args.preview_flow else {}
+                desktop = launch_desktop(state, client, env, base, desktop_output, **options)
                 print("正在打开桌面端，使用上面的同一账号密码登录。\n"
                       "Opening desktop. Sign in with the administrator account you created.\n"
                       "Quit the desktop application or press Ctrl+C here to stop this local session.", flush=True)
                 wait_session(child, desktop, state)
+            elif requests is not None:
+                wait_browser_session(child, state, env, base, requests)
             else:
                 wait_child(child)
             if child.returncode:
                 raise StartupError(f"The server exited unexpectedly. See {log}.")
         finally:
             if desktop is not None:
-                desktop.stdin.close()
-                try:
-                    desktop.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                stop_child(desktop)
+                stop_desktop(desktop)
             if desktop_output is not None:
                 desktop_output.close()
             child.stdin.close()
@@ -374,7 +401,39 @@ def desktop_profile(state: Path) -> Path:
     return profile
 
 
-def launch_desktop(state: Path, client: Path, env: dict, base: str, output) -> subprocess.Popen:
+def activation_record(state: Path) -> bytes:
+    try:
+        with (desktop_profile(state) / "source-workspace-activation.json").open("rb") as stream:
+            return stream.read(513)
+    except FileNotFoundError:
+        return b""
+
+
+def request_workspace_activation(state: Path) -> bool:
+    """Ask only the running desktop for this profile to show its workspace."""
+    try:
+        raw = activation_record(state)
+        if len(raw) > 512:
+            return False
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            return False
+        port, token = record.get("port"), record.get("token")
+        if type(port) is not int or not 1 <= port <= 65535:
+            return False
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.connect(("127.0.0.1", port))
+            client.send(b"open-workspace " + token.encode("ascii"))
+            return client.recv(32) == b"opened"
+    except (StartupError, OSError, ValueError):
+        return False
+
+
+def launch_desktop(state: Path, client: Path, env: dict, base: str, output, *,
+                   preview_flow: bool = False) -> subprocess.Popen:
     """The source session owns a separate profile and never rewrites an installed client."""
     profile = desktop_profile(state)
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -387,7 +446,31 @@ def launch_desktop(state: Path, client: Path, env: dict, base: str, output) -> s
             json.dump({'workDir': str(work)}, stream)
     desktop_env = {key: value for key, value in env.items()
                    if key not in {'ADMIN_USER', 'ADMIN_PASS', 'AUTH_SECRET', 'DATABASE_URL'}}
-    if sys.platform == 'darwin':
+    codex_home = os.environ.get('CODEX_HOME', '').strip()
+    if codex_home:
+        desktop_env['CODEX_HOME'] = os.path.abspath(os.path.expanduser(codex_home))
+    elif sys.platform == 'win32':
+        # Preserve explicit and older source logins when Runner restores its isolated profile.
+        legacy = state / 'home/.codex'
+        desktop_env['CODEX_HOME'] = str(legacy if (legacy / 'auth.json').is_file() else Path.home() / '.codex')
+    # Explicit diagnostic output is desktop-only; do not broaden the Hub environment allowlist.
+    if os.environ.get('SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR'):
+        desktop_env['SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR'] = os.environ['SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR']
+    if sys.platform == 'win32':
+        # The shell caches Known Folders per process. Capture the original application
+        # paths before Electron starts with the login session used by native file pickers.
+        paths = isolated_paths(desktop_env)
+        if paths.get('documents'):
+            desktop_env['SODUWORK_SOURCE_WINDOWS_PATHS'] = json.dumps(paths)
+            desktop_env['USERPROFILE'] = str(Path.home())
+            for key in ('HOMEDRIVE', 'HOMEPATH', 'HOMESHARE', 'APPDATA', 'LOCALAPPDATA',
+                        'OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'):
+                if os.environ.get(key):
+                    desktop_env[key] = os.environ[key]
+        else:
+            print('Could not resolve the Windows source workspace folders. '
+                  'Starting with the existing isolated desktop profile.', file=sys.stderr)
+    elif sys.platform == 'darwin':
         # macOS resolves the user's default Keychain through HOME. Isolate the
         # application profile, not the native desktop's operating-system home.
         desktop_env['HOME'] = str(Path.home())
@@ -419,9 +502,122 @@ def launch_desktop(state: Path, client: Path, env: dict, base: str, output) -> s
         if key in os.environ:
             desktop_env[key] = os.environ[key]
     import shutil
-    return subprocess.Popen([shutil.which('node'), str(client / 'scripts/start-client.cjs')], cwd=client,
+    command = [shutil.which('node'), str(client / 'scripts/start-client.cjs')]
+    if preview_flow:
+        command.append('--preview-flow')
+    return subprocess.Popen(command, cwd=client,
                             env=desktop_env, stdin=subprocess.PIPE, stdout=output,
                             stderr=subprocess.STDOUT, **spawn_options())
+
+
+@contextmanager
+def browser_desktop_requests(state: Path):
+    """Only the ready browser launcher consumes requests for this run and data directory."""
+    with tempfile.TemporaryDirectory(prefix=".soduwork-desktop-", dir=state, ignore_cleanup_errors=True) as temp:
+        requests = Path(temp)
+        with exclusive(requests):
+            yield requests
+
+
+def browser_session_alive(requests: Path) -> bool:
+    # Ignore directories left by a crashed launcher and links outside the private state.
+    lock = requests / "service.lock"
+    try:
+        if lock.resolve() != lock or not lock.is_file():
+            return False
+        with exclusive(requests):
+            return False
+    except DataDirectoryInUse:
+        return True
+    except (OSError, RuntimeError):  # Unreadable paths and symlink loops are not live owners.
+        return False
+
+
+def attach_to_browser_session(state: Path) -> bool | None:
+    """Return None for a desktop-first session or an owner without attach support."""
+    requests = next((path for path in state.resolve().glob(".soduwork-desktop-*") if browser_session_alive(path)), None)
+    if requests is None:
+        return None
+
+    ticket = requests / (secrets.token_hex(16) + ".request")
+    opened, failed = ticket.with_suffix(".opened"), ticket.with_suffix(".failed")
+    try:
+        ticket.touch(exist_ok=False)
+        print("正在请求原启动器打开桌面端 / Requesting desktop from the running Hub launcher. "
+              "First-time desktop setup may take several minutes.", flush=True)
+        deadline = time.monotonic() + 1800  # Allow cold dependency downloads to finish.
+        while time.monotonic() < deadline and browser_session_alive(requests):
+            if opened.exists():
+                return True
+            if failed.exists() or not ticket.exists():
+                return False
+            time.sleep(.25)
+        return False
+    except OSError:
+        return False
+    finally:
+        for marker in (ticket, opened, failed):
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+
+
+def wait_browser_session(server, state: Path, env: dict, base: str, requests: Path) -> None:
+    desktop = None
+    previous_record = b""
+    try:
+        while server.poll() is None:
+            try:
+                tickets = [ticket for ticket in requests.glob("*.request")
+                           if not ticket.with_suffix(".opened").exists() and not ticket.with_suffix(".failed").exists()]
+            except OSError:
+                tickets = []  # Transient filesystem errors must not interrupt the Hub.
+            if tickets:
+                opened = False
+                try:
+                    if desktop is None or desktop.poll() is not None:
+                        if desktop is not None:
+                            desktop.stdin.close()
+                            desktop = None
+                        client = prepare_desktop(state, state / "startup.log")
+                        if server.poll() is not None:
+                            break
+                        if not any(ticket.is_file() for ticket in tickets):
+                            continue  # The requesting terminal cancelled during setup.
+                        previous_record = activation_record(state)
+                        with (state / "desktop.log").open("ab") as output:
+                            desktop = launch_desktop(state, client, env, base, output)
+                    # Wait for this Electron run's endpoint, including on a cold start.
+                    deadline = time.monotonic() + 45
+                    while server.poll() is None and desktop.poll() is None and time.monotonic() < deadline:
+                        if activation_record(state) != previous_record and request_workspace_activation(state):
+                            opened = True
+                            break
+                        time.sleep(.2)
+                except (StartupError, OSError, subprocess.SubprocessError) as exc:
+                    print(f"Could not open the attached desktop: {exc}", file=sys.stderr, flush=True)
+                for ticket in tickets:
+                    try:
+                        if ticket.is_file():
+                            ticket.with_suffix(".opened" if opened else ".failed").touch(exist_ok=False)
+                    except OSError as exc:
+                        # A sharing violation or a cancelled caller must not stop the Hub.
+                        print(f"Could not acknowledge a desktop request: {exc}", file=sys.stderr, flush=True)
+                        with suppress(OSError):
+                            ticket.unlink(missing_ok=True)
+            try:
+                server.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if desktop is not None:
+            stop_desktop(desktop)
+
+
+def stop_desktop(desktop: subprocess.Popen) -> None:
+    desktop.stdin.close()
+    with suppress(subprocess.TimeoutExpired):
+        desktop.wait(timeout=5)
+    stop_child(desktop)
 
 
 def wait_session(server: subprocess.Popen, desktop: subprocess.Popen, state: Path) -> None:
@@ -437,6 +633,12 @@ def wait_session(server: subprocess.Popen, desktop: subprocess.Popen, state: Pat
 
 
 def main(argv=None) -> int:
+    if sys.platform == "win32":
+        # Redirected Windows output can use a legacy code page. Keep its encoding
+        # while ensuring bilingual diagnostics and Unicode paths cannot abort startup.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=default_state(), help="New empty directory, or this launcher's existing directory")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="HTTP port (default: 18989)")
@@ -445,11 +647,16 @@ def main(argv=None) -> int:
     parser.add_argument("--admin-user", default="admin", help="Administrator username for first initialization")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--desktop", action="store_true", help="Also install and open the desktop client with an isolated profile")
+    parser.add_argument("--preview-flow", action="store_true", help="Replay the flow guide on a fresh --desktop launch")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="Check prerequisites without installing or changing files")
+    mode.add_argument("--check", action="store_true", help="Check prerequisites and HTTP port availability without installing or changing files")
     mode.add_argument("--prepare-only", action="store_true", help="Install dependencies and build the UI, without starting a service or asking for a password")
+    mode.add_argument("--prepare-runtime", choices=("electron", "portablegit"),
+                      help="Prepare only the selected desktop runtime in this instance without starting a service")
     parser.add_argument("--password-stdin", action="store_true", help="Read the first administrator password from stdin, never arguments or a file")
     args = parser.parse_args(argv)
+    if args.preview_flow and not args.desktop:
+        parser.error("--preview-flow requires --desktop")
     if not 1024 <= args.port <= 65535:
         parser.error("--port must be between 1024 and 65535")
     if not args.admin_user.strip() or len(args.admin_user) > 64:
@@ -459,13 +666,19 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         check_source_checkout(ROOT)
-        if args.desktop:
-            check_desktop_session()
+        if args.prepare_runtime == 'portablegit' and sys.platform != 'win32':
+            raise StartupError('PortableGit is only available on Windows.')
+        if args.desktop or args.prepare_runtime:
+            check_desktop_session(require_display=not args.prepare_runtime)
         if args.check:
             profile = desktop_profile(args.data_dir.expanduser().resolve()) if args.desktop else None
             dependency_report(desktop=args.desktop)
+            check_windows_source_paths(args.data_dir.expanduser(), source_copy_targets(), probe=False)
             if profile is not None:
                 print(f'Desktop profile: {profile}')
+            assert_available(args.host, args.port)
+            print(f"Port {args.port} is free.")
+            print("Prerequisites are ready. First-time setup needs internet access; no files were changed.")
             return 0
         check_dependencies()
         state = args.data_dir.expanduser().resolve()
@@ -477,6 +690,10 @@ def main(argv=None) -> int:
             print(f"数据目录 / Data directory: {state}\n详细日志 / Detailed log: {state / 'startup.log'}\n"
                   "首次启动需要联网下载依赖，可能需要数分钟。已完成的步骤会复用，请勿重复启动。\n"
                   "First setup downloads dependencies and can take several minutes. Completed steps are reused.", flush=True)
+            if args.prepare_runtime:
+                prepare_desktop(state, state / 'startup.log', runtime=args.prepare_runtime)
+                print(f"已完成运行时准备 / Finished preparing {args.prepare_runtime}.")
+                return 0
             if args.prepare_only:
                 prepare(state, state / 'startup.log')
                 if args.desktop:
@@ -485,9 +702,41 @@ def main(argv=None) -> int:
                 return 0
             serve(state, config, args)
         return 0
+    except DataDirectoryInUse as exc:
+        if args.preview_flow:
+            print("--preview-flow requires a new session. Stop the existing launcher before retrying.", file=sys.stderr)
+            return 1
+        if args.desktop and not (args.prepare_only or args.prepare_runtime):
+            try:
+                attached = attach_to_browser_session(state)
+            except KeyboardInterrupt:
+                print("\nDesktop request cancelled.", file=sys.stderr)
+                return 130
+            if attached is not None:
+                if attached:
+                    print("桌面端已连接到原 Hub / Opened the desktop on the running Hub.", flush=True)
+                    return 0
+                print("追加桌面端失败，请查看原启动终端和 desktop.log 后重试。\n"
+                      "Could not open the attached desktop. Check the original launcher and desktop.log, then retry.",
+                      file=sys.stderr)
+                return 1
+            if request_workspace_activation(state):
+                print("已唤起现有桌面工作区 / Reopened the existing desktop workspace.", flush=True)
+                return 0
+            print("桌面端未确认打开工作区。如果首次启动仍在进行，请等待原启动终端完成后再试。"
+                  "若桌面端已就绪，请点击托盘图标。如需重启，请在原启动终端按 Ctrl+C，"
+                  "等待服务停止后，再用相同数据目录运行带 --desktop 的启动命令。\n"
+                  "The desktop did not confirm opening the workspace. If startup is still in progress, "
+                  "wait for it to finish in the original terminal and try again. If the desktop is ready, "
+                  "click its tray icon. To restart, "
+                  "press Ctrl+C in the original terminal, wait for shutdown, then run the launcher "
+                  "with --desktop and the same data directory.", file=sys.stderr)
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nSoduWork stopped. Your data is retained.")
-        return 0
+        return 130 if args.prepare_runtime else 0
     except (StartupError, OSError, subprocess.SubprocessError) as exc:
         print(f"\nSoduWork 启动未完成 / SoduWork could not start: {exc}\n"
               "修正上方问题后，重新运行同一个启动文件；无需删除数据或重装整个工程。\n"

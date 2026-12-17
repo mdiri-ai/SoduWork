@@ -3,31 +3,43 @@
 // Real Electron safeStorage, utilityProcess and Pi SDK. Hub and inference are
 // isolated loopback fixtures; no production account or paid model is used.
 const electron = require('electron');
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const privateModel = 'private-model-e2e-sentinel-739', privateLabel = 'Private label e2e sentinel 739';
+const providerId = 'private-e2e-sentinel', endpointPath = '/private-endpoint-739/v1';
+const privateKey = typeof electron === 'string' ? require('node:crypto').randomBytes(24).toString('hex') : process.env.SODUWORK_TEST_SENTINEL;
+delete process.env.SODUWORK_TEST_SENTINEL;
+assert.ok(privateKey);
 if (typeof electron === 'string') {
   const env = { ...process.env, PI_TELEMETRY: '0' };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'CHROME_CRASHPAD_PIPE_NAME',
     'CHROME_CRASHPAD_PIPE_HANDLE', 'ELECTRON_NO_ATTACH_CONSOLE']) delete env[key];
   const args = [__filename, '--no-sandbox', '--disable-gpu'];
   if (process.platform === 'linux' && !env.DISPLAY) args.push('--ozone-platform=headless');
-  const result = require('node:child_process').spawnSync(electron, args, {
-    env, stdio: 'inherit', timeout: 180000,
+  const status = require('./lib/isolated-profile.cjs').withTemporaryRoot('soduwork-private-model-e2e-', root => {
+    env.SODUWORK_PRIVACY_TEST_ROOT = root;
+    env.SODUWORK_TEST_SENTINEL = privateKey;
+    const result = require('node:child_process').spawnSync(electron, args, {env, stdio:'inherit', timeout:180000});
+    if (result.status === 0) {
+      scan(root);
+      console.log('[local-model-privacy] Verified final product, workspace and Chromium files after Electron exit.');
+    }
+    return result.status;
   });
-  process.exit(result.status ?? 1);
+  process.exit(status ?? 1);
 }
 const { app, BrowserWindow, safeStorage } = electron;
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
-const http = require('node:http'), assert = require('node:assert/strict');
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-private-model-e2e-')));
+const http = require('node:http');
+const root = process.env.SODUWORK_PRIVACY_TEST_ROOT;
 const profile = path.join(root, 'profile'), cwd = path.join(root, 'workspace');
 fs.mkdirSync(profile); fs.mkdirSync(cwd);
 app.setPath('userData', profile);
+const sessionData = path.join(root, 'chromium');
+fs.mkdirSync(sessionData);
+app.setPath('sessionData', sessionData);
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 const store = require('../main/local-model-store.cjs');
 const report = { ok: false, platform: process.platform, cases: [], boundary: 'Real native Electron safeStorage, BrowserWindow, utilityProcess and Pi SDK. Synthetic authenticated identity, loopback Hub and provider; no production data or paid inference.' };
-const privateModel = 'private-model-e2e-sentinel-739', privateLabel = 'Private label e2e sentinel 739';
-const privateKey = require('node:crypto').randomBytes(24).toString('hex');
-const providerId = 'private-e2e-sentinel';
 const requests = [], hubRequests = [], serverErrors = [];
 let runtime, bridge, handle, win, providerServer, hubServer, reporter, modelRef, providerUrl;
 let mode = 'normal';
@@ -57,9 +69,9 @@ function scan(file) {
   if (stat.isSymbolicLink()) return;
   if (stat.isDirectory()) { for (const name of fs.readdirSync(file)) scan(path.join(file, name)); return; }
   const data = fs.readFileSync(file);
-  for (const sentinel of [privateModel, privateLabel, privateKey, providerId, providerUrl]) {
+  for (const sentinel of [privateModel, privateLabel, privateKey, providerId, endpointPath]) {
     assert.equal(data.includes(Buffer.from(sentinel)), false,
-      'Private model metadata persisted in ' + path.relative(profile, file));
+      'Private model metadata persisted in ' + path.basename(file));
   }
 }
 async function turn(text) {
@@ -100,7 +112,7 @@ app.whenReady().then(async () => {
       } catch (error) { serverErrors.push(error.message); res.writeHead(500); res.end(); }
     });
   });
-  providerUrl = await listen(providerServer) + '/private-endpoint-739/v1';
+  providerUrl = await listen(providerServer) + endpointPath;
   hubServer = http.createServer((req, res) => {
     let body = ''; req.on('data', part => { body += part; });
     req.on('end', () => { hubRequests.push({ path: req.url, body }); res.writeHead(403); res.end('{"detail":"blocked"}'); });
@@ -140,6 +152,30 @@ app.whenReady().then(async () => {
   bridge = require('../main/agent-runtime/pi-session-bridge').createPiSessionBridge({ app, sessionModule: runtime, runnerAdapters: [] });
   reporter = require('../main/agent-runtime/usage-reporter').createUsageReporter({ app,
     identityOf: async () => identity, fetchImpl: (url, init) => fetch(url, init) });
+  const { createLocalUsage } = require('../main/agent-runtime/local-usage.cjs');
+  const usageIdentity = { hub, clientId: claims.cid,
+    accountScope: require('../main/conversation/runtime-segments').scope(identity) };
+  function bindUsage(session) {
+    session.usageIdentity = usageIdentity;
+    session.usageAgentKey = 'pi';
+    const ledger = createLocalUsage(app);
+    const observe = snapshot => {
+      ledger.observe(session, snapshot);
+      reporter.observe(session, snapshot);
+    };
+    observe(session.snapshot());
+    session.on((event, snapshot) => { if (event?.kind !== 'block') observe(snapshot); });
+  }
+  async function assertLocalTokens(tokens, unknown = 0) {
+    const reader = createLocalUsage(app);
+    // Completion can precede the batched structural event that delivers the final receipt.
+    await until(() => reader.read(usageIdentity, 7).summary.tokens === tokens, 'durable personal usage ' + tokens);
+    const result = reader.read(usageIdentity, 7);
+    assert.equal(result.summary.tokens, tokens, 'Durable personal ledger agrees with provider counters');
+    assert.equal(result.summary.sessions, 1);
+    assert.equal(result.summary.requests, tokens / 12 + unknown);
+    assert.equal(result.quality.unknown, unknown);
+  }
   win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, sandbox: true } });
   await win.loadURL('data:text/html,<title>Private model E2E</title><p>Isolated model test</p>');
   const options = { app, identity, cwd, skillDirs: [], noExtensions: true, modelName: modelRef,
@@ -147,10 +183,12 @@ app.whenReady().then(async () => {
   stage('Execute and persist a local turn while Hub rejects model operations');
   let opened = await bridge.open({ ...options, ref: 'privacy-first' });
   assert.equal(opened.ok, true, opened.reason); handle = opened.session;
+  bindUsage(handle);
   assert.notEqual(runtime.diagnostics(app).pid, process.pid);
   assert.equal((await turn('Reply with a short confirmation.')).ok, true);
   reporter.observe(handle, handle.snapshot()); await reporter.flush();
   assert.equal(requests.length, 1);
+  await assertLocalTokens(12);
   assertHubBoundary();
   const archive = handle.resumeLocation(), sessionId = handle.sessionId;
   assert.ok(fs.readFileSync(archive, 'utf8').includes(modelRef));
@@ -174,8 +212,11 @@ app.whenReady().then(async () => {
   opened = await bridge.open({ ...options, modelName: undefined, ref: 'privacy-restored', resumePath: archive, resumeCwd: cwd });
   assert.equal(opened.ok, true, opened.reason); handle = opened.session;
   assert.equal(handle.sessionId, sessionId); assert.equal(requests.length, 1);
+  bindUsage(handle); await assertLocalTokens(12);
   assert.equal((await turn('Reply again after restoration.')).ok, true);
   reporter.observe(handle, handle.snapshot()); await reporter.flush();
+  await assertLocalTokens(24);
+  report.cases.push('Private accounting recorded 12 provider tokens, retained 12 on archive replay, and reached 24 on the second call.');
   scan(profile); assertHubBoundary();
   report.cases.push('Legacy encrypted catalog, preferences, runtime config and actual SDK archive migrate; history resumes with the same private reference and no Hub model fallback.');
 
@@ -193,6 +234,7 @@ app.whenReady().then(async () => {
   reporter.observe(handle, handle.snapshot()); await reporter.flush();
   assert.ok(requests.some(row => row.mode === 'error'));
   assert.ok(requests.some(row => row.mode === 'no-key'));
+  await assertLocalTokens(36, 1);
   scan(profile); assertHubBoundary(); assert.deepEqual(serverErrors, []);
   report.cases.push('An upstream error echoing private metadata leaves no sentinel on disk; no-key refresh sends no Authorization header.');
 
@@ -202,6 +244,7 @@ app.whenReady().then(async () => {
   const before = requests.length;
   opened = await bridge.open({ ...options, ref: 'privacy-deleted', resumePath: archive, resumeCwd: cwd });
   assert.equal(opened.ok, true, opened.reason); handle = opened.session;
+  bindUsage(handle);
   assert.equal(handle.snapshot().modelSelection.activeModel.localOnly, true);
   const blocked = await turn('Try the removed local model.');
   assert.equal(blocked.ok, false);
@@ -222,6 +265,7 @@ app.whenReady().then(async () => {
   assert.equal(replaced.ok, true, replaced.reason);
   assert.equal((await turn('Continue after choosing the replacement explicitly.')).ok, true);
   assert.equal(requests.length, before + 1);
+  await assertLocalTokens(48, 1);
   reporter.observe(handle, handle.snapshot()); await reporter.flush();
   assertHubBoundary(); scan(profile); assert.deepEqual(serverErrors, []);
   await handle.close();
@@ -235,6 +279,5 @@ app.whenReady().then(async () => {
     const ended = new Promise(resolve => server.close(resolve)); server.closeAllConnections(); await ended;
   }
   console.log(JSON.stringify(report, null, 2));
-  fs.rmSync(root, { recursive: true, force: true });
   app.exit(report.ok ? 0 : 1);
 });

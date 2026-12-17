@@ -260,10 +260,14 @@ async def delete_my_mcp_server(server_id: str, client: Client = Depends(current_
     await session.refresh(client, with_for_update=True)
     # Keep unrelated stored rows verbatim, including disabled/legacy connections.
     rows = list(client.mcp_servers or [])
-    item = next((row for row in rows if isinstance(row, dict) and row.get("id") == server_id), None)
-    if item is None:
+    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == server_id]
+    if not matches:
         raise HTTPException(404, "个人 MCP 不存在或无权删除")
-    if mcp_servers.is_builtin(item):
+    if len(matches) != 1:
+        raise HTTPException(409, "连接标识重复，请先刷新目录")
+    item = matches[0]
+    if (mcp_servers.is_builtin(item)
+            and server_id not in mcp_servers.deletable_personal_ids(mcp_servers.personal_load(client))):
         raise HTTPException(403, "SoduWork 内置 MCP 只能启用或停用，不能删除")
     client.mcp_servers = [row for row in rows if row is not item]
     from ..services import connector_oauth as oauth
@@ -325,6 +329,16 @@ async def admin_capabilities(
         return await capability_catalog.admin_catalog(session)
     except skills.PolicyChanged as exc:
         raise HTTPException(409, detail=str(exc)) from exc
+
+
+@admin_router.post("/policy/preview")
+async def preview_admin_capability_policy(
+    cfg: dict = Body(embed=True),
+    user: User = Depends(require_perm("integration.manage")),
+    session: AsyncSession = Depends(get_session),
+):
+    with skill_details.errors():
+        return await capability_catalog.policy_preview(session, cfg)
 
 
 @admin_router.put("")

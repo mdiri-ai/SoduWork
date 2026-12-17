@@ -37,6 +37,7 @@ let _schRunRows = Object.create(null);
 let _schRunLoading = Object.create(null);
 let _schRunErrors = Object.create(null);
 let _schRunReturnFocus = null;
+let _schReviewedHistoryId = '';
 
 const _sp2 = (n) => String(n).padStart(2, '0');
 function _schBrowserTimeZone() {
@@ -92,7 +93,7 @@ function _schRhythm(s) {
 const SCH_RUN_STATE = {
   starting: ['待执行', 'starting'], running: ['执行中', 'running'],
   waiting: ['执行中', 'running'], succeeded: ['完成', 'succeeded'],
-  failed: ['失败', 'failed'], cancelled: ['失败', 'failed'],
+  failed: ['失败', 'failed'], cancelled: ['失败', 'failed'], skipped: ['已跳过', 'skipped'],
 };
 const SCH_RUN_TRIGGER = { timer: '按时触发', manual: '手动运行', retry: '自动重试' };
 
@@ -194,6 +195,7 @@ function openSchedulePanel(options) {
     if (request !== _schLoadRequest || !wanted || !p.classList.contains('show') || p.dataset.scheduleFocus !== wanted) return;
     p.dataset.scheduleFocus = '';
     const row = (_schRows || []).find(item => String(item.id) === wanted);
+    if (row?.isOriginDevice === false) return _schToggleRuns(wanted, true);
     if (row) _schOpenEditor(row);
     else if (typeof petSay === 'function') petSay(_schLoadError || '关联的自动化已移除或当前账号无权访问');
   });
@@ -273,10 +275,18 @@ function _schActionIcon(action) {
   return '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + paths[action] + '</svg>';
 }
 
-function _schActionButton(action, label) {
+function _schSubmission(sid) {
+  try { return window.SoduWorkAPI?.manualScheduleSubmission?.(sid); }
+  catch (_) { return null; } // The submit action reports storage failures before any network write.
+}
+
+function _schActionButton(action, label, sid) {
+  const pending = action === 'run' && sid && _schSubmission(sid);
+  if (pending) label = _schTx('恢复上次提交');
   return '<button type="button" class="sch-icon-action" data-act="' + action + '" title="' + esc(label) +
-    '" aria-label="' + esc(label) + '"' + (action === 'runs' || action === 'edit'
-      ? ' aria-haspopup="dialog" aria-expanded="false"' : '') + '>' + _schActionIcon(action) + '</button>';
+    '" aria-label="' + esc(label) + '"' + (pending ? ' data-submission-id="' + esc(pending.submissionId) + '"' : '') +
+    (action === 'runs' || action === 'edit' ? ' aria-haspopup="dialog" aria-expanded="false"' : '') +
+    '>' + _schActionIcon(pending ? 'runs' : action) + '</button>';
 }
 
 async function _schConfirmDisable(s) {
@@ -293,12 +303,15 @@ async function _schConfirmDisable(s) {
     '确定停用「' + title + '」吗？停用后不会再按计划自动执行。');
 }
 
-function _schSetRunBusy(button, busy) {
+function _schSetRunBusy(button, busy, sid) {
+  const pending = sid && _schSubmission(sid);
+  const label = pending ? '恢复上次提交' : '立刻跑一次';
   button.disabled = busy;
   button.setAttribute('aria-busy', String(busy));
-  button.setAttribute('aria-label', busy ? '正在提交执行' : '立刻跑一次');
-  button.title = busy ? '正在提交执行…' : '立刻跑一次';
-  button.innerHTML = _schActionIcon(busy ? 'busy' : 'run');
+  button.setAttribute('aria-label', _schTx(busy ? '正在提交执行' : label));
+  button.setAttribute('data-submission-id', pending?.submissionId || '');
+  button.title = _schTx(busy ? '正在提交执行…' : label);
+  button.innerHTML = _schActionIcon(busy ? 'busy' : pending ? 'runs' : 'run');
 }
 
 function _schRunButton(sid, fallback) {
@@ -354,6 +367,7 @@ async function _schAct(act, sid, btn) {
   const scope = _schScope;
   const s = (_schRows || []).find(x => x.id === sid);
   if (!s) return;
+  if (s.isOriginDevice === false && (act === 'run' || act === 'edit' || act === 'toggle' && !s.enabled)) return;
   if (act === 'runs') { await _schToggleRuns(sid, false, btn); return; }
   if (act === 'edit') {
     await _schPrepareEditor(s, btn);
@@ -399,14 +413,24 @@ async function _schAct(act, sid, btn) {
   }
   if (act === 'run') {
     if (btn.disabled) return;
-    _schSetRunBusy(btn, true);
+    const expectedId = btn.getAttribute?.('data-submission-id') || '';
+    _schSetRunBusy(btn, true, sid);
     let runButton = btn;
     try {
-      const instanceId = 'ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
-      const launched = await SoduWorkAPI.runSchedule(sid, { instanceId });
+      const launched = await SoduWorkAPI.submitManualSchedule(sid, expectedId);
       if (scope !== _schScope) return;
+      if (launched.legacyUnconfirmed || ['pending', 'failed'].includes(launched.submissionState)) {
+        _schSetRunBusy(btn, false, sid);
+        if (launched.legacyUnconfirmed) {
+          await _schToggleRuns(sid, true, btn);
+        } else if (typeof petSay === 'function') {
+          petSay(launched.submissionState === 'pending' ? _schTx('正在处理这次提交，请稍后查看。')
+            : _schTx('上次执行失败。') + (launched.error || ''));
+        }
+        return;
+      }
       const automationTitle = String(s.title || '未命名自动化').trim();
-      if (typeof petSay === 'function') petSay(launched.waitingForDevice
+      if (typeof petSay === 'function') petSay(launched.replayed ? _schTx('已找到上次提交的执行记录。') : launched.onOtherDesktop ? '已发送到' + (launched.targetName || '目标电脑') + '，可在执行记录中查看状态' : launched.waitingForDevice
         ? '已开启自动化任务「' + automationTitle + '」，设备上线后将开始执行'
         : '已开启自动化任务「' + automationTitle + '」');
       runButton = _schRunButton(sid, btn);
@@ -417,20 +441,25 @@ async function _schAct(act, sid, btn) {
         Promise.resolve(_schLaunchRunConversation(sid, { ...launched, scheduleTitle: s.title }, scope))
           .then(opened => {
             if (scope !== _schScope) return;
-            _schSetRunBusy(runButton, false);
-            if (!opened && typeof petSay === 'function') petSay('自动化任务已开启，会话正在准备中，请稍后在执行记录中打开');
+            _schSetRunBusy(runButton, false, sid);
+            if (!opened && !launched.onOtherDesktop && typeof petSay === 'function') petSay('自动化任务已开启，会话正在准备中，请稍后在执行记录中打开');
           })
-          .catch(() => { if (scope === _schScope) _schSetRunBusy(runButton, false); });
+          .catch(() => { if (scope === _schScope) _schSetRunBusy(runButton, false, sid); });
       }
       // Refresh card state in the background without taking the user away from
       // the chat navigation path.
       void _loadSch();
     } catch (e) {
       if (scope !== _schScope) return;
-      _schSetRunBusy(runButton, false);
+      _schSetRunBusy(runButton, false, sid);
       if (typeof petSay === 'function') {
-        const detail = String(typeof _humanErr === 'function' ? _humanErr(e, '派活失败') : e.message || '派活失败');
-        petSay(detail.startsWith('没派出去：') ? detail : '没派出去：' + detail);
+        if (e?.manualOutcome === 'blocked' || e?.manualOutcome === 'rejected') {
+          const detail = _schTx(String(e.detail || e.message || '派活失败'));
+          petSay(e.manualOutcome === 'blocked' || detail.startsWith('没派出去：') ? detail : '没派出去：' + detail);
+        } else {
+          const detail = String(e?.detail || '').replace(/^没派出去：/, '');
+          petSay(_schTx('执行结果未确认，请先查看执行记录，避免重复执行。') + (detail ? ' ' + detail : ''));
+        }
       }
       return;
     }
@@ -465,17 +494,6 @@ function _schConfirmDel(sid, s) {
     if (typeof petSay === 'function') petSay('删掉了定时任务「' + s.title + '」');
     _schRows = null; _loadSch();
   });
-}
-
-function _schBlueprintHtml(s) {
-  const work = (s.title || '').trim() || '\u5b8c\u6210\u8bbe\u5b9a\u7684\u5de5\u4f5c';
-  return '<section class="sch-blueprint">' +
-    '<header><span><b>\u5b83\u4f1a\u8fd9\u6837\u8fd0\u884c</b><i>\u4fdd\u5b58\u540e\u53ef\u5148\u8dd1\u4e00\u6b21\uff0c\u786e\u8ba4\u7ed3\u679c\u518d\u653e\u5fc3\u542f\u7528</i></span>' +
-    '<em>\u53ef\u8ffd\u8e2a \u00b7 \u53ef\u91cd\u8bd5 \u00b7 \u7559\u8bc1\u636e</em></header><ol>' +
-    '<li><i>1</i><span><small>\u89e6\u53d1</small><b id="schBpWhen">\u6309\u8bbe\u5b9a\u65f6\u95f4</b></span></li>' +
-    '<li><i>2</i><span><small>\u6267\u884c</small><b id="schBpWork">' + esc(work) + '</b></span></li>' +
-    '<li><i>3</i><span><small>\u4ea4\u4ed8</small><b>\u6253\u5f00\u666e\u901a\u4f1a\u8bdd\u3001\u53d1\u9001\u63d0\u793a\u8bcd\u5e76\u4fdd\u7559\u5b8c\u6574\u8bb0\u5f55</b></span></li>' +
-    '</ol></section>';
 }
 
 function _schTimingNumbers(value, max) {
@@ -546,33 +564,33 @@ function _schFormHtml(s) {
     '<span class="sch-cap-dot"></span><b>' + label + '</b><i>' + hint + '</i></label>').join('');
   const retryOn = Number(s.retryLimit == null ? 2 : s.retryLimit) > 0;
 
-  return '<div class="sch-form">' + _schBlueprintHtml(s) +
-    sec('要它干什么') +
-    '<label class="sch-f-lbl">标题</label>' +
+  return '<div class="sch-form">' +
+    sec('任务说明') +
+    '<label class="sch-f-lbl" for="schTitle">标题</label>' +
     '<input class="sch-in" id="schTitle" maxlength="60" placeholder="如：汇总今天干了什么，写一份小结" value="' + esc(s.title) + '">' +
-    '<label class="sch-f-lbl">交代给 AI 的话<em>每次都会原样发过去，写清楚点</em></label>' +
+    '<label class="sch-f-lbl" for="schNote">交代给 AI 的话</label>' +
     '<textarea class="sch-in" id="schNote" rows="4" placeholder="要做什么、产出成什么样、放哪儿。">' + esc(s.note) + '</textarea>' +
 
-    sec('什么时候跑', '<span id="schTimeZoneHint">按' + esc(_schTimeZoneLabel(s.timeZone)) + '执行 · 触发精度约两分钟</span>') +
+    sec('执行时间', '<span id="schTimeZoneHint">按' + esc(_schTimeZoneLabel(s.timeZone)) + '执行 · 触发精度约两分钟</span>') +
     '<div class="sch-when-row">' +
-    '<select class="sch-in sch-w-every" id="schEvery">' + opt(SCH_EVERY, s.every) + '</select>' +
+    '<label class="sch-cadence-field"><span>执行方式</span>' +
+    '<select class="sch-in sch-w-every" id="schEvery">' + opt(SCH_EVERY, s.every) + '</select></label>' +
     '<select class="sch-in sch-w-wd" id="schWd" hidden aria-hidden="true">' + opt(SCH_WD, s.weekday) + '</select>' +
     '<span class="sch-clock" id="schHWrap">' +
     _schTimePickerHtml('schH', s.atHour, 24, '小时') + '<em id="schClockSep" aria-hidden="true">:</em>' +
     _schTimePickerHtml('schM', s.atMinute, 60, '分钟') +
-    '<small id="schClockHint">滚动选择时间</small></span>' +
+    '<small id="schClockHint"></small></span>' +
     _schOnceFieldsHtml(s) + '<span class="sch-when-pv" id="schPv" role="status" aria-live="polite"></span></div>' +
     _schTimingControlsHtml(s) + _schCustomRuleHtml(s) +
 
-    sec('在哪儿运行', '不依赖工程的办公自动化可以留空') +
-    '<label class="sch-f-lbl">工程</label><select class="sch-in" id="schRepo">' +
-    '<option value="">不指定工程（文档、汇总、巡检等）</option>' +
+    sec('执行设置') +
+    '<label class="sch-f-lbl" for="schRepo">关联工程</label><select class="sch-in" id="schRepo">' +
+    '<option value="">不指定工程</option>' +
     (s.repoId && !_schRepos.some(r => r.id === s.repoId) ? '<option value="' + esc(s.repoId) +
       '" selected disabled>原工程已不可用或无权访问，请重新选择</option>' : '') +
     _schRepos.map(r => '<option value="' + esc(r.id) + '"' + (r.id === s.repoId ? ' selected' : '') + '>' + esc(r.name) + '</option>').join('') +
     '</select>' +
 
-    sec('怎么执行', '自动创建普通会话，发送提示词并使用所选底座和模型') +
     '<div class="sch-mode-tabs" role="tablist" hidden style="display:none">' +
     '<button class="sch-mode-btn' + (mode === 'direct' ? ' on' : '') + '" data-mode="direct" role="tab">直接执行' +
     '<i>适合单步、结果明确的工作</i></button>' +
@@ -664,6 +682,8 @@ function _wireSchForm() {
       assigneeType: 'agent',
       assigneeMode: _schAgents.find(item => String(item.id) === String(document.getElementById('schWho').value))?.mode ||
         _schAgents.find(item => String(item.id) === String(document.getElementById('schWho').value))?.locationMode || '',
+      targetDesktopId: _schAgents.find(item => item.id === document.getElementById('schWho').value)?.targetDesktopId ||
+        (_schEditing?.assigneeId === document.getElementById('schWho').value ? _schEditing.targetDesktopId : '') || '',
       assigneeClientId: _schAgents.find(item => String(item.id) === String(document.getElementById('schWho').value))?.clientId || '',
       modelName: mode === 'direct' && _schAgentAllowsModel(document.getElementById('schWho')?.value,
         document.getElementById('schModel')?.value)
@@ -723,9 +743,7 @@ function _wireSchForm() {
           const preview = ev.value === 'custom' ? _schTx(window.ScheduleTiming.customPreview(result, zone)) :
             wall ? _schTx('下一次：') + wall.replace('T', ' ') : _schTx('计划已超出有效日期范围');
           const nextRun = document.getElementById('schPv');
-          const blueprint = document.getElementById('schBpWhen');
           if (nextRun) nextRun.textContent = preview;
-          if (blueprint) blueprint.textContent = preview;
         }
       } catch (error) {
         if (!isCurrent() || seq !== probeSeq || line !== document.getElementById('schReady')) return;
@@ -815,18 +833,13 @@ function _wireSchForm() {
     const clockSep = document.getElementById('schClockSep');
     if (clockSep) clockSep.hidden = v === 'hourly';
     const clockHint = document.getElementById('schClockHint');
-    if (clockHint) clockHint.textContent = _schTx(v === 'hourly' ? '每小时第几分' : '滚动选择时间');
+    if (clockHint) clockHint.textContent = v === 'hourly' ? _schTx('每小时第几分') : '';
     _schSyncTiming(v);
     document.getElementById('schDirectBlock').style.display = mode === 'direct' ? '' : 'none';
     document.getElementById('schPluginBlock').style.display = mode === 'plugin' ? '' : 'none';
     document.getElementById('schFlowWrap').style.display = 'none';
     const pv = document.getElementById('schPv');
     if (pv) pv.textContent = _schNextPreview();
-    const bpWhen = document.getElementById('schBpWhen');
-    const bpWork = document.getElementById('schBpWork');
-    if (bpWhen) bpWhen.textContent = _schNextPreview().replace(/^\u4e0b\u4e00\u6b21\uff1a/, '');
-    if (bpWork) bpWork.textContent = (document.getElementById('schTitle').value || '').trim() ||
-      '\u5b8c\u6210\u8bbe\u5b9a\u7684\u5de5\u4f5c';
     document.querySelectorAll('#schCaps label').forEach(label =>
       label.classList.toggle('on', label.querySelector('input').checked));
     document.getElementById('schRetryOptions').style.display =
@@ -918,8 +931,9 @@ function _wireSchForm() {
       if (typeof petSay === 'function') petSay('给它起个名字吧');
       return;
     }
-    if (!body.assigneeId) {
-      if (typeof petSay === 'function') petSay('先选把活交给谁'); return;
+    const savedAssignee = _schEditing?.id && _schEditing.assigneeId === body.assigneeId;
+    if (!body.assigneeId || !savedAssignee && !_schAgents.some(agent => agent.id === body.assigneeId)) {
+      if (typeof petSay === 'function') petSay('所选执行底座当前不可用，请刷新后重试'); return;
     }
     if (_schModelCatalogError && _schLocalModelAgent(_schAgents.find(item => item.id === body.assigneeId))) {
       if (typeof petSay === 'function') petSay('本地模型配置暂时无法读取，请刷新后重试'); return;
@@ -998,3 +1012,9 @@ window.addEventListener('soduwork-work-task-change', () => {
 window.openSchedulePanel = openSchedulePanel;
 window.closeSchedulePanel = closeSchedulePanel;
 window.addEventListener('soduwork-data-scope-changed', () => _schResetScope());
+window.addEventListener('storage', event => {
+  if (!event.key?.startsWith('soduwork-manual-submission:')) return;
+  for (const button of document.querySelectorAll('.sch-item [data-act="run"]')) {
+    if (!button.disabled) _schSetRunBusy(button, false, button.closest('.sch-item').getAttribute('data-sid'));
+  }
+});

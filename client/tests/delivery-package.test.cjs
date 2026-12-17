@@ -173,6 +173,33 @@ test('nested website root resources and online API dependencies remain distinct'
   await assert.rejects(packages.prepare(f.session, f.ids('site/index.html')), /在线依赖清单/);
 });
 
+test('shared scripts resolve fetch in each page, modules at the script and worker fetch at the worker', async t => {
+  const f = await fixture(t, {
+    'game/index.html': '<script src="js/play.js"></script><iframe src="bonus/index.html"></iframe>',
+    'game/bonus/index.html': '<script src="../js/play.js"></script>',
+    'game/js/play.js': 'import "engine"; import "./lib.js"; fetch("levels.json?v=1");',
+    'game/js/lib.js': 'new Worker("/workers/run.js")',
+    'game/workers/run.js': 'fetch("map.json")',
+    'game/workers/map.json': '{}', 'game/levels.json': 'first', 'game/bonus/levels.json': 'bonus',
+    'game/js/levels.json': 'not requested',
+    '.soduwork/delivery.json': JSON.stringify({ schemaVersion:1, deliverables:[{ path:'game/index.html', files:['game/js/play.js'] }] }),
+  });
+  const got = await packages.prepare(f.session, f.ids('game/index.html'));
+  assert.deepEqual(got.manifest.files.map(file => file.path), [
+    'game/bonus/index.html', 'game/bonus/levels.json', 'game/index.html', 'game/js/lib.js',
+    'game/js/play.js', 'game/levels.json', 'game/workers/map.json', 'game/workers/run.js',
+  ]);
+});
+
+test('website handoff preflight applies the transfer limit to the actual compressed package', async t => {
+  const limit = 20 * 1024 * 1024;
+  const f = await fixture(t, { 'game/index.html':'<img src="result.png">', 'game/result.png':Buffer.alloc(limit) });
+  const ids = f.ids('game/index.html'), options = { metadataOnly:true, mateWebsite:true, maxOutputBytes:limit };
+  assert.equal((await packages.prepare(f.session, ids, options)).manifest.kind, 'bundle');
+  await fs.writeFile(path.join(f.cwd, 'game/result.png'), require('node:crypto').randomBytes(limit));
+  await assert.rejects(packages.prepare(f.session, ids, options), /20 MB/);
+});
+
 test('IPC denies untrusted frames, returns original bytes and honors canceled save', async t => {
   const f = await fixture(t, { 'report.md': '# Deliver' }), handlers = new Map();
   f.session.historyRow = () => ({ title: '自动归档的会话' });
@@ -262,4 +289,54 @@ test('cloud identity is revalidated after package work and after the native save
   assert.equal((await handlers.get('conversation-delivery-save')(event, 'ref', f.ids('report.md'))).ok, false);
   assert.equal(dialogs, 1);
   await assert.rejects(fs.stat(output), { code: 'ENOENT' });
+});
+
+test('literal examples remain in the original delivery without requiring example files', async t => {
+  const fence = '```';
+  const fixtures = [
+    ['report.html', '<!-- <img src="draft.png"><style>p{background:url(old.png)}</style> -->\n<h1>Report</h1>'],
+    ['guide.md', ['# Guide', '', fence + 'md', '[example](examples/report.md)', fence].join('\n')],
+  ];
+  for (const [name, text] of fixtures) {
+    const f = await fixture(t, { [name]: text });
+    const got = await packages.prepare(f.session, f.ids(name));
+    assert.deepEqual(got.manifest.files.map(file => file.path), [name]);
+    assert.deepEqual(got.bytes, Buffer.from(text));
+  }
+});
+
+test('HTML comment markers in attributes and script strings preserve real dependencies', () => {
+  const html = '<div title="<!--"><img src="one.png"></div>\n' +
+    '<script>const example = "<!--"; fetch("./data.json")</script>\n' +
+    '<!-- <link href="old.css"> -->\n<link href="real.css">';
+  assert.deepEqual(packages.references(html, '.html'), ['one.png', 'real.css', './data.json']);
+});
+
+test('Markdown fences preserve genuine links and images around code samples', () => {
+  const lines = ['[before](intro.md)', '> ~~~~md', '> [example](ignored.md)', '> ~~~', '> ~~~~',
+    '![image](photo.png)', '', '[after][report]', '', '[report]: reports/final.md'];
+  assert.deepEqual(packages.references(lines.join('\r\n'), '.markdown'), ['intro.md', 'photo.png', 'reports/final.md']);
+});
+
+test('missing references in live markup and Markdown prose still block delivery', async t => {
+  for (const [name, text, missing] of [
+    ['report.html', '<!-- old image -->\n<img src="required.png">', 'required.png'],
+    ['guide.md', '~~~\n[example](fake.md)\n~~~\n\n[document](required.md)', 'required.md'],
+  ]) {
+    const f = await fixture(t, { [name]: text });
+    await assert.rejects(packages.prepare(f.session, f.ids(name)), { message: '成果依赖缺失：' + missing });
+  }
+});
+
+test('packages real files next to literal examples and keeps source bytes intact', async t => {
+  for (const [entry, source, real] of [
+    ['report.html', '<!-- <img src="draft.png"> -->\n<link href="site.css"><script src="page.js"></script><img src="hero.png">', ['site.css', 'page.js', 'hero.png']],
+    ['guide.md', '~~~md\n[example](draft.md)\n~~~\n\n[Notes](notes.md) ![Plot](plot.png)', ['notes.md', 'plot.png']],
+  ]) {
+    const f = await fixture(t, { [entry]: source, ...Object.fromEntries(real.map(name => [name, 'fixture'])) });
+    const result = await packages.prepare(f.session, f.ids(entry));
+    assert.deepEqual(result.manifest.files.map(file => file.path).sort(), [entry, ...real].sort());
+    const file = result.manifest.files.find(row => row.path === entry);
+    assert.equal(file.sha256, require('node:crypto').createHash('sha256').update(source).digest('hex'));
+  }
 });

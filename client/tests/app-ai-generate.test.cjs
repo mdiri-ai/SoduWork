@@ -42,6 +42,49 @@ test('contract rejects context, tool, message arrays and out-of-bounds inputs; m
   assert.equal(JSON.parse(f.calls[2][2].body).max_tokens, 1024);
   assert.equal(normalize(defaults).timeoutMs, 30000);
 });
+test('ordinary app calls keep their small budgets even for a large local reasoning model', async () => {
+  const model = { id: 'local:model-' + 'a'.repeat(32), wireModelId: 'private-reasoner',
+    localOnly: true, baseUrl: 'https://private.fixture.invalid/v1', maxOutputTokens: 16384,
+    thinkingMode: 'always', thinkingFormat: 'openai' };
+  const f = fixture({ resolveModel: async () => ({ ok: true, model }) });
+  await f.generate(f.item, { ...defaults, model: model.id });
+  await f.generate(f.item, { ...defaults, model: model.id, requestId: 'explicit-budget', maxOutputTokens: 2048 });
+  assert.deepEqual(f.calls.filter(row => row[0] === 'post').map(row => JSON.parse(row[2].body).max_completion_tokens), [256, 2048]);
+  await assert.rejects(f.generate(f.item, { ...defaults, model: model.id, maxOutputTokens: 16384 }));
+  await assert.rejects(f.generate(f.item, { ...defaults, model: model.id, useModelOutputLimit: true }));
+  const managed = fixture({ useModelOutputLimit: true });
+  await managed.generate(managed.item, defaults);
+  assert.equal(JSON.parse(managed.calls.find(row => row[0] === 'post')[2].body).max_tokens, 256);
+});
+
+test('model-default budgets and explicit app defaults cannot share a request receipt', async () => {
+  const model = { id: 'local:model-' + 'a'.repeat(32), wireModelId: 'private-budget-model',
+    localOnly: true, baseUrl: 'https://private.fixture.invalid/v1', maxOutputTokens: 16384 };
+  const f = fixture({ useModelOutputLimit: true, resolveModel: async () => ({ ok: true, model }) });
+  const params = { ...defaults, model: model.id };
+  assert.equal((await f.generate(f.item, params)).ok, true);
+  assert.equal((await f.generate(f.item, { ...params, maxOutputTokens: 256 })).code, 'APP_AI_REQUEST_CONFLICT');
+  assert.equal((await f.generate(f.item, { ...params, maxOutputTokens: null })).ok, true);
+  const posts = f.calls.filter(row => row[0] === 'post');
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(posts[0][2].body).max_tokens, 16384);
+});
+
+test('empty length-limited reasoning responses report the limit without leaking private reasoning', async () => {
+  for (const content of ['', null]) {
+    const f = fixture({ fetchImpl: async () => Response.json({ choices: [{
+      message: { content, reasoning_content: 'private provider reasoning' }, finish_reason: 'length' }] }) });
+    const result = await f.generate(f.item, defaults);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'APP_AI_EMPTY_RESULT');
+    assert.equal(result.finishReason, 'length');
+    assert.equal(result.text, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /private provider reasoning/);
+  }
+  const f = fixture({ fetchImpl: async () => Response.json({ choices: [{ message: { content: '' }, finish_reason: 'stop' }] }) });
+  assert.equal((await f.generate(f.item, defaults)).code, 'APP_AI_EMPTY_RESULT');
+});
+
 test('parallel repeats of the same request ID are charged once and conflicts are rejected', async () => {
   const f = fixture();
   const [a, b] = await Promise.all([f.generate(f.item, defaults), f.generate(f.item, defaults)]);
@@ -55,9 +98,14 @@ test('quota rejection and missing host authorization never dispatch inference', 
   const g = fixture({ authenticatedIdentityOf: async () => null });
   assert.equal((await g.generate(g.item, defaults)).code, 'APP_AI_UNAVAILABLE'); assert.deepEqual(g.calls, []);
 });
-test('local no-key models bypass Hub admission and omit the Authorization header', async () => {
+test('local no-key models bypass Hub admission, count provider usage once and omit the Authorization header', async t => {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'app-local-usage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = { getPath: () => dir };
   const localRef = 'local:model-' + 'a'.repeat(32);
   const f = fixture({
+    app,
     authorizeAI: async () => { throw Object.assign(Error('quota'), { code: 'TOKEN_QUOTA_EXCEEDED' }); },
     resolveModel: async () => ({ ok: true, localOnly: true,
       model: { id: localRef, wireModelId: 'qwen3', baseUrl: 'http://127.0.0.1:8686/v1', key: '', maxOutputTokens: 1024, localOnly: true } }),
@@ -69,6 +117,14 @@ test('local no-key models bypass Hub admission and omit the Authorization header
   assert.equal('Authorization' in request.headers, false);
   assert.equal(JSON.parse(request.body).model, 'qwen3', 'the private endpoint receives its actual model name');
   assert.equal(result.model, localRef, 'the app result retains only the opaque model identity');
+  assert.deepEqual(await f.generate(f.item, defaults), result);
+  const identity = { hub: 'https://fixture.invalid', clientId: 'device',
+    session: require('./helpers/platform-session-fixture.cjs').sessions().renewed };
+  const accountScope = require('../main/conversation/runtime-segments').scope(identity);
+  const { summary, bySource } = require('../main/agent-runtime/local-usage.cjs')
+    .createLocalUsage(app).read({ ...identity, accountScope }, 7);
+  assert.deepEqual([summary.input, summary.output, summary.tokens, summary.requests], [24, 16, 40, 1]);
+  assert.equal(bySource[0].key, 'app');
 });
 test('local one-shot inference retains the client login requirement', async () => {
   const f = fixture({
@@ -249,6 +305,17 @@ for (const source of ['local', 'Hub']) test('an app without a configured default
   assert.equal(requests.filter(row => row.options.method === 'POST').length, 1);
   const publicRequests = requests.filter(row => row.url.startsWith(identity.hub));
   assert.doesNotMatch(JSON.stringify(publicRequests), /local:model-|sole-private-wire/);
+});
+
+test('a missing pinned Hub provider stops before catalog fallback or inference', async () => {
+  const requests = [];
+  const f = fixture({
+    resolveModel: async () => ({ ok: false, providerPinned: true }),
+    fetchImpl: async url => { requests.push(String(url)); return Response.json({ usable: [] }); },
+  });
+  const result = await f.generate(f.item, defaults);
+  assert.equal(result.code, 'APP_AI_MODEL_UNAVAILABLE');
+  assert.deepEqual(requests, []);
 });
 
 test('deleted scoped defaults and explicit local references stop before catalog fallback or inference', async t => {

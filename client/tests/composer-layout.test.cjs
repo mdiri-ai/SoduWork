@@ -13,6 +13,14 @@ const css = read('components/panels/work-composer.css');
 const chatCss = read('components/panels/panels-chat.css');
 const intentCss = read('components/panels/work-intent.css');
 
+test('workspace and titlebar styles read the compose stage without searching the document', () => {
+  for (const file of ['workspace/workspace-navigation.css', 'skin-manager/skin-flow.css']) {
+    const styles = read('components/' + file);
+    assert.doesNotMatch(styles, /:has\([^)]*#composePanel/, file);
+    assert.match(styles, /\[data-compose-stage=["']compose["']\]/, file);
+  }
+});
+
 test('new composer groups add/access/workspace separately from compact model and Agent controls', () => {
   assert.match(composer, /querySelector\('\.wc-tools'\)\.appendChild\(more\)/);
   assert.match(composer, /toolbarContext\.insertBefore\(permission, workspace\)/);
@@ -28,11 +36,27 @@ test('new composer groups add/access/workspace separately from compact model and
 
 test('active model trigger is compact without shrinking its label or model list', () => {
   assert.match(chatCss, /\.nmodel\{[^}]*max-width:136px/);
-  assert.match(chatCss, /\.nmodel-button\{[^}]*max-width:100%[^}]*gap:4px[^}]*font-size:max\(var\(--font-min-readable,\s*14\.5px\),\s*13px\)/);
+  assert.match(chatCss, /\.nmodel-button\{[^}]*max-width:100%[^}]*gap:4px[^}]*font-size:max\(var\(--font-min-readable,\s*14\.5px\),\s*var\(--ui-font-13,\s*13px\)\)/);
   assert.match(chatCss, /\.nmodel-button>span\{[^}]*min-width:0[^}]*text-overflow:ellipsis/);
   assert.match(chatCss, /\.nmodel-button>svg\{[^}]*width:12px;height:12px;flex:none/);
   assert.match(chatCss, /@media\(max-width:480px\)\{\.nmodel\{max-width:96px/);
   assert.match(chatCss, /\.nmodel-pop\{[^}]*width:min\(368px,calc\(100vw - 28px\)\)/);
+});
+
+test('model labels distinguish sources without repeating billing and protocol metadata', () => {
+  const window = {};
+  require('node:vm').runInNewContext(read('components/panels/panels-compose-model-picker.js'), { window });
+  const { modelPresentation } = window.ComposeModelPicker;
+  const runtime = { id: 'codex-harness', modelMode: 'managed' };
+  const model = { label: 'shared-model', providerKind: 'openai-compat', providerName: 'Test gateway' };
+  const local = modelPresentation(runtime, { ...model, name: 'local:test', own: true });
+  const account = modelPresentation(runtime, { ...model, own: true, keyFrom: 'mine' });
+  assert.equal(local.subtitle, '本机 · Test gateway');
+  assert.equal(account.subtitle, '账号 · Test gateway');
+  assert.match(account.details, /账号添加的模型.*Test gateway.*OpenAI 兼容.*自己的额度/);
+  assert.doesNotMatch(local.details, /local:test/);
+  assert.equal(modelPresentation({ vendorModels: true }, model).subtitle, 'SoduWork · Test gateway');
+  assert.equal(modelPresentation({ vendorModels: true }, model, true).subtitle, 'Test gateway');
 });
 
 test('plus menu uses real file and plugin entry points', () => {
@@ -47,9 +71,28 @@ test('plus menu uses real file and plugin entry points', () => {
   assert.match(shell, /pluginSection\('nchatMorePlugins', 'nchatPlugins'\)/);
 });
 
-test('default and active chat composers open menus into available space', () => {
-  assert.match(css, /data-stage='compose'.*#cpMorePop\{top:calc\(100% \+ 9px\);bottom:auto/s);
-  assert.match(css, /\.wc-chat-more-pop\{left:0;bottom:calc\(100% \+ 9px\);top:auto/);
+test('add and mention menus align with the composer and stay within the workspace', () => {
+  const {place} = require('../components/panels/compose-candidate-navigation');
+  const view = {innerWidth: 1000, innerHeight: 800};
+  const menu = {style: {}};
+  const host = {
+    closest: () => ({getBoundingClientRect: () => ({left: 200, top: 0, right: 960, bottom: 780})}),
+    getBoundingClientRect: () => ({left: 240, width: 680, top: 365, bottom: 505}),
+  };
+  place(menu, host, view);
+  assert.equal(menu.style.width, '680px');
+  assert.equal(menu.style.left, '240px');
+  assert.equal(menu.style.bottom, '440px');
+  assert.equal(menu.style.top, 'auto');
+  host.getBoundingClientRect = () => ({left: 180, width: 830, top: 100, bottom: 240});
+  place(menu, host, view);
+  assert.equal(menu.style.left, '208px');
+  assert.equal(menu.style.width, '744px');
+  assert.equal(menu.style.top, '245px');
+  assert.equal(menu.style.bottom, 'auto');
+});
+
+test('default and active chat composers retain their input and toolbar dimensions', () => {
   assert.match(css, /work-composer\.cp-box\{width:min\(800px/);
   assert.match(css, /cp-box>\.wc-input\{height:auto;min-height:98px/);
   assert.match(css, /cp-box>\.wc-toolbar\{min-height:43px/);
@@ -80,13 +123,19 @@ test('transcript and composer share column width and responsive gutters without 
   assert.match(chatCss, /@container chat-column \(max-width:380px\)\{\.nchat-inner,\.nchat-foot\{--nchat-column-gutter:10px\}\}/);
 });
 
+test('a session memory chip pauses the rotating hint and restores the in-field placeholder', () => {
+  assert.match(css, /\.work-composer:has\(> \.cmem-context-chip\) \.wc-placeholder-rail[^{]*\{[^}]*visibility:hidden/);
+  assert.match(css, /\.work-composer:has\(> \.cmem-context-chip\) \.wc-placeholder-track[^{]*\{[^}]*animation-play-state:paused/);
+  assert.match(css, /\.work-composer:has\(> \.cmem-context-chip\)>\.wc-input::placeholder\{color:var\(--ink-5\)/);
+});
+
 test('rotating placeholder yields to composer overlays', () => {
   assert.match(shell, /<kbd>\/<\/kbd>/);
   assert.match(shell, /<kbd>#<\/kbd>/);
   assert.match(shell, /<kbd>@<\/kbd>/);
   assert.match(shell, /\\u544a\\u8bc9 SoduWork \\u4f60\\u60f3\\u5b8c\\u6210\\u4ec0\\u4e48\\u2026/);
-  assert.match(css, /wc-placeholder-item\.wc-placeholder-title\{[^}]*font-family:var\(--font-ui\);font-size:13\.5px;font-weight:400/);
-  assert.match(css, /cp-box>\.wc-placeholder-rail\{[^}]*--wc-placeholder-step:28px;font-size:13\.5px/);
+  assert.match(css, /wc-placeholder-item\.wc-placeholder-title\{[^}]*font-family:var\(--font-ui\);font-size:var\(--ui-font-13-5,\s*13\.5px\);font-weight:400/);
+  assert.match(css, /cp-box>\.wc-placeholder-rail\{[^}]*--wc-placeholder-step:28px;font-size:var\(--ui-font-13-5,\s*13\.5px\)/);
   assert.match(css, /wc-placeholder-item\{[^}]*font-weight:400/);
   assert.match(css, /\.work-composer:has\(\.nplugin-strip:not\(\[hidden\]\)\) \.wc-placeholder-rail/);
   assert.match(css, /\.work-composer:has\(\.cp-skill-tags\.show\) \.wc-placeholder-rail/);

@@ -1,8 +1,9 @@
 (function (global) {
   'use strict';
   const context = {
+    creationStarter: true,
     get _rememberComposeDraft() { return _rememberComposeDraft; },
-    get makeDraft() { return makeDraft; },
+    get makeDraft() { return submitStarter; },
     get _openRequirementPicker() { return _openRequirementPicker; },
     get _attachments() { return _attachments; }, set _attachments(value) { _attachments = value; },
     get _loadCapabilities() { return _loadCapabilities; },
@@ -25,7 +26,7 @@
     get _renderCapabilities() { return _renderCapabilities; },
     get _plugins() { return _plugins; },
     get _workspace() { return _workspace; },
-    get _mode() { return _mode; },
+    get _mode() { return draftAccessMode(); },
     get _capLoading() { return _capLoading; },
     get _accessConsent() { return _accessConsent; },
     get _bind() { return _bind; },
@@ -68,11 +69,25 @@
   let _accessExplicit = false, _legacyMode = 'full';
   const _accessConsent = global.ComposeSurface.createAccessConsent?.({ api: _setupApi,
     select: mode => { _mode = mode; _accessExplicit = true; },
-    remember: mode => global.AccessPreferences?.remember?.(mode), paint: _paintSetup,
+    paint: _paintSetup,
     say: message => { if (typeof petSay === 'function') petSay(message); } });
   global.AccessPreferences?.subscribe?.(value => {
     if (!_accessExplicit && !_accessConsent?.busy()) { _mode = value.mode; _paintSetup(); }
   });
+  function allowDraftAccess(adapterId) {
+    // Draft consent never authorizes a downgrade to a CLI's own permissions.
+    if (_accessConsent?.busy()) return false;
+    const mode = draftAccessMode() || _mode;
+    if (mode !== 'readonly' && !(mode === 'full' && _accessExplicit)) return true;
+    if (global.ComposeRuntime?.accessSupported?.(mode, adapterId)) return true;
+    global.petSay?.('该底座无法确认所选权限。请先调整权限，或选择支持该权限的底座。');
+    return false;
+  }
+  function draftAccessMode() {
+    if (_accessExplicit) return _mode;
+    const preference = global.AccessPreferences?.snapshot?.();
+    return preference?.loaded ? preference.mode : undefined;
+  }
   let _setupRevision = 0;
   let _intent = null;
   let _pluginMention = null;  // The starter supports slash work actions and published enterprise plugins on the first turn.
@@ -81,6 +96,7 @@
   let _pluginSelectSeq = 0;
   let _menuSelectionSeq = 0;
   let _composeViewSeq = 0;
+  let _submittingView = null;
   let _closeRequirementPicker = () => {};
   // Every navigation from the history list gets its own ticket.  A user can
   // click A and then B before the first IPC open has returned; the native
@@ -96,6 +112,20 @@
   function _setupApi() {
     return global.soduWorkAPI && (global.soduWorkAPI.conversationSession || global.soduWorkAPI.piSession);
   }
+  async function _readyDirectoryPreferences() {
+    const view = _composeViewSeq, directory = JSON.stringify([_workspace.direct, _workspace.dir]);
+    const owner = global.SoduWorkAPI?.taskStorageKey?.('ops');
+    const execution = global.ComposeExecution?.revision?.();
+    const switching = global.ComposeRuntime?.pendingSelection?.();
+    if (switching && !await switching) return false;
+    const selection = global.ComposeDirectoryPreferences?.selectionRevision?.();
+    const adapter = global.ComposeRuntime?.value?.();
+    const ready = await global.ComposeDirectoryPreferences?.ready();
+    return ready !== false && !global.ComposeRuntime?.pendingSelection?.() && view === _composeViewSeq && directory === JSON.stringify([_workspace.direct, _workspace.dir]) &&
+      (selection === undefined ? adapter === global.ComposeRuntime?.value?.()
+        : selection === global.ComposeDirectoryPreferences?.selectionRevision?.()) &&
+      owner === global.SoduWorkAPI?.taskStorageKey?.('ops') && execution === global.ComposeExecution?.revision?.();
+  }
   /* Synchronize manual directory selection/clearing with recent workspace storage; failure does not invalidate the current choice. */
   function _syncRecentWorkspace(action) {
     const args = Array.prototype.slice.call(arguments, 1);
@@ -110,6 +140,8 @@
     }
   }
   function _bindSetup(p) {
+    global.ComposeDirectoryPreferences?.bind({ workspace: () => _workspace,
+      say: message => global.petSay?.(message) });
     global.ComposeExecution?.bind(p, _paintSetup);
     const open = (buttonId, popId) => {
       const button = p.querySelector('#' + buttonId);
@@ -123,7 +155,10 @@
           pop.classList.add('show');
           button.setAttribute('aria-expanded', 'true');
           if (popId === 'cpPermissionPop') WorkComposer.placeMore(button, pop);
-          if (popId === 'cpRuntimePop') WorkComposer.placeRuntime(button, pop);
+          if (popId === 'cpRuntimePop') {
+            WorkComposer.syncRuntimePicker?.(pop, true);
+            WorkComposer.placeRuntime(button, pop);
+          }
         }
       });
     };
@@ -131,9 +166,22 @@
     open('cpWorkspace', 'cpWorkspacePop');
     open('cpPermission', 'cpPermissionPop');
     open('cpAbility', 'cpAbilityPop');
+    p.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || !p.querySelector('#cpRuntimePop.show')) return;
+      event.preventDefault(); event.stopPropagation();
+      _closeSetupPops();
+      p.querySelector('#cpRuntime').focus();
+    });
+    p.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || !p.querySelector('#cpPermissionPop.show')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      _closeSetupPops();
+      p.querySelector('#cpPermission').focus();
+    }, true);
     p.querySelectorAll('.wc-popover').forEach((pop) => pop.addEventListener('click', (event) => event.stopPropagation()));
     if (global.ComposeRuntime) ComposeRuntime.bind(p, {
-      api: _setupApi,
+      api: _setupApi, allowAccess: allowDraftAccess,
       say: (message) => { if (typeof petSay === 'function') petSay(message); },
       close: _closeSetupPops,
       refresh: _paintSetup,
@@ -144,6 +192,7 @@
       if (row.dataset.workspace === 'temp') {
         _setupRevision += 1;
         _workspace = { ..._workspace, dir: '', name: '默认工作区', direct: false, workspaceSource: '' };
+        void global.ComposeDirectoryPreferences?.begin();
         /* Explicitly clearing the inherited directory also clears recent selection so later conversations do not restore it. */
         _syncRecentWorkspace('clear');
         _paintSetup();
@@ -157,16 +206,13 @@
     });
     p.querySelector('#cpPermissionPop').addEventListener('click', (event) => {
       const row = event.target.closest('[data-mode]');
-      if (!row || row.disabled || !global.ComposeRuntime?.accessSupported?.()) return;
+      if (!row || row.disabled || !global.ComposeRuntime?.accessSupported?.(row.dataset.mode)) return;
       _setupRevision += 1;
+      const anchor = global.WorkComposer?.permissionAnchor?.(p.querySelector('#cpPermission'), event.currentTarget);
       _closeSetupPops();
       const mode = ['standard', 'readonly', 'full'].includes(row.dataset.mode) ? row.dataset.mode : 'standard';
-      if (_accessConsent) return _accessConsent.choose(mode, global.ComposeRuntime.value(), (() => {
-        const rect = p.querySelector('#cpPermission')?.getBoundingClientRect();
-        return rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height,
-          screenX: Number(global.screenX) + rect.left, screenY: Number(global.screenY) + rect.top } : undefined;
-      })());
-      if (mode !== 'full') { _mode = mode; _accessExplicit = true; void global.AccessPreferences?.remember?.(mode); _paintSetup(); }
+      if (_accessConsent) return _accessConsent.choose(mode, global.ComposeRuntime.value(), anchor);
+      if (mode !== 'full') { _mode = mode; _accessExplicit = true; _paintSetup(); }
     });
   }
   function _closeSetupPops() {
@@ -189,7 +235,7 @@
     if (cached) {
       _plugins = ChatPluginMention.normalizeCatalog(cached).filter(item => item.installed || item.personal);
       _renderMorePlugins();
-    } else if (list) list.innerHTML = '<span>正在加载插件…</span>';
+    } else if (list) list.innerHTML = '<span class="wc-more-loading">正在加载插件…</span>';
     try {
       const result = await WorkComposer.loadMenuPlugins(force);
       if (!current()) return;
@@ -231,6 +277,8 @@
     const api = _setupApi();
     if (!api) return;
     _setupRevision += 1;
+    const revision = _setupRevision, view = _composeViewSeq, owner = global.SoduWorkAPI?.taskStorageKey?.('ops');
+    const current = () => revision === _setupRevision && view === _composeViewSeq && owner === global.SoduWorkAPI?.taskStorageKey?.('ops');
     try {
       const picker = typeof api.pickCwd === 'function' ? api.pickCwd : api.pickWorkdir;
       /* Re-opening the picker starts from the user's previous choice — the current
@@ -242,9 +290,12 @@
           if (recent && recent.ok && recent.dir) startDir = recent.dir;
         } catch (_) { /* root fallback is fine */ }
       }
+      if (!current()) return;
       const result = await picker(startDir ? { defaultPath: startDir } : {});
+      if (!current()) return;
       if (result && result.ok) {
         _workspace = { ..._workspace, dir: result.dir || '', name: result.name || '所选文件夹', direct: true, workspaceSource: '' };
+        void global.ComposeDirectoryPreferences?.begin();
         /* The main process validates and persists manually selected directories for future cold-start conversations. */
         if (result.dir) _syncRecentWorkspace('set', result.dir, _workspace.name);
       }
@@ -268,10 +319,10 @@
     return Promise.race([Promise.resolve(value), timeout]).finally(() => clearTimeout(timer));
   }
   function _enrichSkillIcons(skills, requestKey) {
-    if (!global.ComposeSkills || typeof ComposeSkills.withPluginIcons !== 'function' ||
+    if (!skills.some(item => !item.icon) || !global.ComposeSkills || typeof ComposeSkills.withPluginIcons !== 'function' ||
         !global.SoduWorkAPI || typeof SoduWorkAPI.pluginCatalog !== 'function') return;
     const iconSeq = ++_skillIconSeq;
-    Promise.resolve().then(() => SoduWorkAPI.pluginCatalog()).then((catalog) => {
+    Promise.resolve().then(() => (global.WorkComposer?.loadMenuPlugins?.() || global.SoduWorkAPI.pluginCatalog())).then((catalog) => {
       if (iconSeq !== _skillIconSeq || requestKey !== _capabilityRequestKey) return;
       const decorated = ComposeSkills.withPluginIcons(skills, catalog);
       _skills = decorated;
@@ -328,6 +379,7 @@
       try {
         const result = await _awaitCapability(api.capabilities({ force: force === true,
           adapterId: global.ComposeRuntime?.value?.() || 'pi', modelName: _pickedModel,
+          modelProviderId: global.ComposeModelPicker?.value?.().providerId || '',
           executionLocation: global.ComposeExecution?.value?.() || 'local' }));
         if (requestEpoch !== _capabilityEpoch) return;
         if (!result || result.ok === false) {
@@ -414,23 +466,34 @@
     p.dataset.tab = 'one';
     setTimeout(() => {
       const input = p.dataset.stage === 'chat'
-        ? p.querySelector('#nchatInput') || p.querySelector('#cpInput')
+        ? p.querySelector('#nchatInput') || p.querySelector('[data-first-send-record] .nchat-scroll') || p.querySelector('#cpInput')
         : p.querySelector('#cpInput') || p.querySelector('#nchatInput');
       if (input) input.focus();
     }, 40);
   }
-  async function _enterChat(text, chatId, intentOptions) {
+  function advanceStarterView() {
+    _composeViewSeq++;
+    if (_submittingView !== null) {
+      _submittingView = null;
+      document.getElementById('cpGo')?.setAttribute('aria-busy', 'false');
+    }
+  }
+  function _leaveStarterForHistory() {
+    global.ComposeDirectoryPreferences?.stop();
+    _accessConsent?.reset();
+    if (global.SessionMemoryEntry) SessionMemoryEntry.clear();
+    advanceStarterView();
+    _pluginResolveSeq += 1;
+    _pluginSelectSeq += 1;
+    _pluginResolveBusy = false;
+    _pluginSelectError = '';
+    _pluginSelectTask = Promise.resolve();
+  }
+  async function _enterChat(text, chatId, intentOptions, homeDraft) {
     const p = _panel();
     if (chatId) {
-      _accessConsent?.reset();
-      if (global.SessionMemoryEntry) SessionMemoryEntry.clear();
-      _composeViewSeq += 1;
-      _pluginResolveSeq += 1;
-      _pluginSelectSeq += 1;
-      _pluginResolveBusy = false;
-      _pluginSelectError = '';
-      _pluginSelectTask = Promise.resolve();
-      p.dataset.stage = 'chat';
+      _leaveStarterForHistory();
+      global.ComposeSurface.setStage(p, 'chat');
       return global.NativeChat
         ? NativeChat.enter('', String(chatId), { ...(intentOptions || {}),
           sidebarProjectId: (intentOptions && intentOptions.sidebarProjectId) || '',
@@ -438,10 +501,13 @@
           chatTitle: (intentOptions && intentOptions.chatTitle) || '' }) : false;
     }
     if (_pluginResolveBusy) return false;
+    if (!await _readyDirectoryPreferences()) return false;
+    const choiceRevision = global.ComposeDirectoryPreferences?.selectionRevision?.();
+    const sameChoice = () => choiceRevision === global.ComposeDirectoryPreferences?.selectionRevision?.();
     const selectedSkills = [...new Set(_skillPicker?.selected() || [])];
     if (global.ComposeExecution?.value() === 'cloud') {
       const cloudViewSeq = _composeViewSeq;
-      const accepted = await global.ComposeExecution.start({ text, isCurrent: () => cloudViewSeq === _composeViewSeq,
+      const accepted = await global.ComposeExecution.start({ text, isCurrent: () => cloudViewSeq === _composeViewSeq && sameChoice(),
         inputPreparation: intentOptions?.inputPreparation,
         prepare: async () => {
           await _pluginSelectTask;
@@ -455,40 +521,48 @@
         } });
       if (cloudViewSeq !== _composeViewSeq) return false;
       if (accepted) {
-        p.dataset.stage = 'chat'; _attachments?.clear(); _entryContextPrompts = []; _entryPluginEditId = "";
+        global.ComposeDirectoryPreferences?.stop();
+        global.ComposeSurface.setStage(p, 'chat'); _attachments?.clear(); _entryContextPrompts = []; _entryPluginEditId = "";
         _pluginMention?.clear?.();
         _skillPicker?.consume(selectedSkills);
         _accessConsent?.reset(); global.SessionMemoryEntry?.clear();
       }
       return accepted;
     }
-    // Capabilities are loaded as soon as the composer opens. Let model
-    // discovery settle first so the warmup uses the concrete default model,
-    // then fence NativeChat on that same request before entering the chat.
+    // Capabilities start loading when the composer opens. A plain first turn
+    // can show its prompt while the same checks finish, before native admission.
     const viewSeq = _composeViewSeq;
     const ownerScope = global.SoduWorkAPI?.taskStorageKey?.('ops') || '';
     const adapterId = global.ComposeRuntime?.value?.() || 'pi';
     const executionRevision = global.ComposeExecution?.revision?.();
+    const directory = JSON.stringify([_workspace.direct, _workspace.dir]);
     const currentEntry = () => viewSeq === _composeViewSeq &&
       ownerScope === (global.SoduWorkAPI?.taskStorageKey?.('ops') || '');
     // Preparation can await permission, plugins and models. Changing location
     // or Agent invalidates this send; keep its draft instead of starting the
     // previously selected local runtime under the new visible controls.
-    const current = () => currentEntry() && global.ComposeExecution?.value?.() !== 'cloud' &&
+    const current = () => currentEntry() && sameChoice() && global.ComposeExecution?.value?.() !== 'cloud' &&
+      directory === JSON.stringify([_workspace.direct, _workspace.dir]) &&
       global.ComposeExecution?.revision?.() === executionRevision && (global.ComposeRuntime?.value?.() || 'pi') === adapterId;
     await global.ComposeModelPicker?.ready?.();
     if (!current()) return false;
-    await _capabilityPromise.catch(() => {});
-    if (!current()) return false;
+    const preview = _capLoading && homeDraft && !intentOptions?.intent && !_entryPluginEditId &&
+      !homeDraft.files?.length && !selectedSkills.length && !_pluginMention?.selected()?.length &&
+      global.__deskPanel !== 'chatbar' && typeof _setupApi()?.startFirstSend === 'function';
+    if (!preview) {
+      await _capabilityPromise.catch(() => {});
+      if (!current()) return false;
+    }
     if (_accessConsent && !await _accessConsent.ready()) return false;
     await _pluginSelectTask;
     await global.ComposeRuntime?.ready?.();
     if (!current()) return false;
+    if (global.FirstChatReadiness?.canStart() === false) return false;
     if (intentOptions?.intent === 'goal' && global.ComposeRuntime?.goalSupported?.() === false) {
       if (typeof petSay === 'function') petSay('当前 Agent 暂不支持目标模式，请选择其他 Agent 或取消目标后发送');
       return false;
     }
-    const accessPreference = await global.AccessPreferences?.ready?.();
+    const accessPreference = _accessExplicit ? null : await (global.AccessPreferences?.refresh?.() ?? global.AccessPreferences?.ready?.());
     if (!current()) return false;
     if (!_accessExplicit && accessPreference) _mode = accessPreference.mode;
     if (_pluginSelectError) return false;
@@ -496,7 +570,12 @@
     const resolveSeq = ++_pluginResolveSeq;
     let initialPlugins = [];
     try {
-      if (selectedPlugins.length) {
+      if (homeDraft?.creation?.kind) {
+        _pluginResolveBusy = true;
+        const item = await global.SoduWorkCreation.resolve(context, homeDraft.creation, text, _attachments?.names() || []);
+        if (!item || !current()) return false;
+        initialPlugins = [item];
+      } else if (selectedPlugins.length) {
         _pluginResolveBusy = true;
         const prepared = await _pluginMention.resolve(
           chatId || '', (intentOptions && intentOptions.projectId) || '', text, {
@@ -515,11 +594,20 @@
     }
     if (resolveSeq !== _pluginResolveSeq) return false;
     if (!current()) return false;
-    const attachmentRefs = _attachments ? await _attachments.refs(_setupApi()) : [];
+    const unreadable = homeDraft?.files?.length && !intentOptions?.intent ? [] : undefined;
+    const attachmentRefs = _attachments ? await _attachments.refs(_setupApi(), { unreadable }) : [];
+    if (!current() || homeDraft && !homeDraft.isCurrent()) return false;
+    if (unreadable?.length || unreadable && !attachmentRefs.length) {
+      const files = (unreadable.length ? unreadable : homeDraft.files.map(file => file.name)).join('、');
+      const key = attachmentRefs.length ? 'workspace.firstSend.skippedFiles' : 'workspace.firstSend.checkFiles';
+      const template = attachmentRefs.length ? '已跳过无法读取的附件「{files}」。' : '无法读取附件「{files}」，请重新选择。';
+      global.petSay?.(global.SoduWorkI18n?.t?.(key, template, { files }) || template.replace('{files}', () => files));
+      if (!attachmentRefs.length) return false;
+    }
     const libraryItemIds = _attachments ? _attachments.libraryItems() : [];
     await global.ComposeRuntime?.ready?.();
     if (await global.ComposeModelPicker?.ready?.() === false) {
-      if (typeof petSay === 'function') petSay('默认模型暂不可用，请选择其他模型');
+      if (typeof petSay === 'function') petSay(global.ComposeModelPicker?.unavailableReason?.() || '默认模型暂不可用，请选择其他模型');
       return false;
     }
     if (!current()) return false;
@@ -529,21 +617,48 @@
       if (typeof petSay === 'function') petSay('当前 Agent 暂不支持目标模式，请选择其他 Agent 或取消目标后发送');
       return false;
     }
-    p.dataset.stage = 'chat';
+    if (homeDraft && !homeDraft.isCurrent()) return false;
+    if (!allowDraftAccess(adapterId)) return false;
+    if (adapterId === 'freehand' && (global.ComposeRuntime?.location?.() !== 'local' ||
+        !global.ComposeRuntime.accessSupported('full') || draftAccessMode() !== 'full')) {
+      global.petSay?.('FreeHand 仅支持本机对话，请先确认本次会话的完全访问权限');
+      return false;
+    }
+    global.ComposeSurface.setStage(p, 'chat');
+    // An unread device preference belongs to the main process; the paint fallback is not a user choice.
+    const accessSupported = global.ComposeRuntime?.accessSupported?.();
+    const selectedAccess = accessSupported && (_accessExplicit || accessPreference) ? _mode : '';
     const modelSelection = global.ComposeModelPicker
       ? ComposeModelPicker.value() : { modelName: _pickedModel, reasoningEffort: '', thinkingLevel: '' };
+    const directoryPreference = global.ComposeDirectoryPreferences?.capture();
+    if (preview) {
+      homeDraft = { ...homeDraft, adapterId, readyCapabilities: async () => {
+        // A cold model selection can replace the initial probe with one
+        // coalesced retry. Never dispatch the previous probe's selections.
+        const initial = _capabilityPromise;
+        await initial.catch(() => {});
+        if (!current()) return null;
+        if (_capabilityPromise !== initial) await _capabilityPromise.catch(() => {});
+        if (_capLoading || !current() || !homeDraft.isCurrent() || !allowDraftAccess(adapterId)) return null;
+        return [..._pickedCapabilities];
+      } };
+    }
     const accepted = global.NativeChat ? await NativeChat.enter(text || '', chatId || '', Object.assign({
       adapterId,
       modelName: modelSelection.modelName,
+      // Identical model names across providers are distinct rows: the picked
+      // row's providerId must reach the session so the Hub proxy resolves the
+      // exact provider instead of the first same-named one.
+      modelProviderId: modelSelection.providerId || '',
       reasoningEffort: modelSelection.reasoningEffort,
       thinkingLevel: modelSelection.thinkingLevel || '',
       capabilities: [..._pickedCapabilities],
       skills: selectedSkills,
       cwd: _workspace.direct ? _workspace.dir : '',
       workspaceLabel: _workspace.direct ? _workspace.name : '默认工作区',
-      mode: global.ComposeRuntime?.accessSupported?.() ? (_mode === 'readonly' ? 'readonly' : 'full') : _legacyMode,
-      accessMode: global.ComposeRuntime?.accessSupported?.() ? _mode : '',
-      ...(global.ComposeRuntime?.accessSupported?.() && _mode === 'full' ? _accessConsent?.options() : {}),
+      mode: accessSupported ? (selectedAccess === 'readonly' ? 'readonly' : 'full') : _legacyMode,
+      accessMode: selectedAccess,
+      ...(selectedAccess === 'full' ? _accessConsent?.options() : {}),
       attachments: attachmentRefs,
       libraryItemIds,
       initialPlugins,
@@ -552,9 +667,11 @@
       sidebarProjectName: _workspace.sidebarProjectName || '',
       projectId: _workspace.projectId || '',
       ...(global.SessionMemoryEntry ? SessionMemoryEntry.options() : {}),
-    }, intentOptions || {})) : false;
+    }, intentOptions || {}), homeDraft) : false;
     if (!accepted) return false;
+    global.ComposeDirectoryPreferences?.remember(directoryPreference);
     if (!current()) return false;
+    global.ComposeDirectoryPreferences?.stop();
     // A selected Skill belongs to this first message only.  Keep the
     // composer state clean after a successful new-session send so the next
     // turn does not silently inherit the previous Skill chip.
@@ -573,12 +690,15 @@
     if (global.ComposeExecution?.value?.() === 'cloud') {
       global.petSay?.('云端需求请在需求池安排执行'); return;
     }
+    if (!await _readyDirectoryPreferences()) return;
+    const choiceRevision = global.ComposeDirectoryPreferences?.selectionRevision?.();
     const view = _composeViewSeq, owner = global.SoduWorkAPI?.taskStorageKey?.('ops') || '';
     const revision = global.ComposeExecution?.revision?.(), setup = _setupRevision;
     const adapterId = global.ComposeRuntime?.value?.() || 'pi';
     const current = () => view === _composeViewSeq && owner === (global.SoduWorkAPI?.taskStorageKey?.('ops') || '') &&
       p.classList.contains('show');
-    const ready = () => current() && p.dataset.stage === 'compose' && setup === _setupRevision &&
+    const ready = () => current() && choiceRevision === global.ComposeDirectoryPreferences?.selectionRevision?.() &&
+      p.dataset.stage === 'compose' && setup === _setupRevision &&
       revision === global.ComposeExecution?.revision?.() && global.ComposeExecution?.value?.() !== 'cloud' &&
       adapterId === (global.ComposeRuntime?.value?.() || 'pi');
     if (button) button.disabled = true;
@@ -587,34 +707,36 @@
       if (!ready()) return;
       const modelReady = await global.ComposeModelPicker?.ready?.();
       if (!ready()) return;
-      if (modelReady === false) { global.petSay?.('默认模型暂不可用，请选择其他模型'); return; }
+      if (modelReady === false) { global.petSay?.(global.ComposeModelPicker?.unavailableReason?.() || '默认模型暂不可用，请选择其他模型'); return; }
       if (_accessConsent && !await _accessConsent.ready()) return;
-      if (!ready()) return;
+      if (!ready() || !allowDraftAccess(adapterId)) return;
       _closeSetupPops(); _rememberComposeDraft();
-      const selection = () => {
+      const supportsAccess = () => Boolean(global.ComposeRuntime?.accessSupported?.());
+      const selection = accessSupported => {
         const model = global.ComposeModelPicker?.value?.() || { modelName: _pickedModel };
-        const accessSupported = global.ComposeRuntime?.accessSupported?.();
+        const selectedAccess = accessSupported ? draftAccessMode() || '' : '';
         return {
-          adapterId: global.ComposeRuntime?.value?.() || 'pi', ...model,
+          adapterId: global.ComposeRuntime?.value?.() || 'pi', ...model, modelProviderId: model.providerId || '',
           modelLabel: global.ComposeModelPicker?.label?.() || model.modelName || '',
           cwd: _workspace.direct ? _workspace.dir : '', workspaceLabel: _workspace.name,
           projectId: _workspace.projectId || '', repoId: _workspace.repoId || '',
           sidebarProjectId: _workspace.sidebarProjectId || '', sidebarProjectName: _workspace.sidebarProjectName || '',
           capabilities: [..._pickedCapabilities], pluginEditId: _entryPluginEditId, contextPrompts: _entryContextPrompts.slice(),
-          mode: accessSupported ? (_mode === 'readonly' ? 'readonly' : 'full') : _legacyMode,
-          accessMode: accessSupported ? _mode : '',
-          ...(accessSupported && _mode === 'full' ? _accessConsent?.options() : {}),
+          mode: accessSupported ? (selectedAccess === 'readonly' ? 'readonly' : 'full') : _legacyMode,
+          accessMode: selectedAccess,
+          ...(selectedAccess === 'full' ? _accessConsent?.options() : {}),
           ...(global.SessionMemoryEntry?.options?.() || {}),
         };
       };
-      const sessionOptions = selection(), selectionKey = JSON.stringify(sessionOptions);
+      const accessSupported = supportsAccess();
+      const sessionOptions = selection(accessSupported), selectionKey = JSON.stringify(sessionOptions);
       // Reuse the task picker above the untouched starter; mount the chat only after explicit confirmation.
       _closeRequirementPicker();
       const surface = ComposeSurface.requirementPickerHost(p, button);
       const remove = () => { surface.destroy(); _closeRequirementPicker = () => {}; };
       _closeRequirementPicker = () => { NativeChat.closeTaskPicker(surface.host); remove(); };
       const canConfirm = isCurrent => {
-        if (!isCurrent() || !ready() || JSON.stringify(selection()) !== selectionKey) {
+        if (!isCurrent() || !ready() || supportsAccess() !== accessSupported || JSON.stringify(selection(accessSupported)) !== selectionKey) {
           _closeRequirementPicker();
           if (current()) global.petSay?.('执行设置已变化，请重新添加需求');
           return false;
@@ -625,7 +747,7 @@
         onClose: remove, canConfirm,
         onConfirm: isCurrent => {
           if (!canConfirm(isCurrent)) return false;
-          _rememberComposeDraft(); remove(); p.dataset.stage = 'chat'; return true;
+          _rememberComposeDraft(); remove(); global.ComposeSurface.setStage(p, 'chat'); return true;
         },
       });
       if (button) button.disabled = false;
@@ -637,15 +759,49 @@
       }
     } finally { if (button) button.disabled = false; }
   }
+  async function submitStarter() {
+    const view = _composeViewSeq;
+    if (_submittingView === view) return;
+    _submittingView = view;
+    const button = document.getElementById('cpGo');
+    button?.setAttribute('aria-busy', 'true');
+    try {
+      return await makeDraft();
+    } finally {
+      if (_submittingView === view) {
+        _submittingView = null;
+        button?.setAttribute('aria-busy', 'false');
+      }
+    }
+  }
   async function makeDraft() {
+    const requestedAt = Date.now();
     const input = document.getElementById('cpInput');
+    const submittedInput = input?.value;
     const originalText = _attachments?.submissionText?.(input?.value) ?? String(input?.value || '');
     const submittedFiles = _attachments?.files?.().slice() || [];
     const fileIdentity = file => global.ConversationAttachments?.fileIdentity?.(file) ?? file;
     const submittedIdentities = submittedFiles.map(fileIdentity);
+    const submittedSkills = _skillPicker?.selected() || [];
+    const creators = global.SoduWorkCreation;
+    const chatMode = !creators || (_intent?.current?.(originalText)?.mode || 'chat') === 'chat';
+    const creation = creators?.prepare(context, originalText, submittedFiles,
+      !_entryContextPrompts.length && chatMode && originalText === submittedInput);
+    if (creation === false) return;
+    if (creation?.kind && !chatMode) {
+      global.petSay?.('请先退出创建再切换对话模式');
+      return;
+    }
+    const sameHomeDraft = () => {
+      const files = _attachments?.files?.() || [];
+      return (!creators || creators.current(context) === creation) && input?.value === submittedInput &&
+        files.length === submittedIdentities.length && files.every((file, i) => fileIdentity(file) === submittedIdentities[i]) &&
+        JSON.stringify(_skillPicker?.selected() || []) === JSON.stringify(submittedSkills);
+    };
     const typed = global.ComposeSkills?.submission?.(originalText, _skillPicker?.selected())?.text || originalText;
     const hasAttachments = Boolean(_attachments && _attachments.has());
     if (!typed.trim() && !hasAttachments) return;
+    if (!await _readyDirectoryPreferences() || !sameHomeDraft()) return;
     _menuSelectionSeq++;
     const text = typed.trim() ? typed : '请查看并处理我附上的文件。';
     const inputPreparation = {
@@ -658,15 +814,26 @@
       if (accepted) { _clearComposeDraft(); if (input) { input.value = ''; input.style.height = ''; } }
       return;
     }
-    const submittedBridge = draftBridge(global.ComposeRuntime?.accessSupported?.() ? _mode : undefined);
     const submitViewSeq = _composeViewSeq;
     const submitOwner = global.SoduWorkAPI?.taskStorageKey?.('ops') || '';
     const submitAdapter = global.ComposeRuntime?.value?.() || 'pi';
+    if (submitAdapter === 'freehand' && ['task', 'schedule', 'goal'].includes(_intent?.current(text)?.mode)) {
+      global.petSay?.('FreeHand 仅支持本机普通对话，请切换底座');
+      return;
+    }
     const submitExecution = global.ComposeExecution?.revision?.();
+    const choiceRevision = global.ComposeDirectoryPreferences?.selectionRevision?.();
     const currentWorkEntry = () => submitViewSeq === _composeViewSeq &&
+      choiceRevision === global.ComposeDirectoryPreferences?.selectionRevision?.() &&
       submitOwner === (global.SoduWorkAPI?.taskStorageKey?.('ops') || '') &&
       submitAdapter === (global.ComposeRuntime?.value?.() || 'pi') &&
       submitExecution === global.ComposeExecution?.revision?.() && global.ComposeExecution?.value?.() !== 'cloud';
+    if (_accessExplicit || draftAccessMode() === 'readonly') {
+      await global.ComposeRuntime?.ready?.();
+      if (!currentWorkEntry() || !allowDraftAccess(submitAdapter)) return;
+    }
+    const submittedBridge = draftBridge(global.ComposeRuntime?.accessSupported?.() ? draftAccessMode() : undefined);
+    global.ComposeModelPicker?.retryUnavailableNativeCatalog?.();
     const routed = await ComposeWorkActions.route({
       text, hasAttachments, attachments: _attachments, pluginMention: _pluginMention,
       bindingContext: { repoId: _workspace.repoId, projectId: _workspace.projectId,
@@ -676,12 +843,16 @@
         await global.ComposeRuntime?.ready?.();
         if (!currentWorkEntry()) return false;
         const ready = await global.ComposeModelPicker?.ready?.();
-        if (!currentWorkEntry()) return false;
-        if (ready === false) { global.petSay?.('默认模型暂不可用，请选择其他模型'); return false; }
+        if (!currentWorkEntry() || !allowDraftAccess(submitAdapter)) return false;
+        if (ready === false) { global.petSay?.(global.ComposeModelPicker?.unavailableReason?.() || '默认模型暂不可用，请选择其他模型'); return false; }
         const selection = global.ComposeModelPicker?.value?.() || { modelName: _pickedModel };
         return { adapterId: submitAdapter, modelName: selection.modelName || '',
           modelLabel: global.ComposeModelPicker?.label?.() || selection.modelName || '',
-          reasoningEffort: selection.reasoningEffort || '', thinkingLevel: selection.thinkingLevel || '' };
+          reasoningEffort: selection.reasoningEffort || '', thinkingLevel: selection.thinkingLevel || '',
+          // Identical model names across providers are distinct picker rows; carry
+          // the picked provider so the session opens the checked row, not a
+          // name-only match that can land on another provider's model.
+          modelProviderId: selection.providerId || '' };
       },
       isCurrent: currentWorkEntry,
     });
@@ -689,6 +860,16 @@
     if (!currentWorkEntry()) return;
     const attachmentContext = routed.attachmentContext;
     const intent = _intent ? _intent.current(text) : { mode: 'chat' };
+    if (['schedule', 'task'].includes(intent.mode) &&
+        (global.ComposeModelPicker?.hasManualChoice?.() || global.ComposeModelPicker?.usesSwitchDefault?.())) {
+      const ready = await global.ComposeModelPicker.ready();
+      if (!currentWorkEntry()) return;
+      if (!ready) { global.petSay?.('请选择可用模型'); return; }
+      if (intent.mode === 'task') {
+        const modelName = global.ComposeModelPicker.value().modelName;
+        submittedBridge.model = () => modelName;
+      }
+    }
     let accepted = true;
     if (intent.mode === 'schedule') {
       /* Schedule creation does not go through ComposeWorkActions.prepareSession
@@ -700,26 +881,27 @@
         adapterId: submitAdapter,
         modelName: scheduleSelection.modelName || '',
         repoId: _workspace.repoId || '',
-        isCurrent: () => submitViewSeq === _composeViewSeq &&
-        submitOwner === (global.SoduWorkAPI?.taskStorageKey?.('ops') || '') && input?.value === scheduleInput &&
-        submitAdapter === (global.ComposeRuntime?.value?.() || 'pi') &&
+        isCurrent: () => currentWorkEntry() && input?.value === scheduleInput &&
         (!_attachments?.files || (() => { const current = _attachments.files();
           return current.length === submittedIdentities.length && current.every((file, index) => fileIdentity(file) === submittedIdentities[index]); })()) });
       if (accepted && _intent) _intent.reset();
     } else if (intent.mode === 'task') {
+      if (!allowDraftAccess(submitAdapter)) return;
       const p = _panel();
-      p.dataset.stage = 'chat';
+      global.ComposeSurface.setStage(p, 'chat');
       if (global.NativeChat && typeof NativeChat.prepare === 'function') NativeChat.prepare();
       if (global.ComposeDraft) {
         ComposeDraft.open(text, Object.assign(submittedBridge, { workIntent: intent, attachmentContext }));
       }
     } else {
       accepted = await _enterChat(text, '', {
+        requestedAt,
         inputPreparation,
         ...(intent.mode === 'goal' ? {
         intent: 'goal', goal: intent.goal, acceptance: intent.acceptance,
         } : {}),
-      });
+      }, { text: originalText, files: submittedFiles, isCurrent: sameHomeDraft,
+        ...(creation ? { creation: creation.kind ? creation : undefined, key: creators.draftKey(context) } : {}) });
       if (accepted && _intent) _intent.reset();
     }
     if (!accepted || !currentWorkEntry()) return;
@@ -752,18 +934,56 @@
       reset: () => { if (global.ComposeDraft) ComposeDraft.clear(); },
     });
   }
+  const historySubmissions = new WeakMap();
+  function submitHistoryContinuation(draft, isCurrent) {
+    if (typeof draft?.historyDraftText !== 'string' || !draft.historyDraftText.trim() ||
+        !global.WorkspaceHost?.open || !isCurrent?.()) return false;
+    // The in-memory identity comes only from an explicit send in the renderer.
+    const submission = {};
+    historySubmissions.set(submission, isCurrent);
+    return global.WorkspaceHost.open('create', { ...draft, historySubmission: submission });
+  }
   function openComposePanel(payload) {
+    const canSubmitHistory = historySubmissions.get(payload?.historySubmission);
+    if (canSubmitHistory && !canSubmitHistory()) return false;
     _closeRequirementPicker();
     const p = _panel();
     p.classList.add('show');
-    /* Starter recommendations refetch on every open (30s throttle): freshly published admin apps and startup-time not-ready fetches self-heal. */
-    try { refreshComposeRecommendations(p); } catch (_) { /* recommendations are an enhancement; failure must not affect the panel */ }
     const q = payload || {};
+    if (!q.chatId) {
+      try { refreshComposeRecommendations(p); } catch (_) { /* Starter recommendations are optional. */ }
+    }
+    // Settings only hides the composer. Reveal the same draft or running task
+    // without opening another session or replaying the original task action.
+    if (q.resumeComposer === true) {
+      setTab();
+      return true;
+    }
     const chatOpenSeq = ++_chatOpenSeq;
+    if (q.firstSendDraft) {
+      _rememberComposeDraft();
+      _leaveStarterForHistory();
+      global.ComposeSurface.setStage(p, 'chat'); setTab();
+      global.WorkspaceShell?.setActiveChat?.('');
+      return global.NativeChat?.openFirstSendDraft(q.firstSendDraft) === true;
+    }
+    if (q.firstSendIntentId && global.WorkspaceShell?.mountFirstSend) {
+      _rememberComposeDraft();
+      _leaveStarterForHistory();
+      global.NativeChat?.reset();
+      global.ComposeSurface.setStage(p, 'chat');
+      global.WorkspaceShell.setActiveChat('');
+      const host = p.querySelector('#cpChat');
+      const opened = global.WorkspaceShell.mountFirstSend(q.firstSendIntentId, host);
+      host.querySelector('.nchat-scroll')?.focus();
+      return opened;
+    }
+    p.querySelector('[data-first-send-record]')?.remove?.();
     const taskSession = q.taskSession === true || q.taskSession === 1 || q.taskSession === '1';
     if (q.newSession && !q.chatId) {
+      global.ComposeDirectoryPreferences?.stop();
       global.ComposeExecution?.reset();
-      void global.ComposeModelPicker?.resetNewDraft?.();
+      if (!global.ComposeDirectoryPreferences) void global.ComposeModelPicker?.resetNewDraft?.();
       _accessConsent?.reset();
       _rememberComposeDraft();
       /*
@@ -772,8 +992,9 @@
        * project context. Never infer ownership from the previous conversation.
        */
       const sessionOptions = { ...q };
+      if (global.SoduWorkCreation?.starter(context, q) === false) return false;
       if (global.SessionMemoryEntry) SessionMemoryEntry.set(q);
-      _composeViewSeq += 1;
+      advanceStarterView();
       _pluginResolveSeq += 1;
       _pluginSelectSeq += 1;
       _pluginResolveBusy = false;
@@ -791,15 +1012,26 @@
       _mode = global.AccessPreferences?.snapshot?.().mode || 'standard';
       _workspace = { ...global.ComposeSurface.newSessionWorkspace(_workspace, sessionOptions),
         repoId: typeof sessionOptions.repoId === 'string' ? sessionOptions.repoId.trim() : '' };
+      void global.ComposeDirectoryPreferences?.begin({ newSession: true, adapterId: q.adapterId });
       _usedAtts = [];
-      if (_intent && q.prefill) _intent.reset();
+      const historyDraft = typeof q.historyDraftText === 'string';
+      if (_intent && (historyDraft || q.prefill)) _intent.reset();
       _loadSetup();
       if (global.NativeChat) NativeChat.reset();
       const input = p.querySelector('#cpInput');
-      if (input && q.prefill) {
+      const trial = global.SoduWorkCreation?.current?.(context)?.skillTrial;
+      if ((q.creation || q.pluginTrial || trial) && global.SoduWorkCreation) {
+        _intent?.reset();
+        _restoreComposeDraft();
+        if (trial && _skillPicker) _skillPicker.restore([trial, ..._skillPicker.selected()]);
+        if (input && !input.value && q.prefill) {
+          input.value = String(q.prefill).slice(0, 50000);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      } else if (input && (historyDraft || q.prefill)) {
         _clearComposeDraft();
         _restoreComposeDraft();
-        input.value = String(q.prefill).slice(0, 50000);
+        input.value = historyDraft ? q.historyDraftText : String(q.prefill).slice(0, 50000);
         input.dispatchEvent(new Event('input', { bubbles: true }));
       } else _restoreComposeDraft();
       if (Array.isArray(q.initialPlugins) && q.initialPlugins.length && _pluginMention?.restore) {
@@ -820,11 +1052,13 @@
         });
       }
     }
-    if (global.NativeChat && typeof NativeChat.refreshHistory === 'function') NativeChat.refreshHistory();
+    if (!q.chatId && global.NativeChat && typeof NativeChat.refreshHistory === 'function') NativeChat.refreshHistory();
     if (q.fileOpen?.file && global.NativeChat) {
-      p.dataset.stage = 'chat'; setTab();
+      global.ComposeDirectoryPreferences?.stop();
+      global.ComposeSurface.setStage(p, 'chat'); setTab();
       const accessMode = global.AccessPreferences?.snapshot?.().mode === 'readonly' ? 'readonly' : 'standard';
       return NativeChat.enter('', '', {
+        source: 'file-open',
         cwd: q.fileOpen.cwd || '', workspaceLabel: q.fileOpen.workspaceLabel || (q.fileOpen.cwd ? '文件所在位置' : '临时工作区'),
         adapterId: global.ComposeRuntime?.value?.() || 'pi',
         mode: accessMode === 'readonly' ? 'readonly' : 'full', accessMode,
@@ -832,11 +1066,22 @@
         inputTitle: q.fileOpen.title,
       });
     }
-    if (q.chatId) {
+    // Review activation owns the original archive and its temporary review context.
+    // Opening it as ordinary history first can discard that context or stop the
+    // controller's verified missing-archive recovery before it gets to run.
+    const acceptanceTask = q.taskId && taskSession &&
+      (q.source === 'acceptance' || q.acceptanceSession || q.acceptanceExecutionSession);
+    if (q.chatId && !acceptanceTask) {
       _rememberComposeDraft();
-      p.dataset.stage = 'chat';
+      global.ComposeSurface.setStage(p, 'chat');
       setTab();
       return Promise.resolve(_enterChat('', String(q.chatId), {
+        ...(q.restoreReadingPosition === false || q.focusApproval || q.taskId ? { restoreReadingPosition: false } : {}),
+        // A sidebar project or task badge describes the row. The archive supplies
+        // the actual bindings when it opens; business entries carry an explicit task.
+        passiveHistory: !q.taskId && !q.taskRef,
+        ...(q.restoreRef ? { restoreRef: q.restoreRef } : {}),
+        ...(q.applicationRoute ? { applicationRoute: q.applicationRoute } : {}),
         taskSession, chatTitle: q.chatTitle || '', projectId: q.projectId || '', repoId: q.repoId || '',
         sidebarProjectId: q.sidebarProjectId || '', sidebarProjectName: q.sidebarProjectName || '',
         queueMode: q.queueMode || '', task: q.task || null,
@@ -852,6 +1097,8 @@
           acceptanceSession: q.acceptanceSession === true,
           acceptanceExecutionSession: q.acceptanceExecutionSession === true,
           acceptanceAttachmentIds: Array.isArray(q.acceptanceAttachmentIds) ? q.acceptanceAttachmentIds.slice() : [],
+          acceptanceInstruction: q.acceptanceInstruction || '', requirementTimeline: q.requirementTimeline,
+          acceptanceArtifactVersionId: q.acceptanceArtifactVersionId,
           acceptanceMode: q.acceptanceMode, approvalId: q.approvalId || '', reworkSession: q.reworkSession === true,
             projectId: q.projectId || '', repoId: q.repoId || '',
             queueMode: q.queueMode || '', task: q.task || null },
@@ -874,22 +1121,26 @@
     }
     const taskSources = new Set(['task-create', 'task-list', 'incoming-task', 'task-open', 'task-retry', 'task-add']);
     if (q.taskId && (taskSession || taskSources.has(String(q.source || '')))) {
+      global.ComposeDirectoryPreferences?.stop();
       if (chatOpenSeq !== _chatOpenSeq) return false;
       _accessConsent?.reset();
-      p.dataset.stage = 'chat';
+      global.ComposeSurface.setStage(p, 'chat');
       setTab();
       if (!global.NativeChat || typeof NativeChat.openTask !== 'function') {
         if (typeof petSay === 'function') petSay('\u4efb\u52a1\u4f1a\u8bdd\u6a21\u5757\u8fd8\u6ca1\u6709\u52a0\u8f7d\u5b8c\u6210');
         return false;
       }
+      let reviewError = '';
       return Promise.resolve(NativeChat.openTask(
         q.taskId, q.taskTitle || "当前协作需求",
-        { source: q.source || 'task-open', chatId: q.chatId || '',
+        { ...(acceptanceTask ? {onDraftConflict: reason => { reviewError = reason; }} : {}), source: q.source || 'task-open', chatId: q.chatId || '',
           navigation: q.navigation === true, forceNew: Boolean(q.forceNew), reuseCurrent: Boolean(q.reuseCurrent),
           reuseExecutionSession: q.reuseExecutionSession === true,
           acceptanceSession: q.acceptanceSession === true,
           acceptanceExecutionSession: q.acceptanceExecutionSession === true,
           acceptanceAttachmentIds: Array.isArray(q.acceptanceAttachmentIds) ? q.acceptanceAttachmentIds.slice() : [],
+          acceptanceInstruction: q.acceptanceInstruction || '', requirementTimeline: q.requirementTimeline,
+          acceptanceArtifactVersionId: q.acceptanceArtifactVersionId,
           acceptanceMode: q.acceptanceMode, approvalId: q.approvalId || '', reworkSession: q.reworkSession === true,
             projectId: q.projectId || '', repoId: q.repoId || '',
             queueMode: q.queueMode || '', task: q.task || null },
@@ -899,7 +1150,7 @@
           const focused = await NativeChat.focusApproval(q.taskId, q.approvalId);
           if (!focused && typeof petSay === 'function') petSay('该确认已处理或状态已变化，请查看当前需求记录');
         }
-        if (!ok && typeof petSay === 'function') petSay("这项需求的协作会话暂时不可用，请重试");
+        if (!ok && typeof petSay === 'function') petSay(reviewError || "这项需求的协作会话暂时不可用，请重试");
         return Boolean(ok);
       }).catch((error) => {
         if (chatOpenSeq !== _chatOpenSeq) return false;
@@ -908,8 +1159,9 @@
       });
     }
     if (q.taskMode === 'create' && global.NativeChat && global.WorkEntrySheet) {
+      global.ComposeDirectoryPreferences?.stop();
       _accessConsent?.reset();
-      p.dataset.stage = 'chat';
+      global.ComposeSurface.setStage(p, 'chat');
       NativeChat.prepare();
       setTab();
       return NativeChat.openWorkAction({ id: 'work.requirement.create', text: '' }, {
@@ -921,19 +1173,43 @@
       });
     }
     if (global.NativeChat && NativeChat.hasSession()) {
-      p.dataset.stage = 'chat';
+      global.ComposeDirectoryPreferences?.stop();
+      global.ComposeSurface.setStage(p, 'chat');
       setTab();
       return NativeChat.enter('');
     }
-    p.dataset.stage = 'compose';
+    global.ComposeSurface.setStage(p, 'compose');
     setTab();
+    if (historySubmissions.delete(q.historySubmission)) {
+      if (!q.historyAdapterId) return submitStarter();
+      const owner = global.SoduWorkAPI?.taskStorageKey?.('ops');
+      const input = p.querySelector('#cpInput'), revision = input?.dataset?.editRevision;
+      const current = () => chatOpenSeq === _chatOpenSeq && p.dataset.stage === 'compose' &&
+        owner === global.SoduWorkAPI?.taskStorageKey?.('ops') && input?.value === q.historyDraftText &&
+        revision === input?.dataset?.editRevision;
+      return (async () => {
+        await global.ComposeDirectoryPreferences?.sync();
+        if (!current()) return false;
+        if (global.ComposeRuntime?.value?.() !== q.historyAdapterId) {
+          const restored = await global.ComposeRuntime?.restoreSelection?.(q.historyAdapterId, current);
+          if (!current()) return false;
+          if (!restored || global.ComposeRuntime.value() !== q.historyAdapterId) {
+            global.petSay?.('这个执行底座暂时不可用');
+            return false;
+          }
+          global.ComposeDirectoryPreferences?.selectionCommitted();
+        }
+        return submitStarter();
+      })();
+    }
     return true;
   }
   function closeComposePanel() {
+    global.ConversationAttachments?.closeMessagePreview?.();
     _closeRequirementPicker();
     if (_accessConsent?.busy()) { _accessConsent.reset(); _paintSetup(); }
     _rememberComposeDraft();
-    _composeViewSeq += 1;
+    advanceStarterView();
     _chatOpenSeq += 1;
     _pluginResolveSeq += 1;
     _pluginSelectSeq += 1;
@@ -950,13 +1226,14 @@
     return openComposePanel(payload);
   }
   global.addEventListener?.('soduwork-data-scope-changed', () => {
+    global.SoduWorkCreation?.reset(context);
     _capabilityEpoch++; _skillIconSeq++;
     _capabilities = []; _skills = [];
     _skillPicker?.setItems([]);
     if (_skillPicker) void _loadCapabilities(true);
     _closeRequirementPicker();
     _pluginsRequest++; _plugins = [];
-    _composeViewSeq += 1; _pluginResolveSeq += 1; _pluginSelectSeq += 1;
+    advanceStarterView(); _pluginResolveSeq += 1; _pluginSelectSeq += 1;
     _pluginResolveBusy = false; _pluginSelectError = ''; _pluginSelectTask = Promise.resolve();
     _entryContextPrompts = []; _entryPluginEditId = "";
     _restoreComposeDraft();
@@ -966,6 +1243,7 @@
     if (_skillPicker) void _loadCapabilities(true, true);
   });
   global.openComposePanel = openComposePanel;
+  global.submitHistoryContinuation = submitHistoryContinuation;
   // Task dispatch can start before the conversation view has ever been opened.
   // Mount its host without navigating, resetting a draft, or opening a session.
   global.prepareComposePanel = _panel;

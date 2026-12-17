@@ -2,9 +2,10 @@ import { translateText as tx, localeMap, useLocale } from '../i18n.js'
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { Icon, Modal, toast, SelectMenu } from '../ui.jsx'
+import { declaredAccess } from './plugin-catalog-model.js'
 import { PluginBindingToolAccess } from './PluginBindingToolAccess.jsx'
 import { LoadIssue } from './PluginOverviewParts.jsx'
-import { Field, NoticeList } from './PluginDialogParts.jsx'
+import { Field, NoticeList, FALLBACK_KINDS, updateSecretRef } from './PluginDialogParts.jsx'
 
 export { Field } from './PluginDialogParts.jsx'
 
@@ -12,13 +13,6 @@ const NODE = localeMap(() => ({
   ai: 'AI 执行',
   ai_review: 'AI 代码审查',
 }))
-
-const FALLBACK_KINDS = localeMap(() => ([
-  { key: 'hosted', name: '托管智能体', modelPick: false },
-  { key: 'local:pi', name: 'Pi', modelPick: true },
-  { key: 'local:opencode', name: 'OpenCode', modelPick: true },
-  { key: 'local:codex', name: 'Codex', modelPick: false },
-]))
 
 function executionOf(raw = {}) {
   return { ...raw, ...(raw.execution || {}) }
@@ -38,10 +32,10 @@ export function bindingRouteSummary(config = {}) {
     .filter(Boolean).join(' · ')
 }
 
-export function AgentChoice({ value, onChange, kinds = [], label = tx("AI 执行器"), inherit = false }) {
-  const uiLocale = useLocale();
+export function AgentChoice({ value, onChange, kinds = [], inherit = false }) {
+  useLocale();
   const rows = kinds.length ? kinds : FALLBACK_KINDS
-  return <Field label={label}><SelectMenu className="f-in" value={value}
+  return <Field label={tx("AI 执行器")}><SelectMenu className="f-in" value={value}
     onChange={(event) => onChange(event.target.value)}>
     <option value="">{inherit ? tx("沿用流程默认") : tx("自动选择在线执行机")}</option>
     {rows.map((item) => <option value={item.key} key={item.key}>{item.name}</option>)}
@@ -49,7 +43,7 @@ export function AgentChoice({ value, onChange, kinds = [], label = tx("AI 执行
 }
 
 function ModelChoice({ value, onChange, models, inherit = false, disabled = false }) {
-  const uiLocale = useLocale();
+  useLocale();
   return <Field label={tx("模型")}><SelectMenu className="f-in" value={value} disabled={disabled}
     onChange={(event) => onChange(event.target.value)}>
     <option value="">{disabled ? tx("此 Agent 使用自己的模型")
@@ -59,7 +53,7 @@ function ModelChoice({ value, onChange, models, inherit = false, disabled = fals
 }
 
 export function BindingForm({ plugin, binding, onClose, onSaved }) {
-  const uiLocale = useLocale();
+  useLocale();
   const versions = (plugin.versions || []).filter((item) =>
     (item.trustState === 'approved' && item.enabled) || item.id === (binding && binding.versionId))
   const initialConfig = (binding && binding.config) || {}
@@ -138,12 +132,7 @@ export function BindingForm({ plugin, binding, onClose, onSaved }) {
   }, [versionId])
 
   function setSecretRef(name, value) {
-    setSecretRefs((old) => {
-      const next = { ...old }
-      if (value) next[name] = value
-      else delete next[name]
-      return next
-    })
+    setSecretRefs(old => updateSecretRef(old, name, value))
   }
 
   function setNode(key, field, value) {
@@ -233,8 +222,10 @@ export function BindingForm({ plugin, binding, onClose, onSaved }) {
   const defaultOwnModel = routeMode === 'fixed' && agentKind && kindMap[agentKind] &&
     kindMap[agentKind].modelPick === false
   const overrideCount = Object.keys(nodeOverrides).length
-  return <Modal scope="plugin-page" wide title={`${binding ? tx("调整") : tx("启用")}「${plugin.name}」`} icon="link"
-    onClose={onClose} foot={<><button className="btn btn-ghost" onClick={onClose}>{tx("取消")}</button>
+  return <Modal draft={{ versionId, projectId, agentKind, model, fallbackMode, routeMode, runnerTags,
+    nodeOverrides: aiNodes.map(node => nodeOverrides[node.key] || {}),
+    secretRefs: declaredSecrets.map(name => secretRefs[name] || ''), mcpTools, mcpRiskConfirmed }} scope="plugin-page" wide title={`${binding ? tx("调整") : tx("启用")}「${plugin.name}」`} icon="link"
+    busy={busy} onClose={onClose} foot={dismiss => <><button className="btn btn-ghost" disabled={busy} onClick={dismiss}>{tx("取消")}</button>
       <button className="btn btn-primary"
         disabled={busy || !versionId || !!catalogError || !mcpState.ready || mcpState.loading ||
           (routeMode === 'fixed' && !agentKind) || (breakingUpgrade && !confirmBreaking)} onClick={save}>
@@ -260,6 +251,7 @@ export function BindingForm({ plugin, binding, onClose, onSaved }) {
           {versions.map((item) => <option key={item.id} value={item.id}>v{item.version}</option>)}
         </SelectMenu></Field>
       </div>
+      <p>{declaredAccess(version)}</p>
     </section>
     {upgrade && <CompatibilityNotice data={upgrade} confirm={confirmBreaking}
       onConfirm={setConfirmBreaking} />}
@@ -358,7 +350,7 @@ export function BindingForm({ plugin, binding, onClose, onSaved }) {
 }
 
 export function CompatibilityNotice({ data, confirm = false, onConfirm = null }) {
-  const uiLocale = useLocale();
+  useLocale();
   const changes = (data && data.changes) || []
   const versionText = data.fromVersion
     ? 'v' + data.fromVersion + ' → v' + data.toVersion : 'v' + data.toVersion
@@ -378,7 +370,7 @@ export function CompatibilityNotice({ data, confirm = false, onConfirm = null })
 }
 
 function RoutePreview({ routes, kinds }) {
-  const uiLocale = useLocale();
+  useLocale();
   if (!routes.length) return null
   const names = Object.fromEntries(kinds.map((item) => [item.key, item.name]))
   return <section className="route-preview">

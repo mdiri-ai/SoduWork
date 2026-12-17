@@ -2,9 +2,11 @@
 
 [简体中文](NOTICE.zh-CN.md) · **English** · [Documentation](docs/README.md)
 
-Project-owned source uses the root MIT license. Third-party code, fonts, assets, and any separately imported skills retain their original terms. See `third-party/manifest.json`, `client/THIRD_PARTY_NOTICES.md`, and any component-specific LICENSE, UPSTREAM.md, or ADAPTATIONS.md.
+Project-owned source uses the [MIT license](LICENSE). Third-party code, fonts, assets, and any separately imported skills retain their original terms. See the [third-party manifest](third-party/manifest.json), [desktop notices](client/THIRD_PARTY_NOTICES.md), and any component-specific LICENSE, UPSTREAM.md, or ADAPTATIONS.md.
 
-Connector icon provenance is recorded in `client/assets/connector-brands/sources.json`. An asset license does not grant a third-party trademark endorsement.
+The [connector icon inventory](client/assets/connector-brands/sources.json) lists the source of each icon. An asset license does not grant a third-party trademark endorsement.
+
+Runtime icon sources and file hashes are recorded in [the agent artwork inventory](client/assets/agent-brands/sources.json). The [runtime artwork notices](client/assets/agent-brands/LICENSE.runtime-brands.txt) accompany the desktop assets.
 
 The prompt-settlement and tool-preview fixtures in `client/tests/dsh-acp-settlement.test.cjs` retain excerpts from `@openma/deepseek-harness-acp` 0.4.40/0.4.41. Copyright 2026 The @openma/deepseek-harness-acp authors. The excerpts remain under Apache-2.0; see `third-party/licenses/deepseek-harness-acp-LICENSE.txt`. SoduWork's compatibility loader and surrounding tests are project-owned code.
 

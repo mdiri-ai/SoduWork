@@ -34,6 +34,7 @@ function executionSpec(task, requested = {}) {
     agentId, assigneeType,
     model: requested.model !== undefined ? requested.model : context.model || task.model || '', context,
     reasoningEffort: requested.reasoningEffort || context.reasoningEffort || '',
+    ...(requested.inputManifest !== undefined ? { inputManifest: requested.inputManifest } : {}),
     inputs: requested.inputs || {} };
 }
 
@@ -46,7 +47,7 @@ function outcome(value, mode) {
   return '';
 }
 
-function create({ request, task, spec, scope, interval = 1500, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
+function create({ request, task, spec, scope, connectorUserText, interval = 1500, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
   const route = '/tasks/' + encodeURIComponent(task.id);
   let runId = '', stopping = false, stopAcknowledged = false, stopPromise = null;
   let latest = null;
@@ -122,12 +123,17 @@ function create({ request, task, spec, scope, interval = 1500, wait = ms => new 
     if (stopping) return { ok: true, cancelled: true };
     let started;
     try {
+      const confirmed = Object.hasOwn(spec, 'inputManifest');
       started = continuation ? await continuation.start(text, files) :
-        await request(spec.mode === 'workflow' ? route + '/plugin-runs' : route + '/ai-dispatch',
+        await request(route + (spec.mode === 'workflow' ? '/plugin-runs'
+          : confirmed ? '/ai-dispatch-confirmed' : '/ai-dispatch'),
         spec.mode === 'workflow' ? { bindingId: spec.bindingId, inputs: spec.inputs, instruction: text,
           repoId: spec.repoId, execution: spec.context.execution || {}, conversationTurn: scope }
           : { assigneeId: spec.agentId, assigneeType: spec.assigneeType || 'agent', brief: text, repo: spec.repo, model: spec.model,
+            // Labels in a generated brief, task metadata or attachment are not user selections.
+            ...(connectorUserText ? { connectorUserText } : {}),
             reasoningEffort: spec.reasoningEffort,
+            ...(confirmed ? { inputManifest: spec.inputManifest } : {}),
             executionContext: { ...spec.context, strategy: 'direct' }, conversationTurn: scope });
     } catch (error) {
       if (error.authRequired || error.permissionRequired) {
@@ -199,12 +205,12 @@ function create({ request, task, spec, scope, interval = 1500, wait = ms => new 
         // Transcript completion does not ingest Runner outputs. Reconcile the
         // exact execution before acknowledging this controlled conversation turn.
         if (continuation && status === 'completed')
-          await request(route + '/ai-status?ref=' + encodeURIComponent(runId));
+          await require('../conversation/runner-output-sync.cjs').collect(request, route, runId);
         // Preserve the authoritative failure without copying raw provider envelopes into chat.
         const error = status === 'failed' ? modelErrors.describe(latest.error) : null;
         let reason = error ? modelErrors.forDisplay(latest.error) || '需求执行失败，请检查当前步骤' : '';
         if (error?.status === 404) reason += '；请切换可用模型，或联系管理员核对服务地址与模型名称。';
-        else if (error?.status === 401 || error?.status === 403) reason += '；请检查模型授权或切换有权限的模型。';
+        else if (error?.status === 401) reason += '；请检查模型授权或切换有权限的模型。';
         else if (error?.status === 429) reason += '；请稍后重试或检查模型额度。';
         // A result receipt must never replace the executor's actual answer.
         if (![...outputs.values()].some(output => output.answers())) handle.appendTaskMessage('assistant', status === 'completed'

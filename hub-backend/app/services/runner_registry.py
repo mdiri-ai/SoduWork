@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import automation_models as am, models
 from . import agent_naming, execution_capabilities
 from .runner_identity_error import RunnerIdentityConflict
+from ..timestamps import iso_utc
 
 MODES = {"accepting", "draining", "disabled"}
 _ACTIVE_SESSION = {"queued", "dispatching", "running", "waiting_external"}
@@ -133,7 +134,9 @@ def _clean_agents(value) -> list[dict]:
         if str(item.get("auth") or "") in ("authed", "unauthed"):
             row["auth"] = str(item.get("auth"))
         out.append(row)
-    return out[:20]
+        if len(out) == 64:
+            break  # Persist the built-ins plus up to 16 locally registered ACP Agents.
+    return out
 
 
 def _clean_tags(value) -> list[str]:
@@ -464,7 +467,7 @@ async def list_nodes(session: AsyncSession, allowed_client_ids: set[str] | None 
                 "id": item.id, "taskId": item.task_id,
                 "title": titles.get(item.task_id, "") or "未命名任务",
                 "engine": item.engine or "", "status": item.state or "",
-                "startedAt": item.started_at.isoformat() if item.started_at else "",
+                "startedAt": iso_utc(item.started_at) if item.started_at else "",
             } for item in session_rows[:5]],
         })
     out.sort(key=lambda x: (not x["online"], x["mode"] != "accepting", x["busy"], x["host"]))

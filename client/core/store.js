@@ -40,7 +40,7 @@ const repChar=t=>{if(!t)return'？';return[...t].find(c=>/[\u4e00-\u9fa5a-zA-Z0-
 const Store={
   _tasks:[],
   /* Preserve existing settings, tolerate malformed startup data, and remove server-owned fields. */
-  _cfg:stripServerOwned(Object.assign({dockVisible:false,petVisible:false,mode:'quad',shape:'ball',remind:'light',gender:'boy',theme:'vivid',character:'soduwork',locale:'zh-CN',_lastSkinId:'soduwork-logo',hubX:null,hubY:null,tubeCols:1},safeParseCfg(localStorage.getItem(LS_CFG)))),
+  _cfg:stripServerOwned(SoduWorkStoreLifecycle.mergeCfg({dockVisible:false,petVisible:false,mode:'quad',shape:'ball',remind:'light',gender:'boy',theme:'vivid',character:'soduwork',locale:'zh-CN',_lastSkinId:'soduwork-logo',hubX:null,hubY:null,tubeCols:1},safeParseCfg(localStorage.getItem(LS_CFG)))),
   _syncT:null,_syncC:null,_wsOff:null,_taskRetryT:null,_taskFlushPromise:null,
   _taskInFlight:Object.create(null),
   _taskPriorityFlushPromise:null,
@@ -159,6 +159,18 @@ const Store={
     if(!priorityOnly)clearTimeout(this._taskRetryT);
     while(window.SoduWorkAPI){
       if(operationScope!==LS_TASK_OPS())return false;
+      // One compatibility retry for old length-only PUT refusals. Persist the
+      // marker before sending so a still-old Hub cannot cause a restart loop.
+      let recovered=false;
+      const recovery=this._readTaskOps().map(op=>{
+        if(this._taskInFlight[op.id]?.scope===operationScope)return op;
+        const next=TaskSync.recoverTaskTextOperation(op);
+        if(next)recovered=true;
+        return next||op;
+      });
+      if(recovered)this._writeTaskOps(recovery);
+      // Re-read after saving: a full/unavailable localStorage must not permit
+      // retries whose one-time marker could not be durably recorded.
       const ops=this._readTaskOps();
       const usable=ops.filter(x=>!x.blocked&&(!this._taskInFlight[x.id]||this._taskInFlight[x.id].scope!==operationScope)&&(!priorityOnly||
         Array.from(this._taskPersistWaiters).some(waiter=>waiter.scope===operationScope&&waiter.id===x.id)));
@@ -250,7 +262,7 @@ const Store={
           continue;
         }
         if(status>=400&&status<500&&i>=0){
-          latest[i].blocked=msg;this._writeTaskOps(latest);
+          latest[i].blocked=msg;latest[i].blockedStatus=status;this._writeTaskOps(latest);
           const local=this._tasks.find(x=>x.id===op.id)||this._shadow[op.id];
           this._reportTaskSyncError(op.id,msg,'“'+((local&&local.title)||'这条任务')+'”暂未保存，请检查后再试');
           this._failTaskWaiters(op.id,operationScope);
@@ -480,6 +492,9 @@ const Store={
   /* Merge WebSocket and integration events into local state without echoing them back to the server. */
   applyServerEvent(ev){
     if(!ev||!ev.type)return;
+    if(ev.task && (ev.type==='task.created'||ev.type==='task.updated')) {
+      try { window.RequirementDiagnostics?.emit('renderer.task',window.RequirementDiagnostics.task(ev.task)); } catch (_) {}
+    }
     if((ev.type==='task.created'||ev.type==='task.updated')&&ev.task?.projectionPending){
       const canonical=TaskSync.mergeSaveReceipt(this._shadow[ev.task.id],ev.task);
       delete canonical.statusTransition;
@@ -516,15 +531,12 @@ const Store={
       if(ev.serverMessageId&&window.MateNoticeSync){
         void MateNoticeSync.present(ev).then(notice=>{
           if(!notice?.isCurrent())return;
-          if(typeof petSay==='function')petSay(notice.text,5000,{taskId:notice.taskId});
+          showBusinessNotice(notice.text,5000,{eventId:notice.eventId});
           this._alertIncoming();
         }).catch(()=>{});
         return;
       }
-      if(ev.text&&typeof logNotice==='function'&&logNotice(ev.text,ev.taskId,ev.kind||'notice',ev)){
-        if(typeof petSay==='function')petSay(ev.text,5000,{taskId:ev.taskId});
-        this._alertIncoming();
-      }
+      if(ev.text)recordBusinessNotice(ev.text,ev.taskId,ev.kind||'notice',ev,5000);
       return;
     }
     if(/^mate_message_(accepted|delivered|read)$/.test(ev.type)){
@@ -601,13 +613,10 @@ const Store={
           const revision=(done(nextSt)||bad(nextSt)?rawTask.actualEnd:rawTask.actualStart)||rawTask.updatedAt||'';
           const noticeEventId='handoff:'+JSON.stringify([eventTaskId,handoffKind,nextSt,revision]);
           const hTitle=String(visible.title||'需求');
-          const hText=handoffKind==='handoff.done'?'你转出的「'+hTitle+'」已完成，点击查看结果'
-            :handoffKind==='handoff.failed'?'你转出的「'+hTitle+'」执行失败，点击查看详情'
+          const hText=handoffKind==='handoff.done'?'你转出的「'+hTitle+'」已完成，可在需求详情查看结果'
+            :handoffKind==='handoff.failed'?'你转出的「'+hTitle+'」执行失败，可在需求详情查看原因'
             :'「'+hTitle+'」已开始执行';
-          if(typeof logNotice==='function'&&logNotice(hText,eventTaskId,handoffKind,{noticeEventId,taskId:eventTaskId,status:nextSt})){
-            if(typeof petSay==='function')petSay(hText,6000,{taskId:eventTaskId});
-            this._alertIncoming();
-          }
+          recordBusinessNotice(hText,eventTaskId,handoffKind,{noticeEventId,taskId:eventTaskId,status:nextSt},6000);
         }
       }
       eventArrival=String(ev.arrival||'').trim().slice(0,24);
@@ -659,16 +668,15 @@ const Store={
     if(typeof _syncSidebar==='function')_syncSidebar();
     // When a persistent message exists, task events update requirement state only; the message owns the notification to avoid duplicate alerts.
     if(incomingDetail&&!ev.__fromWindow&&!ev.notificationId){
-      this._alertIncoming();
-      if(typeof petSay==='function'){
         const nm='\u300c'+(incomingDetail.task.title||'')+'\u300d';
         const who=incomingDetail.by||incomingDetail.task.createdByName||'';
         const msg=incomingDetail.arrival==='assign'
           ? (who?who+' \u5206\u7ed9\u4f60 ':'\u5206\u7ed9\u4f60 ')+nm
           : (who?who+' \u6d3e\u6765 ':'\u6536\u5230\u65b0\u4efb\u52a1')+nm;
-        if(typeof logNotice==='function')logNotice(msg,incomingDetail.taskId,'task');
-        petSay(msg,3600,{taskId:incomingDetail.taskId});
-      }
+        recordBusinessNotice(msg,incomingDetail.taskId,'task',{
+          noticeEventId:'incoming:'+JSON.stringify([incomingDetail.taskId,incomingDetail.arrival,
+            incomingDetail.task.ownerClientId||'',incomingDetail.task.updatedAt||incomingDetail.task.createdAt||'']),
+        },3600);
     }
   },
   _alertIncoming(){
@@ -708,6 +716,23 @@ SoduWorkStoreLifecycle.install(Store,{
   },
   recovered:()=>{if(typeof _otaUpdate==='function')void _otaUpdate(true);},
 });
+
+function watchClientUpdateNotices() {
+  const updater = window.soduWorkAPI;
+  function record(status) {
+    const version = status?.targetVersion;
+    if (!version) return;
+    if (status.state === 'downloaded' && (!status.phase || status.phase === 'ready')) {
+      logNotice(`SoduWork ${version} 安装包已下载并通过校验。`, null, 'client_update',
+        { noticeEventId: 'client_update_ready_' + version });
+    } else if (status.state === 'manual') {
+      logNotice(`请前往下载页手动安装 SoduWork ${version}。`, null, 'client_update',
+        { noticeEventId: 'client_update_manual_' + version });
+    }
+  }
+  updater?.onClientUpdateStatus?.(record);
+  updater?.clientUpdateStatus?.().then(record).catch(() => {});
+}
 
 /* The renderer only triggers full-client updates; the main process owns Hub selection, validation, and execution. */
 async function _otaUpdate(silent){
@@ -807,6 +832,37 @@ function _readNotices(){
   }catch(e){return[]}
 }
 let notices=_readNotices();
+/* The account lock protects local records; presentation routing never controls inbox retention. */
+function showBusinessNotice(text,duration,options){
+  if(window.SoduWorkNotifications?.business){
+    void window.SoduWorkNotifications.business(text,duration,options);
+  }else if(typeof petSay==='function')petSay(text,duration);
+}
+function recordBusinessNotice(text,taskId,kind,extra,duration,alertIncoming=true){
+  const scope=LS_NOTICES();
+  const write=()=>{
+    if(scope!==LS_NOTICES())return false;
+    if(!logNotice(text,taskId,kind,extra))return false;
+    return notices[0]?.id||'';
+  };
+  const present=eventId=>{
+    if(!eventId||scope!==LS_NOTICES())return;
+    showBusinessNotice(text,duration,{eventId});
+    if(alertIncoming)Store._alertIncoming();
+  };
+  if(window.MateNoticeSync?.persistent&&window.MateNoticeSync.withLocalNoticeRecord){
+    void window.MateNoticeSync.withLocalNoticeRecord(write).then(present).catch(()=>{
+      console.warn('[notification-presentation] notice-storage-failed');
+    });
+    return;
+  }
+  const locks=window.navigator?.locks;
+  if(locks){
+    void locks.request('soduwork-notices:'+scope,write).then(present).catch(()=>{
+      console.warn('[notification-presentation] notice-storage-failed');
+    });
+  }else present(write());
+}
 /*
  * Persist notifications and broadcast invalidation so read state, badges, and open
  * notification lists stay synchronized across windows.
@@ -887,11 +943,12 @@ function _tickRecur(){
   const now=Date.now(); let changed=false;
   tasks.filter(t=>t&&!t.readOnly&&!t.archivedAt&&t.status!=='cancel'&&(!Array.isArray(t.myRoles)||t.myRoles.some(role=>role==='executor'||role==='assignee'))).forEach(t=>{
     if(t&&t.recur&&t.status==='done'&&t.recurAt&&now>=t.recurAt){
+      const occurrence=t.recurAt;
       t.status='todo';
       t.recurAt=_nextRecurAt(t.recur, now);
       changed=true;
-      if(typeof logNotice==='function')logNotice('↻ 循环任务「'+(t.title||'')+'」又到啦，已回到待办',t.id,'recur');
-      if(typeof petSay==='function')petSay('「'+(t.title||'')+'」又到啦，该处理咯~',4200);
+      recordBusinessNotice('↻ 循环任务「'+(t.title||'')+'」又到啦，已回到待办',t.id,'recur',
+        {noticeEventId:'recur:'+JSON.stringify([t.id,occurrence])},4200,false);
     }
     /* Alert when an unfinished task reaches its reminder time and has not already notified. */
     if(t&&t.remindAt&&!t.reminded&&t.status!=='done'&&now>=t.remindAt){
@@ -906,8 +963,8 @@ function _tickRecur(){
  * Schedule shaking after updatePet clears animation classes.
  */
 function _fireReminder(t){
-  if(typeof logNotice==='function')logNotice('⏰ 提醒：「'+(t.title||'')+'」到点了！',t.id,'remind');
-  if(typeof petSay==='function')petSay('⏰ 提醒：「'+(t.title||'')+'」到点了！',8000);
+  recordBusinessNotice('⏰ 提醒：「'+(t.title||'')+'」到点了！',t.id,'remind',
+    {noticeEventId:'remind:'+JSON.stringify([t.id,t.remindAt])},8000,false);
   if(typeof playRemindChime==='function')playRemindChime();
   setTimeout(()=>{
     const p=document.getElementById('pet');
@@ -921,19 +978,11 @@ function _fireReminder(t){
  */
 const applyTheme=()=>{
   const el=document.documentElement;
-  if(typeof SkinRegistry!=='undefined' && SkinRegistry.migrateDefaultLogo?.(cfg)){
+  const previousFontScale=cfg.fontScale;
+  if(typeof SkinRegistry!=='undefined' && SkinRegistry.migrateSkin?.(cfg)){
+    if(cfg.fontScale!==previousFontScale && typeof applyFontScale==='function') applyFontScale(cfg.fontScale);
     saveCfg();
   }
-  /* Retire the removed bunny skin without leaving existing installations in a dead state. */
-  if(cfg._lastSkinId==='bunny-cream' || (cfg.character==='bunny' && !cfg._lastSkinId)){
-    cfg.character='bear'; cfg.theme='vivid'; cfg.tube='glass'; cfg._lastSkinId='bear-vivid';
-    if(typeof saveCfg==='function'){ try{ saveCfg(); }catch(e){} }
-  }
-  /*
-   * Migrate retired flatcube configurations to the matching glass orb while preserving other
-   * settings.
-   */
-  if(cfg.character==='flatcube'){ cfg.character='bear'; if(typeof saveCfg==='function'){ try{ saveCfg(); }catch(e){} } }
   el.setAttribute('data-theme',cfg.theme||'vivid');
   el.setAttribute('data-tube',cfg.tube||'glass');
   /*
@@ -950,18 +999,23 @@ const applyTheme=()=>{
     }
   }catch(e){}
   el.setAttribute('data-skin', mat || (cfg.character==='box'?'box':'glass'));
+  globalThis.SkinFlow?.sync();
+  reportNativeAppearance();
+};
+function reportNativeAppearance() {
+  const el = document.documentElement;
   /* Native consent has its own isolated renderer. Report only presentation
      tokens after the application theme is applied; main validates this window
      and never executes code in it or receives an authorization decision here. */
   if(window.soduWorkAPI?.reportTheme){
     const styles=getComputedStyle(el),tokens={};
     for(const key of ['--bg-0','--bg-1','--bg-2','--bg-3','--ink','--ink-2','--ink-3','--ink-4',
-      '--line','--line-2','--line-3','--accent','--accent-hover','--accent-soft','--accent-soft-2','--font-ui','--font-display']){
+      '--line','--line-2','--line-3','--accent','--accent-hover','--accent-soft','--accent-soft-2','--font-ui','--font-display','--font-scale']){
       tokens[key]=styles.getPropertyValue(key).trim();
     }
     window.soduWorkAPI.reportTheme({theme:el.dataset.theme,skin:el.dataset.skin,character:el.dataset.character,tokens});
   }
-};
+}
 /* Apply reminder glows to unfinished task markers and the pet according to cfg.remind. */
 const applyRemind=()=>{
   const level=cfg.remind||'light';

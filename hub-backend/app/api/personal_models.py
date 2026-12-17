@@ -75,6 +75,11 @@ async def my_models(
     Client-local services are removed from legacy rows and are never returned or persisted here.
     Credentials are masked and never returned in plaintext.
     """
+    return await model_directory(session, client)
+
+
+async def model_directory(session: AsyncSession, client: Client) -> dict:
+    """Build the same device-scoped public projection for HTTP and WebSocket clients."""
     from ..services import model_catalog
     from ..services import model_config_guard
     providers = await model_catalog.effective_provider_map(session, client)
@@ -92,7 +97,7 @@ async def my_models(
     from ..services import model_capabilities
     from ..services.model_defaults import public_defaults
     providers = await model_catalog.effective_provider_map(session, client)
-    own_models = [{**row, "own": True} for row in (getattr(client, "models", None) or [])
+    own_models = [{**row, "own": True} for row in model_catalog.personal_model_rows(client.models)
                   if isinstance(row, dict) and providers.get(row.get("providerId"), {}).get("personal")]
     await model_capabilities.enrich(session, own_models,
         providers, client)
@@ -132,9 +137,10 @@ async def put_my_models(
     import re as _re
 
     from sqlalchemy import select
+
     from ..models import ModelProvider
-    from ..services import model_catalog
-    from ..services import model_config_guard, model_runtime
+    from ..services import model_catalog, model_config_guard, model_runtime
+    from ..services.model_definition_contracts import ModelConfigTypeError
     # Serialize ownership decisions with organization provider creation/deletion.
     await model_runtime.lock_setting(session, "model_catalog_edit_lock_v1")
     await model_config_guard.personal(session, client, body.get("expectedRevision"),
@@ -213,6 +219,8 @@ async def put_my_models(
         cur.pop(pid, None)
     client.model_keys = cur
     if isinstance(body.get("models"), list):
+        previous = {row["selectionName"]: row for row in model_catalog.personal_model_rows(client.models)
+                    if row.get("selectionName")}
         out = []
         for m in body["models"][:40]:
             if not isinstance(m, dict):
@@ -229,26 +237,51 @@ async def put_my_models(
                     from ..services.model_capabilities import validate_limits
                     context_size = validate_limits(m.get("ctxWindow"), config)
                 except (ValueError, TypeError) as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-                out.append({"providerId": pid, "name": nm,
-                            "label": str(m.get("label") or nm)[:80],
+                    headers = {"X-Error-Code": "model.config.invalid-object"} if isinstance(exc, ModelConfigTypeError) else None
+                    raise HTTPException(status_code=400, detail=str(exc), headers=headers) from exc
+                label = str(m.get("label") or nm)[:80]
+                # Accept only this account's existing row reference for the
+                # same service and wire model. Older editors send just labels.
+                ref = m.get("selectionName")
+                if not isinstance(ref, str) or ref not in previous:
+                    ref = next((key for key, old in previous.items()
+                                if (old.get("providerId"), old.get("name"), old.get("label"))
+                                == (pid, nm, label)), "")
+                old = previous.get(ref)
+                if old and modality == "chat" and (old.get("providerId"), old.get("name")) == (pid, nm):
+                    previous.pop(ref)
+                else:
+                    ref = ""
+                out.append({"providerId": pid, "name": nm, "label": label,
+                            **({"selectionName": ref} if ref else {}),
                             "modality": modality, "config": config,
                             "ctxWindow": context_size})
             elif pid and nm:
                 raise HTTPException(status_code=400, detail="模型服务不存在，请刷新后重试")
-        client.models = historical_models + out
+        client.models = historical_models + model_catalog.personal_model_rows(out)
+
+    async def usable_lists():
+        return {
+            "usable": await model_catalog.usable(session, client, "chat"),
+            "mediaUsable": {
+                "image": await model_catalog.usable(session, client, "image"),
+                "video": await model_catalog.usable(session, client, "video"),
+            },
+        }
+
+    receipt = None
+    if body.get("returnRevision") is True:
+        # Capture every list under the same write lock as the revision.
+        await session.flush()
+        receipt = await usable_lists()
+        receipt["revision"] = model_config_guard.revision(client)
     await session.commit()
     await session.refresh(client)
     from ..services.client_domain_events import device_changed
     await device_changed(client, "models")
-    return {
-        "ok": True,
-        "usable": await model_catalog.usable(session, client, "chat"),
-        "mediaUsable": {
-            "image": await model_catalog.usable(session, client, "image"),
-            "video": await model_catalog.usable(session, client, "video"),
-        },
-    }
+    if receipt is None:
+        receipt = await usable_lists()
+    return {"ok": True, **receipt}
 
 
 @router.post("/my-models/test")

@@ -9,10 +9,17 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
+from ..deps import has_perm
 from ..realtime import hub
 from ..schemas import _ms, task_to_api
-from . import rbac, repository_issue_access, task_assignment, task_events
-from .team import _humanize
+from . import (
+    auth_principals,
+    rbac,
+    repository_issue_access,
+    task_assignment,
+    task_events,
+)
+from .team import TEAM_MANAGE_PERMS, _humanize
 
 
 async def _ancestor_org_ids(session: AsyncSession, org_id: str) -> set[str]:
@@ -29,19 +36,35 @@ async def _ancestor_org_ids(session: AsyncSession, org_id: str) -> set[str]:
     return out
 
 
-async def scope_for_user(session: AsyncSession, me: models.User | None) -> set[str]:
-    """Behavior and constraints for this operation."""
-    if not (me and me.is_active and me.org_id):
-        return set()
-    ancestors = await _ancestor_org_ids(session, me.org_id)
-    subtree = await rbac.subtree_org_ids(session, me.org_id) or set()
+async def _hierarchy_scope(session: AsyncSession, org_id: str) -> set[str]:
+    ancestors = await _ancestor_org_ids(session, org_id)
+    subtree = await rbac.subtree_org_ids(session, org_id) or set()
     return ancestors | subtree
 
 
+async def scope_for_user(session: AsyncSession, me: models.User | None) -> set[str]:
+    """Limit ordinary members to their own department's pool on both Hub and desktop."""
+    if not (me and me.is_active and me.org_id):
+        return set()
+    if not me.is_super:
+        permissions = getattr(me, "_perms", None)
+        if permissions is None:
+            permissions = await auth_principals.role_permissions(session, me.role_id) if me.role_id else set()
+        if permissions.isdisjoint(TEAM_MANAGE_PERMS | {"task.view"}):
+            return {me.org_id}
+    return await _hierarchy_scope(session, me.org_id)
+
+
+async def _device_owner(session: AsyncSession, client: models.Client) -> models.User | None:
+    return await session.get(models.User, client.user_ref) if client.user_ref else None
+
+
 async def _me_scope(session: AsyncSession, client: models.Client):
-    """Return the device owner and inbox scope, or None and an empty set for an unowned device."""
-    me = await session.get(models.User, client.user_ref) if client.user_ref else None
-    return me, await scope_for_user(session, me)
+    """Project and repository catalogs use the device owner's organizational hierarchy."""
+    me = await _device_owner(session, client)
+    if not (me and me.is_active and me.org_id):
+        return me, set()
+    return me, await _hierarchy_scope(session, me.org_id)
 
 
 def _pool_clauses(org_ids: set[str], client=None):
@@ -72,9 +95,10 @@ def _inbox_clause(scope: set[str], client):
 
 
 async def inbox_count(session: AsyncSession, client: models.Client) -> int:
-    me, scope = await _me_scope(session, client)
+    me = await _device_owner(session, client)
     if not me or not me.is_active:
         return 0
+    scope = await scope_for_user(session, me)
     # The badge needs only a scalar; never fetch/sort full task payloads here.
     return int(await session.scalar(select(func.count()).select_from(models.Task).where(
         _inbox_clause(scope, client),
@@ -143,7 +167,7 @@ async def list_for_user(session: AsyncSession, me: models.User | None, client=No
 
 async def list_inbox(session: AsyncSession, client: models.Client) -> dict:
     """List claimable tasks in the team's authorized inbox scope."""
-    me, _scope = await _me_scope(session, client)
+    me = await _device_owner(session, client)
     return await list_for_user(session, me, client)
 
 
@@ -189,8 +213,12 @@ async def _take(session: AsyncSession, t: models.Task, box_id: str, user_id: str
     if event and arrival == "assign":
         from . import task_assignment_notifications
         assignment_notice = await task_assignment_notifications.transition(session, t, actor_id, *event)
-    elif event:                  # Record the actor and assignment details on the task timeline.
-        task_events.record(session, t.id, event[0], event[1], event[2])
+    elif event:
+        kind, detail, actor = event
+        if kind == "claim":
+            # Keep proof of the claiming account/device independent of display-name changes.
+            detail = {**detail, "userId": user_id, "clientId": box_id}
+        task_events.record(session, t.id, kind, detail, actor)
     await session.commit()
     await session.refresh(t)
     api = task_to_api(t)
@@ -234,7 +262,6 @@ async def _claim_to(session: AsyncSession, me: models.User, box_id: str,
     if not t.pool_org_id or t.pool_org_id not in scope:
         return {"ok": False, "reason": "out_of_scope"}
     who = me.display_name or me.username or ""
-    # Avoid repeating the claimant in detail when the event actor already identifies them.
     # arrival=self avoids unnecessary notification noise for a user's own claim.
     api = await _take(session, t, box_id, me.id, event=("claim", {}, who), arrival="self")
     # Notify the person who placed the task in the pool when it is claimed.
@@ -249,10 +276,10 @@ async def claim(session: AsyncSession, client: models.Client, tid: str) -> dict:
     """
     if await repository_issue_access.linked(session, tid):
         return await repository_issue_access.claim(session, client, tid)
-    me, scope = await _me_scope(session, client)
+    me = await _device_owner(session, client)
     if not me or not me.is_active:
         return {"ok": False, "reason": "unassigned"}
-    return await _claim_to(session, me, client.id, scope, tid)
+    return await _claim_to(session, me, client.id, await scope_for_user(session, me), tid)
 
 
 async def claim_for_user(session: AsyncSession, me: models.User, tid: str) -> dict:
@@ -262,8 +289,11 @@ async def claim_for_user(session: AsyncSession, me: models.User, tid: str) -> di
     if not (me and me.is_active):
         return {"ok": False, "reason": "unassigned"}
     repository = await repository_issue_access.linked(session, tid)
-    if not repository and not me.org_id:
-        return {"ok": False, "reason": "unassigned"}
+    if not repository:
+        if not has_perm(me, "task.dispatch"):
+            return {"ok": False, "reason": "permission_denied"}
+        if not me.org_id:
+            return {"ok": False, "reason": "unassigned"}
     box = await pick_box(session, me.id)
     if box is None:
         return {"ok": False, "reason": "no_box"}
@@ -309,7 +339,7 @@ async def release(session: AsyncSession, client: models.Client, tid: str, note: 
     """Return an owned task to its team inbox for another claimant. Workflow tasks use their own
     return-to-previous-step semantics.
     """
-    me, _scope = await _me_scope(session, client)
+    me = await _device_owner(session, client)
     from . import repository_issue_access, task_access
     await task_access.reserve_task_write(session, tid, client.id)
     t = await session.get(models.Task, tid, with_for_update=True, populate_existing=True)

@@ -10,9 +10,31 @@ const source = new URL('../src/screens/Integrations.jsx', import.meta.url)
 function host(exportName, props, api = {}) {
   return createComponentHarness(source, {
     exportName, privateExports: [exportName], props,
-    dependencies: { '../api.js': { api }, '../ui.jsx': ui, '../viewport-height.js': viewport },
+    dependencies: { '../api.js': { api, can: () => true }, '../ui.jsx': ui, '../viewport-height.js': viewport },
   })
 }
+
+test('code source setup shows three ordered steps and opens the catalog when a source is ready', async (t) => {
+  let sources = [], mayView = true
+  const destinations = []
+  const page = await createComponentHarness(source, { dependencies: {
+    '../api.js': { api: {}, can: () => mayView },
+    '../ui.jsx': { ...ui, useAsync: () => ({ data: sources }), navTo: (screen) => destinations.push(screen) },
+  } })
+  t.after(() => page.unmount())
+  const next = () => page.nodes(node => node.type === 'button' && node.props.children === '下一步：打开仓库目录')[0]
+  assert.deepEqual(page.nodes(node => node.type === 'li').map(node => node.props.children), [
+    '新建 GitHub 或 GitLab 集成源。', '在仓库目录填写拉取账号，保存并测试连接。', '点击「立即同步」，在代码源卡片查看结果。',
+  ])
+  assert.equal(next(), undefined)
+  sources = [{ id: 'lab', type: 'gitlab', enabled: true }]
+  page.render({})
+  next().props.onClick()
+  assert.deepEqual(destinations, ['repositories'])
+  mayView = false
+  page.render({})
+  assert.equal(next(), undefined)
+})
 
 test('new integration form offers GitLab and omits Gerrit', async (t) => {
   const page = await host('IntForm', { onClose() {}, onSaved() {} })
@@ -20,6 +42,7 @@ test('new integration form offers GitLab and omits Gerrit', async (t) => {
   const labels = page.nodes(node => node.type === 'b').map(node => node.props.children).flat()
   assert.ok(labels.includes('GitLab'))
   assert.ok(!labels.includes('Gerrit'))
+  assert.ok(!labels.includes('工单系统'))
 })
 
 test('historical Gerrit cards stay visible with reenable, edit and token rotation disabled', async (t) => {
@@ -63,4 +86,9 @@ test('GitHub creation configures the API base and routes Issue imports through r
   assert.equal(card.nodes(node => node.type === 'button' && node.props.children === '立即拉取').length, 0);
   assert.match(JSON.stringify(card.render()), /在「仓库目录」配置固定拉取账号，再按仓库开启 Issue 同步/);
   assert.doesNotMatch(JSON.stringify(card.render()), /\/api\/v4/);
+  card.render({ i: { id: 'github', type: 'github', enabled: true, pullAccountSet: true,
+    repositorySyncOk: false, repositorySyncError: 'Sync failed' } });
+  assert.doesNotMatch(JSON.stringify(card.render()), /在「仓库目录」配置固定拉取账号/);
+  assert.match(JSON.stringify(card.render()), /Sync failed/);
+  assert.equal(card.nodes(n => n.type === 'button' && n.props.children === '配置 Issue 同步').length, 1);
 });

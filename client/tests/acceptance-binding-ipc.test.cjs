@@ -18,6 +18,7 @@ function fixture(t) {
     requirementVersion: 1, criteria: [{ id: 'c1', label: 'Meets the requirement' }], attachmentIds: [] };
   const app = { getPath: () => root }, calls = [], prompts = [], handlers = new Map();
   const handle = { sessionId: 'conversation', ref: 'native', cwd: root, taskIds: [],
+    attachedWindow: { webContents: { id: 1 } },
     async bindTask(id) { this.taskIds = [id]; calls.push('bound'); return { ok: true }; },
     async submit(text, files, options) {
       await options.beforeTurn();
@@ -31,7 +32,11 @@ function fixture(t) {
       return { accepted: true, completion: Promise.resolve({ ok: true }) };
     } };
   const modules = {
+    '../conversation/device-local-continuation.cjs': require('../main/conversation/device-local-continuation.cjs'),
+    '../requirement-diagnostics.cjs': require('../main/requirement-diagnostics.cjs'),
+    '../device-auth-request': require('../main/device-auth-request'),
     './skill-turn': require('../main/pi-session/skill-turn'),
+    './creation-turn.cjs': require('../main/pi-session/creation-turn.cjs'),
     '../conversation/requirement-context': require('../main/conversation/requirement-context'),
     '../conversation/acceptance-session': require('../main/conversation/acceptance-session'),
     './app-mcp-grant.cjs': { nativePluginId: () => '', guardSend() {} },
@@ -40,9 +45,10 @@ function fixture(t) {
   const main = vm.createContext({ require: name => { assert.ok(modules[name], name); return modules[name]; },
     ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, app, path,
     session: { get: ref => ref === handle.ref ? handle : null },
-    sendIdentityOf: async () => identity, identityOf: async () => identity,
+    sendIdentityOf: async () => identity, identityOf: async () => identity, prepareRequirementPartition: async () => {},
     memories: { assertOwner() {} }, updateWorkloads: { guard: () => ({ ok: true }) },
     _cloudHandoff: { guard: () => false }, workDir: () => root, startReceipts: {},
+    firstTurnTitle: { prepare: () => null, accepted() {} },
     taskInput: { request: async () => task, prepare: async (owner, id, chat, submission, text, requested, runtime) => {
       calls.push('prepared');
       return require('../main/pi-session/acceptance-turn').prepare({ identity: owner, taskId: id,
@@ -66,7 +72,8 @@ function fixture(t) {
     _render() {}, _mount: () => ({ querySelector: () => input }),
     _api: () => ({ bindTask: (...args) => handlers.get('pi-session-bind-task')({}, ...args) }) };
   const controller = window.ChatTaskController.create(ctx);
-  const send = (taskId = task.id, extra = {}) => handlers.get('pi-session-send')({}, handle.ref, input.value, [], {
+  const send = (taskId = task.id, extra = {}) => handlers.get('pi-session-send')({ sender: handle.attachedWindow.webContents },
+    handle.ref, input.value, [], {
     taskId, taskExecution: { acceptanceOnly: true, acceptanceExecutionSession: true, approvalId: 'approval', ...extra },
   });
   return { task, context, calls, prompts, input, handle, ctx, send,
@@ -78,6 +85,9 @@ function fixture(t) {
 
 test('reopening analysis repairs a renderer-only task association through native bind and send handlers', async t => {
   const f = fixture(t);
+  const diagnosticRows=[];
+  t.mock.method(require('../main/requirement-diagnostics.cjs'),'record',(event,data)=>diagnosticRows.push({event,...data}));
+  f.handle.model={id:'synthetic-model',name:'Synthetic model'};
   const before = await f.send();
   assert.equal(before.ok, false);
   assert.match(before.reason, /原执行会话尚未绑定这项需求/);
@@ -88,6 +98,7 @@ test('reopening analysis repairs a renderer-only task association through native
   assert.equal(after.accepted, true);
   assert.deepEqual(f.calls, ['bound', 'prepared', 'sent']);
   assert.equal(f.ctx._sessionOptions.acceptanceSession, false);
+  assert.equal(diagnosticRows.find(row=>row.event==='native.send').modelKey,'synthetic-model');
 });
 
 test('dedicated acceptance IPC retains draft provenance while enforcing the saved approval mode', async t => {
@@ -117,4 +128,15 @@ test('binding repair preserves task, execution-device, reviewer and pinned-appro
     assert.equal(f.calls[0], 'bound');
     assert.equal(f.calls.includes('sent'), false, change);
   }
+});
+
+test('native send refuses a replaced delivery before a model or attachment turn is submitted', async t => {
+  const f = fixture(t);
+  assert.equal(await f.open(), true);
+  f.context.artifactVersionId = 'new-version';
+  const response = await f.send(f.task.id, {acceptanceMode:'auto', acceptanceArtifactVersionId:'v1'});
+  assert.equal(response.ok,false);
+  assert.match(response.reason,/版本已变化/);
+  assert.deepEqual(f.calls,['bound','prepared']);
+  assert.deepEqual(f.prompts,[]);
 });

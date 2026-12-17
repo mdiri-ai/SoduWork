@@ -1,4 +1,4 @@
-import { translateText as tx, localeMap, useLocale } from '../i18n.js'
+import { translateText as tx, useLocale } from '../i18n.js'
 import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { Icon, Modal } from '../ui.jsx'
@@ -46,7 +46,7 @@ function validate(items) {
   return ''
 }
 
-export default function PluginCategoryManager({ open, onClose, onSaved }) {
+export default function PluginCategoryManager({ onClose, onSaved }) {
   const uiLocale = useLocale();
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(false)
@@ -75,9 +75,7 @@ export default function PluginCategoryManager({ open, onClose, onSaved }) {
     }
   }
 
-  useEffect(() => {
-    if (open) load()
-  }, [open])
+  useEffect(() => { load() }, [])
 
   const validation = useMemo(() => validate(items), [items, uiLocale])
   const changed = loaded && JSON.stringify(items) !== baseline
@@ -140,11 +138,10 @@ export default function PluginCategoryManager({ open, onClose, onSaved }) {
     }
   }
 
-  if (!open) return null
   return <>
-    <Modal scope="plugin-page" wide title={LABEL.title} icon="sitemap" onClose={onClose}
-    foot={<>
-      <button type="button" className="btn btn-ghost" onClick={onClose}>{LABEL.close}</button>
+    <Modal dirty={changed} scope="plugin-page" wide title={LABEL.title} icon="sitemap" busy={saving} onClose={onClose}
+    foot={dismiss => <>
+      <button type="button" className="btn btn-ghost" disabled={saving} onClick={dismiss}>{LABEL.close}</button>
       <button type="button" className="btn btn-primary" disabled={!loaded || loading || saving || !changed || Boolean(validation)} onClick={save}>
         {saving ? LABEL.saving : LABEL.save}
       </button>

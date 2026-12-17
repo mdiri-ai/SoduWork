@@ -12,8 +12,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import automation_models as am, models
+from .. import automation_models as am
+from .. import models
+from ..timestamps import iso_utc
 from . import execution_event_policy
+from .repo_urls import valid_commit_oid
 
 _STATE_ALIASES = {
     "complete": "done", "completed": "done", "success": "done", "succeeded": "done",
@@ -24,6 +27,7 @@ _TERMINAL = {
     "done", "failed", "stopped", "interrupted", "cancelled", "canceled",
     *_STATE_ALIASES.keys(),
 }
+_CONFIRMED_STOP = {"stopped", "cancelled"}
 
 
 def canonical_state(value, default: str = "") -> str:
@@ -44,8 +48,8 @@ async def _get_or_create_session(session: AsyncSession, task_id: str,
     at the same time. A SELECT followed by INSERT is not atomic; a savepoint keeps
     the outer business transaction alive, then the losing writer loads the winner.
     """
-    row = (await session.execute(select(am.ExecutionSession).where(
-        am.ExecutionSession.ref == ref).limit(1))).scalar_one_or_none()
+    query = select(am.ExecutionSession).where(am.ExecutionSession.ref == ref).with_for_update()
+    row = (await session.execute(query)).scalar_one_or_none()
     if row is not None:
         return row
     candidate = am.ExecutionSession(task_id=task_id, ref=ref)
@@ -55,15 +59,33 @@ async def _get_or_create_session(session: AsyncSession, task_id: str,
             await session.flush()
         return candidate
     except IntegrityError:
-        row = (await session.execute(select(am.ExecutionSession).where(
-            am.ExecutionSession.ref == ref).limit(1))).scalar_one_or_none()
+        row = (await session.execute(query)).scalar_one_or_none()
         if row is None:
             raise
         return row
 
 
+def _event_display_value(value):
+    """Make the display projection PostgreSQL-safe without editing Runner archives.
+
+    PostgreSQL text cannot contain U+0000. Use its one-character visible symbol
+    so existing field limits still hold. Detail keys are selected by our event
+    schema; copy their values recursively, leaving transport identities/digests
+    and literal backslash escapes untouched.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "\u2400")
+    if isinstance(value, dict):
+        return {key: _event_display_value(part) for key, part in value.items()}
+    if isinstance(value, list):
+        return [_event_display_value(part) for part in value]
+    return value
+
+
 async def _insert_event_once(session: AsyncSession, values: dict) -> None:
     """Insert one replay event idempotently across heartbeat/live-read writers."""
+    values = {key: _event_display_value(value) if key in {"kind", "tool", "text", "detail"}
+              else value for key, value in values.items()}
     from .cloud_sync_notifications import mark
     mark(session, "", execution_id=values.get("session_id"))
     dialect = session.get_bind().dialect.name
@@ -230,7 +252,7 @@ def _event_api(row: am.ExecutionEvent) -> dict:
     detail = dict(row.detail or {})
     out = {"seq": int(row.seq or 0), "kind": row.kind or "out",
            "tool": row.tool or "", "text": row.text or "",
-           "at": row.at.isoformat() if row.at else ""}
+           "at": iso_utc(row.at) if row.at else ""}
     for key in ("seg", "round", "admissionKey", "admissionStartSeq", "turnState", "textTruncated", "full", "sourceId", "callId", "isError",
                 "streamId", "done", "delta", "arguments", "usage", "usageScope", "toolKind", "sentAt", "state", "cancelReason", "attachments", "plugins",
                 "serviceUrl", "previewUrl", "host", "port", "services", "phase", "contentUnavailable"):
@@ -244,7 +266,7 @@ def _loaded_iso(row, field: str) -> str:
     server-default values.
     """
     value = row.__dict__.get(field)
-    return value.isoformat() if value else ""
+    return iso_utc(value) if value else ""
 
 
 def _public_execution_context(value: dict | None) -> dict:
@@ -277,28 +299,44 @@ def settlement_is_current(row: am.ExecutionSession, mark: dict | None = None) ->
     return not (settled_at and started_at and settled_at < started_at)
 
 
+def needs_terminal_settlement(row: am.ExecutionSession) -> bool:
+    if not is_terminal(row.state):
+        return False
+    mark = (row.metadata_ or {}).get("terminalSettlement") or {}
+    return (not settlement_is_current(row, mark) or
+            mark.get("state") not in {"done", "done_no_output", "delegated", "superseded", "failed"})
+
+
 def session_api(row: am.ExecutionSession, *, items: list | None = None) -> dict:
+    from .queued_dispatch_lease import status_fields
     meta = dict(row.metadata_ or {})
     settlement = dict(meta.get("terminalSettlement") or {})
     state = canonical_state(row.state, "running")
+    context = _public_execution_context(meta.get("executionContext"))
+    base_head = meta.get("baseHead") or ""
+    if base_head and context.get("repo"):
+        context["repo"]["baseHead"] = base_head
     return {
-        'executionContext': _public_execution_context(
-            meta.get('executionContext')),
+        'executionContext': context,
+        "baseHead": base_head,
         "id": row.id, "ref": row.ref, "taskId": row.task_id,
         "workflowRunId": row.workflow_run_id, "nodeRunId": row.node_run_id,
         "runnerId": row.runner_id, "runnerClientId": row.runner_client_id,
         "host": row.host, "engine": row.engine, "model": row.model,
-        "activeExecutionSelection": {"agentId": row.engine or "", "modelName": row.model or "",
+        "activeExecutionSelection": {"agentId": row.engine or "", "modelName": meta.get("modelSelectionName") or row.model or "",
+            **({"providerId": meta["providerId"]} if meta.get("providerId") else {}),
+            **({"agentModelSource": "vendor"} if meta.get("agentModelSource") == "vendor" else {}),
             "reasoningEffort": str(meta.get("reasoningEffort") or "")},
         "status": state, "seq": int(row.seq or 0), "last": int(row.seq or 0),
         "persistedThrough": int(row.persisted_seq or 0),
-        "workDir": row.work_dir, "startedAt": row.started_at.isoformat() if row.started_at else "",
-        "finishedAt": row.finished_at.isoformat() if row.finished_at else "",
+        "workDir": row.work_dir, "startedAt": iso_utc(row.started_at) if row.started_at else "",
+        "finishedAt": iso_utc(row.finished_at) if row.finished_at else "",
         "createdAt": _loaded_iso(row, "created_at"),
         "updatedAt": _loaded_iso(row, "updated_at"),
         "lastEventAt": _loaded_iso(row, "last_event_at"),
         "canStop": state in {"queued", "dispatching", "running"},
         "queued": state == "queued",
+        **status_fields(state, meta),
         "queuePosition": max(0, int(meta.get("queuePosition") or 0)),
         "queueClass": str(meta.get("queueClass") or ""),
         "detached": bool(meta.get("detached")),
@@ -365,7 +403,7 @@ async def console_rows(session: AsyncSession, client_id: str,
             "error": str(meta.get("error") or ""),
             "usage": dict(meta.get("usage") or {}),
             "firstStarted": meta.get("firstStarted") or _epoch(row.started_at),
-            "workDir": row.work_dir or "", "local": False,
+            "workDir": row.work_dir or "", "baseHead": meta.get("baseHead") or "", "local": False,
             # Include Runner and host identity to distinguish similarly named seats.
             "runnerId": row.runner_id or "", "host": row.host or "", "model": row.model or "",
             "identity": dict(meta.get("executionIdentity") or {}),
@@ -385,8 +423,27 @@ async def _allowed(session: AsyncSession, runner, task: models.Task, *, ref: str
         node = await session.get(am.RunnerNode, runner.id)
         handoff = await conversation_handoffs.dispatch_record(session, task.id)
         if (node is None or node.owner_user_id != personal_owner or node.auth_state == "revoked"
-                or node.management_state in {"retired", "pending_setup"}
-                or handoff is None or handoff.owner_user_id != personal_owner
+                or node.management_state in {"retired", "pending_setup"}):
+            return False
+        if handoff is None:
+            # A direct personal-cloud dispatch has its own durable task/Runner/ref grant.
+            from . import ai_exec, task_access
+            client = await session.get(models.Client, task.owner_client_id)
+            if (not task_access.is_owner(task, client) or client.auth_state != "active"
+                    or client.user_ref != personal_owner):
+                return False
+            dispatch_kinds = (ai_exec.EV_DISPATCH_STARTED, ai_exec.EV_DISPATCH_UNCERTAIN,
+                              ai_exec.EV_DISPATCH_FAILED, *ai_exec.KINDS_DISPATCHED)
+            event = await session.scalar(select(models.TaskEvent).where(
+                models.TaskEvent.task_id == task.id, models.TaskEvent.kind.in_(dispatch_kinds)
+            ).order_by(models.TaskEvent.at.desc(), models.TaskEvent.id.desc()).limit(1))
+            if event is None or event.kind == ai_exec.EV_DISPATCH_FAILED:
+                return False
+            detail = event.detail or {}
+            return bool(ref and (detail.get("ref") or detail.get("expectedRef")) == ref
+                        and detail.get("runnerId") == runner.id
+                        and detail.get("runnerOwnerUserId", personal_owner) == personal_owner)
+        if (handoff.owner_user_id != personal_owner
                 or handoff.owner_client_id != task.owner_client_id
                 or handoff.phase not in {"committing", "committed"}):
             return False
@@ -411,8 +468,38 @@ async def _allowed(session: AsyncSession, runner, task: models.Task, *, ref: str
     return runner_hub.in_scope(runner, allowed_clients, allowed_orgs)
 
 
+def apply_admission_receipt(row: am.ExecutionSession, receipt: dict) -> bool:
+    """Merge the initial dispatch receipt without rewinding later Runner telemetry."""
+    state = canonical_state(receipt.get("state"))
+    previous = canonical_state(row.state)
+    meta = dict(row.metadata_ or {})
+    key = receipt.get("admissionKey")
+    if (not state or is_terminal(previous)
+            or (key and meta.get("admissionKey") and meta["admissionKey"] != key)
+            or int(meta.get("round") or 1) > int(receipt.get("round") or 1)
+            or (state == "queued" and previous not in {"", "queued"})):
+        return False
+    row.state = state
+    if state in {"dispatching", "running"}:
+        row.started_at = row.started_at or datetime.now(timezone.utc)
+    elif is_terminal(state):
+        row.finished_at = row.finished_at or datetime.now(timezone.utc)
+        if receipt.get("error"):
+            meta["error"] = receipt["error"]
+    meta["queued"] = state == "queued"
+    position = receipt.get("queuePosition", meta.get("queuePosition"))
+    meta["queuePosition"] = max(0, int(position or 0)) if state == "queued" else 0
+    if "queueClass" in receipt:
+        meta["queueClass"] = str(receipt["queueClass"] or "")[:24]
+    if key and receipt.get("turnCorrelationVersion") == 1:
+        meta.update(admissionKey=key, turnCorrelationVersion=1)
+    row.metadata_ = meta
+    return True
+
+
 async def record_dispatch(session: AsyncSession, task: models.Task, dispatch: dict, *,
-                          workflow_run_id: str = "", node_run_id: str = "") -> None:
+                          workflow_run_id: str = "", node_run_id: str = "",
+                          desktop_conversation: bool | None = None) -> am.ExecutionSession | None:
     """Persist an execution immediately after successful dispatch, before its first heartbeat. This
     establishes authoritative routing for terminals, directories, artifacts, and cancellation;
     later heartbeats idempotently update the same ref.
@@ -425,6 +512,14 @@ async def record_dispatch(session: AsyncSession, task: models.Task, dispatch: di
                     or str(dispatch.get("assigneeId") or "").startswith("local:")):
         rid = "backend-local"
     row = await _get_or_create_session(session, task.id, ref)
+    # A legacy positive probe only supplies existence. Prefer telemetry already
+    # recorded for this ref over the historical running fallback.
+    applied = False
+    if dispatch.get("state") or not row.runner_id:
+        state = canonical_state(dispatch.get("state"), "running")
+        if state not in {"queued", "dispatching", "running"} and not is_terminal(state):
+            state = "running"
+        applied = apply_admission_receipt(row, {**dispatch, "state": state})
     row.task_id = task.id
     # Persist exact plugin-node identity in the dispatch transaction so evidence never relies on time-window inference.
     if workflow_run_id:
@@ -435,9 +530,12 @@ async def record_dispatch(session: AsyncSession, task: models.Task, dispatch: di
         from . import runner_hub
         runner = None if rid == "backend-local" else runner_hub.get(rid)
         row.runner_id = rid
-        row.runner_client_id = str(
-            task.owner_client_id if rid == "backend-local"
-            else getattr(runner, "client_id", "") or "")[:64]
+        if rid == "backend-local":
+            row.runner_client_id = str(task.owner_client_id or "")[:64]
+        elif "runnerClientId" in dispatch:
+            row.runner_client_id = str(dispatch["runnerClientId"] or "")[:64]
+        elif not row.runner_client_id:
+            row.runner_client_id = str(getattr(runner, "client_id", "") or "")[:64]
         row.host = str(dispatch.get("host") or getattr(runner, "host", "")
                        or ("后端执行机" if rid == "backend-local" else "")
                        or row.host or "")[:100]
@@ -447,23 +545,18 @@ async def record_dispatch(session: AsyncSession, task: models.Task, dispatch: di
                      or row.engine or "")[:60]
     if dispatch.get("model"):
         row.model = str(dispatch.get("model") or "")[:160]
-    row.state = canonical_state(row.state)
-    incoming_state = canonical_state(dispatch.get("state"), "running")
-    if row.state not in _TERMINAL:
-        row.state = (incoming_state if incoming_state in {
-            "queued", "dispatching", "running"} else "running")
-    if row.state in {"dispatching", "running"}:
-        row.started_at = row.started_at or datetime.now(timezone.utc)
     meta = dict(row.metadata_ or {})
+    if desktop_conversation is not None:
+        meta["desktopConversation"] = desktop_conversation
     meta.setdefault("round", max(1, int(dispatch.get("round") or 1)))
-    meta["queued"] = row.state == "queued"
-    meta["queuePosition"] = max(0, int(dispatch.get("queuePosition") or 0))
-    meta["queueClass"] = str(dispatch.get("queueClass") or "")[:24]
-    if dispatch.get("runnerBootId"):
-        # Queue payloads deliberately stay in Runner memory.  Persist only the process
-        # identity so a later reconnect can distinguish a network flap (same boot) from
-        # a real process restart that has lost the queue.
+    if applied and dispatch.get("runnerBootId"):
+        # Bind the acknowledged receipt to the process that supplied it.
         meta["runnerBootId"] = str(dispatch.get("runnerBootId") or "")[:64]
+    if applied and rid and rid != "backend-local" and dispatch.get("state") == "queued":
+        from .queued_dispatch_lease import renew
+        now = datetime.now(timezone.utc)
+        renew(meta, now)
+        row.updated_at = now
     from . import execution_identity
     identity_data = dict(dispatch)
     if rid and rid != "backend-local":
@@ -493,8 +586,11 @@ async def record_dispatch(session: AsyncSession, task: models.Task, dispatch: di
         from . import task_events
         task_events.record(session, task.id, "ai.rework_taken",
                            {"ref": ref, "by": "dispatch"})
-    await project_context.record_dispatch(
-        session, task, dispatch, execution_ref=ref)
+    from .dispatch_instructions import desktop_execution
+    if not desktop_execution(task, row):
+        await project_context.record_dispatch(
+            session, task, dispatch, execution_ref=ref)
+    return row
 
 
 async def task_runner_route(session: AsyncSession, task_id: str) -> dict:
@@ -536,55 +632,6 @@ async def warm_remote_cache(session: AsyncSession) -> int:
     return len(rows)
 
 
-async def reconcile_runner_restart(session: AsyncSession, runner) -> list[dict]:
-    """Close queued rows whose in-memory admission queue died with a Runner process.
-
-    A WebSocket reconnect keeps ``boot_id`` and therefore keeps the live queue.  A
-    process restart changes it; queued payloads (and their short-lived credentials) are
-    intentionally not persisted.  Leaving those rows as ``queued`` forever is worse than
-    an explicit interruption: the normal task retry/redispatch path can safely rebuild
-    fresh credentials and inputs, while an old payload cannot be replayed safely.
-    """
-    runner_id = str(getattr(runner, "id", "") or "")[:80]
-    boot_id = str(getattr(runner, "boot_id", "") or "")[:64]
-    if not runner_id or not boot_id:
-        return []
-    rows = list((await session.execute(select(am.ExecutionSession).where(
-        am.ExecutionSession.runner_id == runner_id,
-        am.ExecutionSession.state == "queued",
-    ))).scalars().all())
-    stale = []
-    for row in rows:
-        meta = dict(row.metadata_ or {})
-        previous_boot = str(meta.get("runnerBootId") or "")
-        # Old rows have no reliable process identity.  Do not guess: only new-protocol
-        # rows can be closed authoritatively.
-        if not previous_boot or previous_boot == boot_id:
-            continue
-        row.state = "interrupted"
-        row.finished_at = row.finished_at or datetime.now(timezone.utc)
-        meta["queued"] = False
-        meta["queuePosition"] = 0
-        meta["error"] = (
-            "执行机在需求排队期间重启，内存队列已安全失效；请从需求中重新安排执行。")
-        meta["interruptedReason"] = "runner-restarted-before-launch"
-        meta["observedRunnerBootId"] = boot_id
-        row.metadata_ = meta
-        stale.append(row)
-        session.add(models.TaskEvent(
-            task_id=row.task_id, kind="ai.session_reconciled", actor="SoduWork",
-            detail={"ref": row.ref, "from": "queued", "to": "interrupted",
-                    "reason": meta["error"], "runnerId": runner_id}))
-    if not stale:
-        return []
-    task_ids = {row.task_id for row in stale}
-    tasks = {task.id: task for task in list((await session.execute(
-        select(models.Task).where(models.Task.id.in_(task_ids)))).scalars().all())}
-    return [{"taskId": row.task_id,
-             "clientId": str(getattr(tasks.get(row.task_id), "owner_client_id", "") or ""),
-             "session": session_api(row)} for row in stale]
-
-
 async def reconcile_local_sessions(session: AsyncSession) -> int:
     """Reconcile local session rows with archives after ai_local.reclaim. Use archived state when
     present; mark missing runs interrupted without completing their tasks. Claim legacy rows
@@ -613,6 +660,7 @@ async def reconcile_local_sessions(session: AsyncSession) -> int:
     if not candidates:
         return 0
     import asyncio
+
     from . import ai_local
     now = datetime.now(timezone.utc)
     changed = 0
@@ -631,6 +679,8 @@ async def reconcile_local_sessions(session: AsyncSession) -> int:
         if row.state in _TERMINAL:
             row.finished_at = row.finished_at or now
         meta = dict(row.metadata_ or {})
+        if info and valid_commit_oid(info.get("baseHead")) and not meta.get("baseHead"):
+            meta["baseHead"] = info["baseHead"]
         if error:
             meta["error"] = error
         row.metadata_ = meta
@@ -677,7 +727,7 @@ async def reconcile_lost_dispatches(session: AsyncSession, days: int = 30) -> in
     return healed
 
 
-async def ingest_event_page(session: AsyncSession, row, items: list, round_no=None) -> set[int]:
+async def ingest_event_page(session: AsyncSession, row, items: list, round_no=None, *, task=None) -> set[int]:
     """Retain an authorized page without changing execution state, identity or billing."""
     events = [x for x in items if isinstance(x, dict) and int(x.get("seq") or 0) > 0]
     seqs = {int(x["seq"]) for x in events}
@@ -726,7 +776,7 @@ async def ingest_event_page(session: AsyncSession, row, items: list, round_no=No
         if row.last_event_at is None or _dt(row.last_event_at) < at:
             row.last_event_at = at
     from . import endpoint_events
-    for values in await endpoint_events.externalize(session, row, prepared):
+    for values in await endpoint_events.externalize(session, row, prepared, task=task):
         await _insert_event_once(session, values)
     await advance_persisted_sequence(session, row)
     return seqs
@@ -790,7 +840,18 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
         task = tasks.get(str(snap.get("taskId") or ""))
         if task is None or not await _allowed(session, runner, task, ref=str(snap.get("ref") or "")):
             continue
+        from . import conversation_content
         ref = str(snap.get("ref") or "")[:180]
+        from .dispatch_instructions import desktop_execution
+        desktop_chat = desktop_execution(task, existing.get(ref), ref=ref)
+        if conversation_content.is_cloud_task(task) or desktop_chat:
+            # A legacy Runner may still send historical deltas. Leave their
+            # cursor unacknowledged until it can store those bodies itself.
+            if snap.get("items") and not conversation_content.supported(runner.id):
+                continue
+            snap = conversation_content.cloud_snapshot(snap)
+            if desktop_chat and snap.get("error"):
+                snap["error"] = "执行失败，请在执行机查看详情"
         row = existing.get(ref)
         if row is None:
             row = await _get_or_create_session(session, task.id, ref)
@@ -798,18 +859,25 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
         runner_id = str(getattr(runner, "id", "") or "")[:80]
         if row.task_id != task.id or (row.runner_id and row.runner_id != runner_id):
             continue
+        if desktop_chat and not (row.metadata_ or {}).get("desktopConversation"):
+            row.metadata_ = {**(row.metadata_ or {}), "desktopConversation": True}
         old_state = canonical_state(row.state)
         previous_meta = dict(row.metadata_ or {})
         previous_round = int(previous_meta.get("round") or 1)
         incoming_round = int(snap.get("round") or previous_round)
         incoming_state = canonical_state(snap.get("status") or snap.get("state"))
+        direct_key = "dispatch:" + ref
+        stale_queue = (incoming_round == previous_round == 1 and incoming_state == "queued"
+                       and old_state in {"starting", "running"}
+                       and (snap.get("admissionKey") or previous_meta.get("admissionKey")) == direct_key)
         if (incoming_round < previous_round or
                 (incoming_round == previous_round and (
-                    int(snap.get("seq") or 0) < int(row.seq or 0) or
-                    (old_state in _TERMINAL and incoming_state not in _TERMINAL)))):
-            # Delayed transport may repair historical gaps but cannot rewind a
-            # newer round, its billing identity, approvals or terminal settlement.
-            await ingest_event_page(session, row, snap.get("items") or [], snap.get("round"))
+                    stale_queue or int(snap.get("seq") or 0) < int(row.seq or 0) or
+                    (old_state in _TERMINAL and incoming_state not in _TERMINAL) or
+                    (old_state in _CONFIRMED_STOP and incoming_state != old_state)))):
+            # Delayed packets can repair history without replacing a newer round
+            # or a stop already confirmed for the current round.
+            await ingest_event_page(session, row, snap.get("items") or [], snap.get("round"), task=task)
             changed.append({"taskId": task.id, "clientId": task.owner_client_id or "",
                             "session": session_api(row)})
             continue
@@ -852,6 +920,8 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
                           ("queued", "queued"),
                           ("queuePosition", "queuePosition"),
                           ("queueClass", "queueClass"), ("reasoningEffort", "reasoningEffort"),
+                          ("modelSelectionName", "modelSelectionName"), ("providerId", "providerId"),
+                          ("agentModelSource", "agentModelSource"),
                           ("tokens", "tokens"), ("ctxPct", "ctxPct"),
                           ("usage", "usage"), ("firstStarted", "firstStarted"),
                           ("ctxWindow", "ctxWindow"), ("ctxWindowKnown", "ctxWindowKnown"),
@@ -859,8 +929,9 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
                           ("failurePath", "failurePath")):
             if snap.get(src) is not None:
                 meta[dest] = snap[src]
-        from . import execution_identity
-        from . import turn_correlation
+        if valid_commit_oid(snap.get("baseHead")) and not meta.get("baseHead"):
+            meta["baseHead"] = snap["baseHead"]
+        from . import execution_identity, turn_correlation
         if snap.get("turnCorrelationVersion") == 1:
             meta["admissionKey"] = turn_correlation.key(snap.get("admissionKey"))
             meta["turnCorrelationVersion"] = 1
@@ -874,18 +945,18 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
             meta.pop("turnCorrelationVersion", None)
         meta["executionIdentity"] = execution_identity.from_snapshot(
             meta.get("executionIdentity"), snap, runner)
+        if (incoming_state == "queued" and next_round == 1 and runner_id not in ("", "backend-local")
+                and meta.get("admissionKey") in (None, "", "dispatch:" + ref)):
+            from .queued_dispatch_lease import renew
+            renew(meta, now)
+            row.updated_at = now
+        elif new_turn or row.state != "queued":
+            for key in ("queueLeaseCheckedAt", "queueLeaseProbeAt", "queueLeaseStatus", "queueLeaseReason"):
+                meta.pop(key, None)
         if not row.model and "model" not in snap:
             row.model = str(meta["executionIdentity"].get("model") or "")[:160]
         row.metadata_ = meta
-        settlement = dict(meta.get("terminalSettlement") or {})
-        settlement_state = str(settlement.get("state") or "")
-        needs_terminal_settlement = (
-            row.state in _TERMINAL
-            and (not settlement_is_current(row, settlement) or
-                 settlement_state not in {"done", "done_no_output", "delegated", "superseded", "failed"})
-        )
-
-        seqs = await ingest_event_page(session, row, snap.get("items") or [], snap.get("round"))
+        seqs = await ingest_event_page(session, row, snap.get("items") or [], snap.get("round"), task=task)
         row.seq = max(int(row.seq or 0), int(snap.get("seq") or 0),
                       max(seqs) if seqs else 0)
         from . import usage_ledger
@@ -911,7 +982,7 @@ async def ingest_runner_snapshots(session: AsyncSession, runner, snapshots: list
             item["task"] = await task_to_api_live(session, task)
         # Do not settle terminal outputs inside the Runner WebSocket receive coroutine.
         # That coroutine must keep reading RPC replies; emit an idempotent settlement signal that heartbeats can retry until persisted.
-        if needs_terminal_settlement:
+        if needs_terminal_settlement(row):
             item["settleTerminal"] = row.state
         changed.append(item)
     return changed
@@ -949,10 +1020,14 @@ async def ingest_live_snapshot(session: AsyncSession, task: models.Task, ref: st
         "cli": live.get("cli") or dispatch.get("assigneeCli") or "",
         "model": live.get("model", dispatch.get("model") or ""),
         "reasoningEffort": (live.get("activeExecutionSelection") or {}).get("reasoningEffort", ""),
+        "modelSelectionName": (live.get("activeExecutionSelection") or {}).get("modelName", ""),
+        "agentModelSource": (live.get("activeExecutionSelection") or {}).get("agentModelSource", ""),
+        "providerId": (live.get("activeExecutionSelection") or {}).get("providerId", ""),
         "status": live.get("status") or live.get("state") or "running",
         "state": live.get("status") or live.get("state") or "running",
         "seq": live.get("seq") or live.get("last") or 0,
         "items": list(live.get("items") or []), "workDir": live.get("workDir") or "",
+        "baseHead": live.get("baseHead") or "",
         "started": live.get("started") or dispatch.get("at") or 0,
         "executionStartedAt": live.get("executionStartedAt") or 0,
         "ended": live.get("ended") or 0, "segment": live.get("segment") or 1,

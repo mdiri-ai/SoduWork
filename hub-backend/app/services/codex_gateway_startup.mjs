@@ -16,10 +16,15 @@ function configuration(env) {
     const url = new URL(gateway.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw Error();
     const authorization = gateway.headers?.Authorization;
-    if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') || /[\r\n]/.test(authorization)) throw Error();
+    const anonymous = auth._meta.soduworkAnonymousLocal === true;
+    if (anonymous) {
+      if (!gateway.headers || typeof gateway.headers !== 'object' || Array.isArray(gateway.headers) ||
+          Object.keys(gateway.headers).length) throw Error();
+    } else if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') ||
+               !authorization.slice(7).trim() || /[\r\n]/.test(authorization)) throw Error();
     return { authorization, provider: {
       name: 'SoduWork', base_url: gateway.baseUrl, wire_api: 'responses',
-      env_http_headers: { Authorization: AUTH_ENV },
+      ...(anonymous ? {} : { env_http_headers: { Authorization: AUTH_ENV } }),
       http_headers: { 'X-Client-Feature-ID': 'codex' },
     } };
   } catch {
@@ -37,7 +42,10 @@ function toml(value) {
 function isAppServer(command, args) {
   const executable = path.basename(String(command)).toLowerCase();
   if (['codex', 'codex.exe', 'codex.cmd'].includes(executable)) return args[0] === 'app-server';
-  return ['node', 'node.exe'].includes(executable) && path.basename(String(args[0])).toLowerCase() === 'codex.js' && args[1] === 'app-server';
+  // codex-acp launches its bundled CLI with process.execPath, which can have a
+  // distro-specific name (e.g. Fedora's node-22) or a custom runtime name.
+  const isNode = String(command) === process.execPath || ['node', 'node.exe'].includes(executable);
+  return isNode && path.basename(String(args[0])).toLowerCase() === 'codex.js' && args[1] === 'app-server';
 }
 
 const gateway = configuration(process.env);
@@ -46,7 +54,9 @@ childProcess.spawn = function (command, args, options) {
   if (!Array.isArray(args) || !isAppServer(command, args)) {
     return originalSpawn.call(this, command, args, options);
   }
-  const env = { ...(options?.env || process.env), [AUTH_ENV]: gateway.authorization };
+  const env = { ...(options?.env || process.env) };
+  if (gateway.authorization) env[AUTH_ENV] = gateway.authorization;
+  else delete env[AUTH_ENV];
   // The preload belongs to the adapter only, never native tools or descendants.
   delete env.NODE_OPTIONS;
   delete env.DEFAULT_AUTH_REQUEST;

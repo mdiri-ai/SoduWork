@@ -1,7 +1,6 @@
-import { translateText as tx, localeMap, useLocale } from './i18n.js'
+import { translateText as tx, useLocale } from './i18n.js'
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useId } from 'react'
 import { createPortal } from 'react-dom'
-import { api } from './api.js'
 import { registerSelectPopover } from './select-popover.js'
 import { matchesOption } from './org-options.js'
 import { registerDialogLayer } from './dialog-focus.js'
@@ -9,6 +8,8 @@ import { createRefreshLoop } from './polling.js'
 
 /* Icons. */
 const P = {
+  close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  more: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></g>',
   sparkle: '<path d="M12 3l1.8 4.6L18.5 9.4 13.8 11.2 12 16l-1.8-4.8L5.5 9.4l4.7-1.8z"/><path d="M18 15l.7 1.8 1.8.7-1.8.7L18 20l-.7-1.8-1.8-.7 1.8-.7z"/>',
   grid: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
   box: '<rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M8 9.5l1.5 1.5 3-3M8 15h8"/>',
@@ -24,6 +25,7 @@ const P = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   refresh: '<path d="M4 12a8 8 0 0 1 8-8 8 8 0 0 1 6.9 4M20 4v4h-4M20 12a8 8 0 0 1-8 8 8 8 0 0 1-6.9-4M4 20v-4h4"/>',
   external: '<path d="M14 4h6v6M20 4l-8.5 8.5M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
+  home: '<path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v12h13V9"/><path d="M9.5 21v-6.5h5V21"/>',
   logout: '<path d="M10 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4M14 8l4 4-4 4M18 12H9"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
   trash: '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/>',
@@ -52,24 +54,43 @@ const P = {
 /* Shared dialogs. */
 const DialogAncestors = React.createContext([])
 // Share Escape dismissal between Modal and custom dialogs.
-export function useEscClose(onClose) {
+export function useEscClose(onClose, layer) {
   const close = useRef(onClose)
   close.current = onClose
-  useEffect(() => registerDialogLayer({ onClose: () => close.current?.() }), [])
+  useEffect(() => registerDialogLayer({
+    ...layer, root: layer?.root?.current, onClose: () => close.current?.(),
+  }), [])
 }
 
-export function Modal({ title, icon, onClose, children, foot, footer, wide, size, scope = '', className = '' }) {
-  const uiLocale = useLocale();
+function draftSnapshot(value) {
+  // Restoring a removed field may change key insertion order, but not the
+  // saved form. Preserve array order for editors that save ordered steps.
+  return JSON.stringify(value, (_, field) => {
+    if (!field || typeof field !== 'object' || Array.isArray(field)) return field
+    return Object.fromEntries(Object.keys(field).sort().map(key => [key, field[key]]))
+  })
+}
+
+export function Modal({ title, icon, onClose, children, foot, footer, wide, size, scope = '', className = '', draft, dirty = false, busy = false }) {
+  useLocale();
   const dialog = useRef(null)
   const titleId = useId()
   const ancestors = React.useContext(DialogAncestors)
-  const close = useRef(onClose)
   const trigger = useRef(typeof document === 'undefined' ? null : document.activeElement)
   const dialogSize = size || (wide ? 'wide' : '')
   const actions = foot !== undefined ? foot : footer
   const maskDown = useRef(false)
-  close.current = onClose
-  useEffect(() => registerDialogLayer({ id: titleId, ancestors, root: dialog.current, onClose: () => close.current?.(), returnFocus: trigger.current }), [])
+  // Editors pass only their saved fields. Asynchronously loaded or independently
+  // saved forms can compare with their current server baseline via dirty instead.
+  const [initialDraft] = useState(() => draftSnapshot(draft))
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  if (busy && confirmDiscard) setConfirmDiscard(false)
+  function dismiss() {
+    if (busy || !onClose) return
+    if (dirty || (draft !== undefined && draftSnapshot(draft) !== initialDraft)) setConfirmDiscard(true)
+    else onClose()
+  }
+  useEscClose(dismiss, { id: titleId, ancestors, root: dialog, returnFocus: trigger.current })
   const content = (
     <DialogAncestors.Provider value={[...ancestors, titleId]}>
     {/*
@@ -80,32 +101,35 @@ export function Modal({ title, icon, onClose, children, foot, footer, wide, size
       onMouseDown={(e) => { maskDown.current = e.target === e.currentTarget }}
       onClick={(e) => {
         e.stopPropagation()
-        if (e.target === e.currentTarget && maskDown.current) onClose()
+        if (e.target === e.currentTarget && maskDown.current) dismiss()
       }}>
       <div ref={dialog} className={['modal', dialogSize && `modal-${dialogSize}`, scope, className].filter(Boolean).join(' ')}
         role="dialog" aria-modal={true} aria-labelledby={titleId} tabIndex={-1}>
         <div className="modal-head">
-          {icon && <span className="int-ico" style={{ width: 26, height: 26 }}><Icon name={icon} /></span>}
-          <span id={titleId} className="modal-title">{title}</span><button type="button" className="mx" aria-label={tx("关闭")} onClick={onClose}>✕</button>
+          {icon && <span className="int-ico" aria-hidden="true"><Icon name={icon} /></span>}
+          <span id={titleId} className="modal-title">{title}</span><button type="button" className="mx" aria-label={tx("关闭")} disabled={busy} onClick={dismiss}><Icon name="close" aria-hidden="true" /></button>
         </div>
         <div className="modal-body">{children}</div>
-        {actions && <div className="modal-foot">{actions}</div>}
+        {actions && <div className="modal-foot">{typeof actions === 'function' ? actions(dismiss) : actions}</div>}
       </div>
     </div>
+    {confirmDiscard && <Confirm title={tx("放弃未保存的改动")} text={tx("关闭后，此次未保存的改动将丢失。")}
+      cancelText={tx("继续编辑")} confirmText={tx("放弃改动")} focusCancel danger
+      onClose={() => setConfirmDiscard(false)} onConfirm={() => { setConfirmDiscard(false); onClose?.() }} />}
     </DialogAncestors.Provider>
   )
   return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content
 }
 
 /* Application confirmation dialog supports asynchronous onConfirm. */
-export function Confirm({ title, text, danger, confirmText = tx("确定"), onConfirm, onClose }) {
-  const uiLocale = useLocale();
+export function Confirm({ title, text, danger, confirmText = tx("确定"), cancelText = tx("取消"), focusCancel, onConfirm, onClose }) {
+  useLocale();
   const [busy, setBusy] = useState(false)
   async function go() { setBusy(true); try { await onConfirm() } catch (e) { toast(tx("失败：") + (e.message || e)) } finally { setBusy(false) } }
   return (
-    <Modal size="compact" title={title || tx("确认操作")} icon="alert" onClose={onClose}
-      foot={<>
-        <button className="btn btn-ghost" onClick={onClose}>{tx("取消")}</button>
+    <Modal size="compact" title={title || tx("确认操作")} icon="alert" onClose={onClose} busy={busy}
+      foot={dismiss => <>
+        <button className="btn btn-ghost" data-dialog-autofocus={focusCancel || undefined} disabled={busy} onClick={dismiss}>{cancelText}</button>
         <button className={'btn ' + (danger ? 'btn-danger' : 'btn-primary')} disabled={busy} onClick={go}>{busy ? tx("处理中…") : confirmText}</button>
       </>}>
       <div className="modal-confirm-copy">{text}</div>
@@ -113,7 +137,7 @@ export function Confirm({ title, text, danger, confirmText = tx("确定"), onCon
   )
 }
 export function Icon({ name, ...rest }) {
-  const uiLocale = useLocale();
+  useLocale();
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" dangerouslySetInnerHTML={{ __html: P[name] || '' }} {...rest} />
   )
@@ -124,8 +148,8 @@ export function Icon({ name, ...rest }) {
  * Controlled dropdown preserves select value/onChange semantics while rendering options
  * in-page for consistent styling.
  */
-export function SelectMenu({ value, onChange, children, className = '', disabled = false, autoFocus = false, style, id, 'aria-label': ariaLabel, 'aria-labelledby': ariaLabelledBy, 'aria-describedby': ariaDescribedBy, required = false, placeholder = tx("请选择"), clearable = false, resetValue = '', clearLabel, searchable = false, searchPlaceholder = tx("搜索部门名称或路径") }) {
-  const uiLocale = useLocale();
+export function SelectMenu({ value, onChange, children, className = '', disabled = false, autoFocus = false, style, id, 'aria-label': ariaLabel, 'aria-labelledby': ariaLabelledBy, 'aria-describedby': ariaDescribedBy, required = false, placeholder = tx("请选择"), clearable = false, resetValue = '', clearLabel, searchable = false, searchPlaceholder = tx("搜索部门名称或路径"), emptyText = tx("没有匹配的部门") }) {
+  useLocale();
   const listboxId = React.useId()
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
@@ -280,14 +304,14 @@ export function SelectMenu({ value, onChange, children, className = '', disabled
           {query.trim() && option.path && <small>{option.path}</small>}
         </button>)}
       </div>
-      {searchable && !visibleOptions.length && <div className="select-menu-empty" role="status">{tx("没有匹配的部门")}</div>}
+      {searchable && !visibleOptions.length && <div className="select-menu-empty" role="status">{emptyText}</div>}
     </div>}
 
   </div>
 }
 
 export function ThemeToggle() {
-  const uiLocale = useLocale();
+  useLocale();
   const readTheme = () => {
     if (typeof document === 'undefined') return 'light'
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'
@@ -325,16 +349,24 @@ export function takeNav(screen) {
 /* ---------- toast ---------- */
 export function toast(msg) { window.dispatchEvent(new CustomEvent('soduwork-hub-toast', { detail: msg })) }
 export function ToastHost() {
-  const uiLocale = useLocale();
-  const [msg, setMsg] = useState(null)
+  const [notice, setNotice] = useState(null)
   useEffect(() => {
     let timer
-    const h = (e) => { setMsg(e.detail); clearTimeout(timer); timer = setTimeout(() => setMsg(null), 2400) }
-    window.addEventListener('soduwork-hub-toast', h)
-    return () => { window.removeEventListener('soduwork-hub-toast', h); clearTimeout(timer) }
+    let sequence = 0
+    const handleToast = event => {
+      setNotice({ id: ++sequence, message: event.detail })
+      clearTimeout(timer)
+      timer = setTimeout(() => setNotice(null), 2400)
+    }
+    window.addEventListener('soduwork-hub-toast', handleToast)
+    return () => {
+      window.removeEventListener('soduwork-hub-toast', handleToast)
+      clearTimeout(timer)
+    }
   }, [])
-  if (!msg) return null
-  return <div className="toast">{msg}</div>
+  return <div role="status" aria-live="polite" aria-atomic="true">
+    {notice && <div className="toast" key={notice.id}>{notice.message}</div>}
+  </div>
 }
 
 /* Data-loading hook. */
@@ -394,18 +426,14 @@ export function useAsync(fn, opts) {
 const REFRESH_MS = 15000
 /* Live indicator shows automatic refresh activity. */
 export function LiveDot() {
-  const uiLocale = useLocale();
+  useLocale();
   return <span className="livedot" title={tx("每 {0} 秒自动刷新", [REFRESH_MS / 1000])}><span className="d" />{tx("实时")}</span>
 }
 export const AUTO = { interval: REFRESH_MS }
 
 /* Presentation helpers. */
-export function Avatar({ name }) {
-  const uiLocale = useLocale();
-  return <span className="ava">{(name || '?').slice(0, 1)}</span>
-}
 export function ClientCell({ id, clients }) {
-  const uiLocale = useLocale();
+  useLocale();
   if (!id) return <span className="muted" style={{ fontStyle: 'italic' }}>{tx("未分配")}</span>
   const c = (clients || []).find((x) => x.id === id)
   const nm = (c && c.name) || id
@@ -417,89 +445,17 @@ export function ClientCell({ id, clients }) {
   return <span className="cli"><span className="ava">{nm.slice(0, 1)}</span><span className="nm">{nm}</span></span>
 }
 export function SourceChip({ task }) {
-  const uiLocale = useLocale();
+  useLocale();
   const o = task.origin
   if (o === 'local') return <span className="chip src-local"><span className="dot" />{tx("本地新建")}</span>
   if (o === 'dispatch') return <span className="chip src-dispatch"><span className="dot" />{tx("平台下发")}</span>
   return <span className="chip src-ext"><span className="dot" />{task.source || o}</span>
 }
-const ST = localeMap(() => ({ todo: '待办', doing: '进行中', done: '已完成', cancel: '搁置' }))
-export function StatusPill({ status }) {
-  const uiLocale = useLocale();
-  return <span className={'pill st-' + status}><span className="dot" />{ST[status] || status}</span>
-}
-export function Flags({ task }) {
-  const uiLocale = useLocale();
-  // Render nothing when no marker exists.
-  if (!task.urgent && !task.important) return null
-  return <>{task.urgent && <span className="flag flag-u">{tx("紧急")}</span>}{task.important && <span className="flag flag-i">{tx("重要")}</span>}</>
-}
-const PRIO_LABEL = localeMap(() => ({ low: '低', normal: '普通', high: '高', critical: '紧急' }))
-export function Priority({ task }) {
-  const uiLocale = useLocale();
-  const p = task.priority || 'normal'
-  if (p === 'normal') return <span className="muted">{tx("普通")}</span>
-  return <span className={'prio prio-' + p}>{PRIO_LABEL[p]}</span>
-}
-export function fmtDue(ms) {
-  if (!ms) return ''
-  const d = new Date(ms)
-  return (d.getMonth() + 1) + '/' + d.getDate()
-}
-export function Tags({ task }) {
-  const uiLocale = useLocale();
-  const tags = task.tags || []
-  if (!tags.length) return null
-  return <span className="tags">{tags.map((t, i) => <span key={i} className="tag">{t}</span>)}</span>
-}
-// Load responsibility domains for assignment and omit the selector when none exist.
-export function DomainSelect({ value, onChange, label = tx("负责领域 / 模块（可选，派给负责这块的人）") }) {
-  const uiLocale = useLocale();
-  const [doms, setDoms] = useState(null)
-  useEffect(() => { api.domains().then((d) => setDoms(d || [])).catch(() => setDoms([])) }, [])
-  if (doms !== null && doms.length === 0) return null
-  return (
-    <div><label className="f-lbl">{label}</label>
-      <SelectMenu className="f-in" value={value || ''} onChange={(e) => onChange(e.target.value)}>
-        <option value="">{tx("— 不指定领域 —")}</option>
-        {(doms || []).map((d) => <option key={d.id} value={d.id}>{tx(d.name)}</option>)}
-      </SelectMenu>
-    </div>
-  )
-}
 export function Loading() {
-  const uiLocale = useLocale(); return <div className="center"><span className="spin" />{tx("加载中…")}</div> }
-/* Searchable, scrollable device multiselect prioritizes online devices and provides selected counts, select-online, and clear actions. */
-export function BoxPick({ clients, selected, onToggle, onSet }) {
-  const uiLocale = useLocale();
-  const [q, setQ] = useState('')
-  const searchRef = useRef(null)
-  const kw = q.trim().toLowerCase()
-  const sorted = [...(clients || [])].sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0))
-  const shown = sorted.filter((c) => !kw || (c.name || '').toLowerCase().includes(kw) || (c.id || '').toLowerCase().includes(kw))
-  const onlineIds = (clients || []).filter((c) => c.online).map((c) => c.id)
-  return (
-    <div>
-      <div className="bp-bar">
-        <div className="searchbox sm filter-input"><Icon name="search" /><input ref={searchRef} aria-label={tx("搜索 SoduWork")} value={q} onChange={(e) => setQ(e.target.value)} placeholder={tx("搜索 SoduWork…")} />{q && <button type="button" className="filter-clear" aria-label={tx("清空搜索 SoduWork")} title={tx("清空")} onClick={() => { setQ(''); searchRef.current?.focus() }}>×</button>}</div>
-        <span className="muted xsm">{tx("已选 ")}{selected.length}</span>
-        {onSet && <a className="bp-act" onClick={() => onSet(onlineIds)}>{tx("全选在线")}</a>}
-        {onSet && selected.length > 0 && <a className="bp-act" onClick={() => onSet([])}>{tx("清空")}</a>}
-      </div>
-      <div className="box-pick scroll">
-        {shown.length === 0 && <span className="muted">{tx("无匹配 SoduWork")}</span>}
-        {shown.map((c) => (
-          <span key={c.id} className={'bp' + (selected.includes(c.id) ? ' on' : '')} onClick={() => onToggle(c.id)} title={c.name || c.id}>
-            <span className="av">{(c.name || c.id).slice(0, 1)}</span><span className="bp-name">{c.name || c.id}</span>{!c.online && <span className="muted" style={{ fontSize: 14.5 }}>{tx("·离线")}</span>}
-          </span>
-        ))}
-      </div>
-    </div>
-  )
-}
+  useLocale(); return <div className="center"><span className="spin" />{tx("加载中…")}</div> }
 /* Distinguish load failure from empty data and offer retry. */
 export function ErrorState({ onRetry, msg }) {
-  const uiLocale = useLocale();
+  useLocale();
   return (
     <div className="card"><div className="empty">
       <div style={{ color: 'var(--crit)', marginBottom: onRetry ? 10 : 0 }}>{msg || tx("没加载出来，后端可能没连上")}</div>
