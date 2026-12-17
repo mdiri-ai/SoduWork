@@ -71,11 +71,14 @@ async def open_request(conf: dict, path: str, payload: dict, analyze):
     field = 'messages' if path == '/chat/completions' else 'input'
     # Spark caps chat output at 32768 tokens; larger values fail mid-stream.
     max_tokens_limit = 32768 if 'xf-yun.com' in str(conf.get('base') or '') else None
+    # Flatten the caller's text parts before the vision path runs, so content
+    # produced by the vision fallback keeps its protocol array shape.
+    _flatten_text_parts(payload, field, max_tokens_limit)
 
     async def send(body):
         return await model_transport.open_response(
             conf, path,
-            json.dumps(_flatten_text_parts(body, field, max_tokens_limit), ensure_ascii=False).encode('utf-8'),
+            json.dumps(body, ensure_ascii=False).encode('utf-8'),
             stream=bool(payload.get('stream')))
 
     has_images = responses_vision.has_images({field: payload.get(field)})
