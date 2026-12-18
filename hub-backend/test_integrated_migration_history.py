@@ -29,7 +29,7 @@ from app.schema_migrations import (
 
 OLD_MERGE = "0067_merge_release_account_ownership"
 CANONICAL_MERGE = "0067_merge_account_ownership"
-CURRENT_HEAD = "0104_plugin_cover_image"
+CURRENT_HEAD = "0100"
 
 
 class IntegratedMigrationHistoryTests(unittest.TestCase):
@@ -438,7 +438,8 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
         script = ScriptDirectory.from_config(_config())
         self.assertEqual(script.get_heads(), [CURRENT_HEAD])
         expected = {
-            CURRENT_HEAD: "0103_client_inventory",
+            CURRENT_HEAD: "0104_plugin_cover_image",
+            "0104_plugin_cover_image": "0103_client_inventory",
             "0103_client_inventory": "0102_merge_main_release_114",
             "0102_merge_main_release_114": ("0101_attachment_write_order", "0101_mcp_task_create_receipts"),
             '0101_attachment_write_order': "0100_library_purge_attempts",
@@ -447,6 +448,7 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
             "0098_main_workflow_poll_fairness": "0097_model_advertised_window",
             "0095_business_record_source": "0094_review_recipient",
             "0097_model_advertised_window": "0096_usage_chat_source",
+            "0100": "0104_plugin_cover_image",
             "0096_usage_chat_source": "0095_business_record_source",
             "0094_review_recipient": "0093_user_test_account",
             "0093_user_test_account": "0092_task_text_storage",
@@ -675,6 +677,9 @@ class IntegratedMigrationHistoryTests(unittest.TestCase):
                                 self.assertEqual(row.pop("target_desktop_id"), "")
                                 self.assertEqual(json.loads(row.pop("source_requirement")),
                                                  expected_source if row["id"] == "schedule-enabled" else {})
+                                # 0093 backfills the reused-conversation fields on old rows.
+                                self.assertEqual(row.pop("session_mode"), "fresh")
+                                self.assertEqual(row.pop("recurring_conversation_id"), "")
                             self.assertEqual(actual, old_schedules)
                             self.assertEqual([dict(row) for row in connection.execute("SELECT * FROM task")],
                                              [{**row, "review_recipient_user_id": None} for row in old_tasks])
