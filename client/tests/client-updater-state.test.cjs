@@ -1020,6 +1020,10 @@ test('macOS ZIP updates continue to open manually and report deferred', { timeou
     assert.equal(ctx.events.at(-1).detail.manualInstall, true);
     assert.ok(!ctx.events.some((event) => event.state === 'installing'));
     assert.deepEqual(ctx.scheduled, []);
+    // Manual install keeps the app running, so the drain gate taken for the
+    // safe-install wait must be released or every new/continued chat is blocked.
+    assert.equal(ctx.drains[0], true);
+    assert.equal(ctx.drains.at(-1), false);
     const pending = JSON.parse(await fsp.readFile(
       path.join(ctx.updateRoot, 'pending.json'), 'utf8'));
     assert.equal(pending.targetVersion, '1.2.13');
