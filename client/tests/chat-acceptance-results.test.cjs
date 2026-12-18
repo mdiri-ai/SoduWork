@@ -1210,3 +1210,57 @@ test('cold draft restore keeps the review guard scoped to its account and releas
   assert.equal(next.api._conversationDraftText('chat'),'Ordinary message');
   assert.equal(next.ctx._conversationDrafts.get('chat').review,undefined);
 });
+
+test('reopen restores only the current account and frozen review from a mixed history', async () => {
+  const f = selfReviewFixture(), disk = new Map(), calls = [];
+  let owner = 'owner';
+  f.window.SoduWorkAPI = { taskStorageKey: () => owner };
+  f.window.localStorage = { getItem: key => disk.get(key), setItem: (key, value) => disk.set(key, value) };
+  f.entry.task.id = 'task';
+  f.ctx._collabTasks = new Map([['task', f.entry]]);
+  const review = f.entry.trace.approvals[0];
+  review.artifactVersionId = 'fixed';
+  const key = 'owner:review-history:native-chat';
+  disk.set(key, JSON.stringify({ handoffs: [null], rows: [null, 2, {}, { taskId: 'task', id: 'review',
+    result: { handoff: true, decision: 'auto', artifactVersionId: 'fixed', acceptanceAttachmentIds: [null] } }] }));
+  assert.equal(f.create().pendingApprovals(f.entry).length, 1);
+  assert.ok(f.window.ChatAcceptanceResults.rememberHandoff({sessionId: 'native-chat', taskId: 'task',
+    approvalId: 'review', mode: 'auto', artifactVersionId: 'fixed',
+    acceptanceInstruction: 'Check totals', acceptanceAttachmentIds: ['file']}));
+  const helper = f.create(), events = {};
+  assert.equal(helper.pendingApprovals(f.entry).length, 0);
+  f.window.TaskTraceApproval.openAcceptance = async (_, opts) => calls.push(opts);
+  helper.bind({ dataset: {}, addEventListener: (name, fn) => { events[name] = fn; } });
+  const button = { dataset: { acceptanceReopen: 'task', acceptanceReopenApproval: 'review',
+    acceptanceReopenVersion: 'fixed' }, hasAttribute: () => true, isConnected: true };
+  const click = () => events.click({ preventDefault() {}, target: { closest: () => button } });
+  click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls[0].acceptanceInstruction, 'Check totals');
+  assert.deepEqual(Array.from(calls[0].acceptanceAttachmentIds), ['file']);
+  assert.equal(calls[0].expectedArtifactVersionId, 'fixed');
+  button.dataset.acceptanceReopenVersion = 'stale';
+  click();
+  assert.equal(calls.length, 1);
+  button.dataset.acceptanceReopenVersion = 'fixed';
+  owner = 'other';
+  click();
+  owner = 'owner';
+  review.artifactVersionId = 'replacement';
+  click();
+  review.artifactVersionId = 'fixed';
+  review.myDecision = { decision: 'approve' };
+  click();
+  assert.equal(calls.length, 1);
+});
+
+test('a delayed handoff cannot overwrite a recorded Hub decision', () => {
+  const f = selfReviewFixture();
+  const history = JSON.stringify({ rows: [{ taskId: 'task', id: 'review', result: { decision: 'approve' } }] });
+  f.window.SoduWorkAPI = { taskStorageKey: () => 'owner' };
+  let writes = 0;
+  f.window.localStorage = { getItem: () => history, setItem: () => writes++ };
+  assert.equal(f.window.ChatAcceptanceResults.rememberHandoff({ sessionId: 'native-chat',
+    taskId: 'task', approvalId: 'review', mode: 'auto', artifactVersionId: 'fixed' }), false);
+  assert.equal(writes, 0);
+});
