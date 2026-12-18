@@ -73,14 +73,15 @@ async def artifacts_zip(
     session: AsyncSession = Depends(get_session),
 ):
     """Behavior and constraints for this operation."""
-    import io
     import hashlib
+    import io
 
     from fastapi.responses import StreamingResponse
     from sqlalchemy import select as _sel
 
     from ..models import Attachment
-    from ..services import delivery_bundle, delivery_manifest, delivery_truth
+    from ..services import agent_outputs, delivery_bundle, delivery_manifest
+
     t, artifact = await _artifact_download_scope(
         session, client, tid, str(artifact_version_id or ""))
     rows = (await session.execute(
@@ -94,7 +95,7 @@ async def artifacts_zip(
     else:
         # No immutable version yet: keep the newest deliverable for every relative path.
         # This fallback is only for pre-review tasks; it must never put input/history in the zip.
-        candidates = [row for row in rows
+        candidates = [row for row in agent_outputs.current_rows(rows, tid)
                       if str(getattr(row, "uploaded_by", "") or "").startswith("agent:")
                       and delivery_manifest.item_from_attachment(row)["category"] in {"primary", "supporting"}]
         latest = {}
