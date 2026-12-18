@@ -7,10 +7,18 @@
   'use strict';
   const tokens = query => String(query || '').trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean).slice(0, 12);
   function match(row, query) {
-    const words = tokens(query), title = String(row.title || '').toLocaleLowerCase();
-    const haystack = [row.title, row.text, row.source].join(' ').toLocaleLowerCase();
-    if (!words.every(word => haystack.includes(word))) return row.serverMatched ? 1 : -1;
-    return words.length ? words.reduce((n, word) => n + (title === word ? 80 : title.startsWith(word) ? 40 : title.includes(word) ? 20 : 1), 0) : 0;
+    return score(row, tokens(query));
+  }
+  function score(row, words) {
+    if (!words.length) return 0;
+    const title = String(row.title || '').toLocaleLowerCase();
+    let body;
+    for (const word of words) {
+      if (title.includes(word)) continue;
+      body ??= [row.text, row.source].join(' ').toLocaleLowerCase();
+      if (!body.includes(word)) return row.serverMatched ? 1 : -1;
+    }
+    return words.reduce((n, word) => n + (title === word ? 80 : title.startsWith(word) ? 40 : title.includes(word) ? 20 : 1), 0);
   }
   function snippet(text, query, limit = 150) {
     text = String(text || '').replace(/\s+/gu, ' ').trim();
@@ -20,14 +28,24 @@
   }
   const timestamp = value => typeof value === 'number' ? value : Date.parse(value) || 0;
   function rank(rows, query) {
-    const empty = !tokens(query).length;
-    return rows.map(row => ({ ...row, score: match(row, query) })).filter(row => row.score >= 0)
-      .sort((a, b) => {
+    const words = tokens(query), empty = !words.length;
+    const matches = [];
+    for (const row of rows) {
+      const value = score(row, words);
+      if (value >= 0) matches.push({ ...row, score: value });
+    }
+    const times = new Map();
+    function time(value) {
+      if (typeof value === 'number') return value;
+      if (!times.has(value)) times.set(value, timestamp(value));
+      return times.get(value);
+    }
+    return matches.sort((a, b) => {
         if (empty && (a.type === 'actions' || b.type === 'actions')) {
           if (a.type !== b.type) return a.type === 'actions' ? -1 : 1;
           return (a.order || 0) - (b.order || 0);
         }
-        return b.score - a.score || timestamp(b.at) - timestamp(a.at) || String(a.title).localeCompare(String(b.title));
+        return b.score - a.score || time(b.at) - time(a.at) || String(a.title).localeCompare(String(b.title));
       });
   }
   function createCache({ scope, ttl = 5000, maxEntries = 48, clock = Date.now }) {
