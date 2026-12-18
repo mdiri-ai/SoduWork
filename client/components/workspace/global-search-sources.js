@@ -15,13 +15,20 @@
     }));
   }
   const contentKey = (storage, item) => ['content', storage, item.id, item.updatedAt || item.updated_at || '', item.size || 0].join(':');
+  const previewLimit = 512 * 1024;
+  function previewText(value) {
+    return String(value?.content || '').slice(0, previewLimit);
+  }
+  function incomplete(value) {
+    return !!value?.preview?.truncated || value?.content?.length > previewLimit;
+  }
   function libraryRows(cache, storage, query, items) {
     return items.map(item => {
       const metadata = [item.note, item.description, item.extra?.previewText, item.filename].filter(Boolean).join(' ');
-      const content = cache.peek(contentKey(storage, item))?.content;
-      const full = content == null ? metadata : metadata + ' ' + content;
+      const content = query && previewText(cache.peek(contentKey(storage, item)));
+      const full = content ? metadata + ' ' + content : metadata;
       const result = row('library', item, { storage, source: t(storage === 'local' ? '本地资料库' : '远程资料库'), text: metadata });
-      if (query && content != null && global.SoduWorkSearchCore.match({ ...result, text: full }, query) >= 0) {
+      if (content && global.SoduWorkSearchCore.match({ ...result, text: full }, query) >= 0) {
         result.text = global.SoduWorkSearchCore.snippet(full, query, 360); result.serverMatched = true;
       }
       return result;
@@ -32,33 +39,39 @@
     // The recommended scope spans folders; the all scope is folder-local.
     const result = await cache.load('library:' + storage, () => api.listLibrary({ scope: 'recommended', storage, query: '' }));
     if (owner !== scope()) throw Error('STALE_SEARCH_SCOPE');
+    if (!current()) return { rows: [] };
     const initial = result.items || [];
     const word = global.SoduWorkSearchCore.tokens(query)[0] || '';
     const matched = query && storage !== 'local' && initial.length >= 500
       ? (await cache.load('library-match:' + storage + ':' + word, () => api.listLibrary({ scope: 'recommended', storage, query: word }))).items || [] : [];
     if (owner !== scope()) throw Error('STALE_SEARCH_SCOPE');
+    if (!current()) return { rows: [] };
     const items = [...new Map([...initial, ...matched].filter(item => !item.isDeleted && !item.deletedAt).map(item => [item.id, item])).values()];
     const rows = libraryRows(cache, storage, query, items);
+    const truncated = query && items.some(item => incomplete(cache.peek(contentKey(storage, item))));
     progress({ rows });
-    let partial = storage !== 'local' && (initial.length >= 500 || matched.length >= 500), cursor = 0;
+    let partial = !!truncated || (storage !== 'local' && (initial.length >= 500 || matched.length >= 500)), cursor = 0;
+    let reads = 0;
     if (query) await Promise.all([0, 1, 2].map(async () => {
       while (cursor < items.length) {
         if (!current()) return;
         const index = cursor++, item = items[index];
         if (global.SoduWorkSearchCore.match(rows[index], query) >= 0) continue;
         if (!/^text\//i.test(item.contentType || '') && !/\.(txt|md|markdown|csv)$/i.test(item.filename || '')) continue;
-        if (index >= 200 || Number(item.size) > 512 * 1024) { partial = true; continue; }
+        if (reads >= 200 || Number(item.size) > 512 * 1024) { partial = true; continue; }
+        reads++;
         if (owner !== scope()) throw Error('STALE_SEARCH_SCOPE');
         try {
           const content = await cache.load(contentKey(storage, item), () => api.readLibraryContent(item.id, { preview: true }));
           if (owner !== scope()) throw Error('STALE_SEARCH_SCOPE');
-          const text = String(content.content || '').slice(0, 512 * 1024);
+          if (!current()) return;
+          const text = previewText(content);
           const full = rows[index].text + ' ' + text;
           if (global.SoduWorkSearchCore.match({ ...rows[index], text: full }, query) >= 0) {
             rows[index].text = global.SoduWorkSearchCore.snippet(full, query, 360); rows[index].serverMatched = true;
             progress({ rows });
           }
-          if (content.preview?.truncated) partial = true;
+          if (incomplete(content)) partial = true;
         } catch (_) { if (owner !== scope()) throw Error('STALE_SEARCH_SCOPE'); partial = true; }
       }
     }));
@@ -112,7 +125,7 @@
       sources.push({ id: 'library-local', categories: ['library'], peek: query => libraryPeek('local', query), load: async (query, current, progress) => {
         return library(cache, 'local', query, current, progress);
       } });
-      sources.push({ id: 'library-remote', categories: ['library'], peek: query => libraryPeek(cache.peek('storage')?.storage?.remote?.backend, query), load: async (query, current, progress) => {
+      sources.push({ id: 'library-remote', categories: ['library'], peek: query => libraryPeek((cache.peek('storage')?.storage?.remote || cache.peek('storage')?.remote)?.backend, query), load: async (query, current, progress) => {
         const status = await cache.load('storage', () => api.getLibraryStorageStatus());
         const remote = status.storage?.remote || status.remote;
         if (remote?.state === 'unavailable') throw Error('SEARCH_REMOTE_LIBRARY_UNAVAILABLE');
