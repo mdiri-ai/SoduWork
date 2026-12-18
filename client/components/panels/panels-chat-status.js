@@ -540,7 +540,7 @@
       const reasonCode = current.snap?.historyRecovery?.reasonCode;
       const reopen = current.ref && current.sessionId && canReopenHistory(current.snap);
       const newChatLabel = current.snap?.localReplica && (reasonCode === 'HISTORY_TOO_LARGE' ? '新建对话' :
-        reasonCode === 'NATIVE_SEGMENT_UNAVAILABLE' ? '在新对话中继续' : '');
+        ['NATIVE_SEGMENT_UNAVAILABLE', 'HISTORY_UNRESOLVED_TOOLS'].includes(reasonCode) ? '在新对话中继续' : '');
       // After a failed open the error panel already provides the reason and retry.
       const failedOpen = !current.ref && ['HISTORY_INCOMPLETE', 'HISTORY_CONCURRENT_UPDATE'].includes(reasonCode);
       if (!failedOpen && !canSendHistoryDraft(current.snap) &&
@@ -552,10 +552,13 @@
         notices.push(current.snap.artifactCaptureWarning || '部分成果尚未保存到会话档案，请保留原工作目录');
       if (notices.length) {
         let action = '';
-        if (newChatLabel) action = '<button type="button" data-new-chat-from-history>' + escape(tx(newChatLabel)) + '</button>';
+        const localReadOnly = current.snap?.localReplica && !current.snap.execution?.canContinueOnDevice;
+        const sessionId = localReadOnly ? String(current.sessionId || '') : '';
+        if (sessionId) action += '<button type="button" data-copy-session-id="' + escape(sessionId) + '">' + escape(tx('复制 Session ID')) + '</button>';
+        if (newChatLabel) action += '<button type="button" data-new-chat-from-history>' + escape(tx(newChatLabel)) + '</button>';
         else if (reopen) action = '<button type="button" data-session-retry>' + escape(tx('重新打开会话')) + '</button>';
         return '<div data-chat-node="runtime-status" class="nstatus show"><span class="nstatus-copy' +
-          (newChatLabel || reopen || reasonCode === 'HISTORY_UNCONFIRMED_USER_TAIL' ? ' nstatus-history-reason' : '') + '">' +
+          (sessionId || newChatLabel || reopen || reasonCode === 'HISTORY_UNCONFIRMED_USER_TAIL' ? ' nstatus-history-reason' : '') + '">' +
           notices.map(note => escape(tx(note))).join('<br>') + '</span>' + action + '</div>';
       }
       if (!current.pending && waiting(current.snap)) return '<div data-chat-node="runtime-status" class="nstatus show">' +

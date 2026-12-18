@@ -4,6 +4,31 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const status = require('../components/panels/panels-chat-status.js');
 
+test('read-only local history offers copying the source session id', () => {
+  const current = { ref: 'local-history-preview-1', sessionId: 'session-abc-123',
+    snap: { status: 'idle', localReplica: true,
+      historyRecovery: { reason: '仅保存了部分历史，无法完整恢复执行上下文' },
+      execution: { readOnly: true, canContinueOnDevice: false } } };
+  const view = status.createThinking(() => current);
+  const html = view.statusHtml(false);
+  assert.match(html, /data-copy-session-id="session-abc-123"/);
+  assert.match(html, /复制 Session ID/);
+  current.snap.execution.canContinueOnDevice = true;
+  assert.doesNotMatch(view.statusHtml(false), /data-copy-session-id/);
+  view.stopThinkingClock();
+});
+
+test('copy session id is only shown with an identifiable session', () => {
+  const current = { ref: 'local-history-preview-2', sessionId: '',
+    snap: { status: 'idle', localReplica: true,
+      historyRecovery: { reason: '无法恢复' },
+      execution: { readOnly: true, canContinueOnDevice: false } } };
+  const view = status.createThinking(() => current);
+  assert.match(view.statusHtml(false), /无法恢复/);
+  assert.doesNotMatch(view.statusHtml(false), /data-copy-session-id/);
+  view.stopThinkingClock();
+});
+
 test('ordinary first send shows preparation until the native execution status takes over', () => {
   assert.equal(status.work({}, '', '', 'checking'), '正在读取执行选项…');
   assert.equal(status.work({}, 'first', '', 'saving'), '正在保存…');

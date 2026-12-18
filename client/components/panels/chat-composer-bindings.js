@@ -1028,6 +1028,35 @@ function _bind(el) {
         return;
       }
       const newChat = e.target.closest('[data-new-chat-from-history]');
+      const copySessionId = e.target.closest('[data-copy-session-id]');
+      if (copySessionId) {
+        const value = String(copySessionId.getAttribute('data-copy-session-id') || '');
+        if (!value || copySessionId.disabled) return;
+        copySessionId.disabled = true;
+        (async () => {
+          let ok = false;
+          try {
+            if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); ok = true; }
+          } catch (_) {}
+          if (!ok) {
+            try {
+              const area = document.createElement('textarea');
+              area.value = value; area.setAttribute('readonly', '');
+              area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+              document.body.appendChild(area);
+              area.select(); area.setSelectionRange(0, value.length);
+              ok = document.execCommand('copy'); area.remove();
+            } catch (_) {}
+          }
+          copySessionId.disabled = false;
+          copySessionId.classList.toggle('is-copied', ok);
+          copySessionId.setAttribute('aria-label', ok ? '已复制' : '复制失败');
+          copySessionId.title = ok ? '已复制' : '复制失败';
+          if (ok) setTimeout(() => { if (copySessionId.isConnected) { copySessionId.classList.remove('is-copied'); copySessionId.title = '复制 Session ID'; copySessionId.setAttribute('aria-label', copySessionId.title); } }, 1200);
+          if (!ok) global.petSay?.('复制失败，请手动选中后按 Ctrl+C');
+        })();
+        return;
+      }
       if (newChat) { void ctx._openHistoryDraft?.({ button: newChat }); return; }
       const pluginRetry = e.target.closest('[data-plugin-retry]');
       const pluginNewSession = e.target.closest('[data-plugin-new-session]');
