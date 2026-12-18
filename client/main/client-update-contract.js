@@ -7,6 +7,9 @@ const crypto = require('crypto');
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(1|[1-9]\d*))?$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+// Hub artifact endpoint or an absolute http(s) mirror fixed at publish time.
+const HUB_ARTIFACT_URL = /^\/api\/v1\/client-updates\/artifacts\/[0-9a-f-]{36}$/i;
+const MAX_ARTIFACT_URL = 2048;
 
 /*
  * Match backend RELEASE_PLATFORM_SUFFIXES. Accept only platform-specific installer
@@ -76,7 +79,9 @@ function validateManifest(manifest, trust, currentPlatform = process.platform) {
   }
   if (!Number.isSafeInteger(artifact.size) || artifact.size < 1024 * 1024) throw new Error('安装包大小无效');
   if (!SHA256.test(String(artifact.sha256 || ''))) throw new Error('安装包摘要无效');
-  if (!/^\/api\/v1\/client-updates\/artifacts\/[0-9a-f-]{36}$/i.test(String(artifact.url || ''))) {
+  const artifactUrl = String(artifact.url || '').trim();
+  if (artifactUrl.length > MAX_ARTIFACT_URL
+      || (!HUB_ARTIFACT_URL.test(artifactUrl) && !/^https?:\/\//i.test(artifactUrl))) {
     throw new Error('安装包地址无效');
   }
   if (!KEY_ID.test(String(manifest.keyId || ''))) throw new Error('升级签名标识无效');

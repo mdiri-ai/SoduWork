@@ -92,6 +92,7 @@ def _release_api(row: ClientRelease, *, include_manifest: bool = False) -> dict:
         "artifactSize": int(row.artifact_size or 0),
         "sha256": row.sha256,
         "keyId": row.key_id,
+        "downloadUrl": str(getattr(row, "download_url", "") or ""),
         "notes": row.notes or "",
         "mandatory": bool(row.mandatory),
         "minVersion": row.min_version or "",
@@ -577,12 +578,20 @@ async def upload_manual_client_release(
     installer: UploadFile = File(...),
     bundle_file: UploadFile | None = File(None, alias="bundle"),
     channel: str = Form("", max_length=16),
+    download_url: str = Form("", alias="downloadUrl", max_length=2048),
     user: User = Depends(require_perm("client.update")),
     session: AsyncSession = Depends(get_session),
 ):
     """Inspect and sign one installer; retain compatibility with offline-signed bundles."""
     if channel not in {"", "stable", "beta"}:
         raise HTTPException(status_code=400, detail="客户端发布通道必须是 stable 或 beta")
+    # Optional external mirror address, embedded before signing so the stored
+    # signature covers it. Empty keeps the Hub artifact endpoint.
+    download_url = str(download_url or "").strip()
+    if download_url and not contract.is_http_url(download_url):
+        raise HTTPException(status_code=400, detail="下载地址必须是 http(s) 链接")
+    if download_url and bundle_file is not None:
+        raise HTTPException(status_code=400, detail="离线签名清单自带下载地址，请勿重复填写")
     bundle = None
     if bundle_file is not None:
         bundle_raw = await bundle_file.read(256 * 1024 + 1)
@@ -610,7 +619,8 @@ async def upload_manual_client_release(
         try:
             if bundle is None:
                 release, created = await client_release_signing.register_installer(
-                    session, incoming, channel=channel, created_by=user.id)
+                    session, incoming, channel=channel, created_by=user.id,
+                    download_url=download_url)
             else:
                 release, created = await contract.import_signed_release(
                     session, bundle, incoming, enabled=False, created_by=user.id)
@@ -624,7 +634,8 @@ async def upload_manual_client_release(
                         release.id, release.artifact_name,
                         {"releaseId": release.id, "version": release.version,
                          "channel": release.channel, "platform": release.platform,
-                         "arch": release.arch, "created": created})
+                         "arch": release.arch, "created": created,
+                         "downloadUrl": str(getattr(release, "download_url", "") or "")})
         await session.commit()
         return {"ok": True, "created": created, "release": _release_api(release)}
     finally:
