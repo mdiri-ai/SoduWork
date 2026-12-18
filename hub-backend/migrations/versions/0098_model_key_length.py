@@ -9,7 +9,7 @@ from alembic.operations import Operations
 import sqlalchemy as sa
 
 revision = "0098_model_key_length"
-down_revision = "0097_model_advertised_window"
+down_revision = "0104_plugin_cover_image"
 branch_labels = None
 depends_on = None
 
