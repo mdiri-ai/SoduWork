@@ -461,6 +461,8 @@ Cloud conversations, remote dispatch and Hub-controlled workflows do not accept 
 
 See [release scope](../docs/release-scope.en.md), [plugin authoring](../docs/plugin-authoring.en.md), and the [H5 SDK](sdk/README.md).
 
+When automatic acceptance cannot check a criterion because an environment, permission or external service is temporarily unavailable, it can save a deferred report. The task remains pending without an approval vote or rework. Restore the missing prerequisite and start automatic acceptance again from task details. The same reviewer receives the previous report only for matching delivery, requirement and history versions; all criteria must be checked again. Confirmed failures still reject the delivery. This requires an updated Hub and client.
+
 ### Local conversation latency on Windows
 
 Exit the desktop app, then set a fresh local directory in PowerShell.
