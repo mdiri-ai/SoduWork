@@ -6,6 +6,14 @@
       typeof window.SoduWorkI18n.translateText === 'function')
       ? window.SoduWorkI18n.translateText(value) : value;
   }
+  // Keep the panel and workspace styles in sync without a document-wide :has()
+  // dependency on the composer, which invalidates styles during chat updates.
+  function setStage(panel, stage) {
+    if (panel.dataset.stage !== stage) panel.dataset.stage = stage;
+    const root = global.document?.documentElement;
+    if (root && root.dataset.composeStage !== stage) root.dataset.composeStage = stage;
+  }
+
   function create(ctx) {
   const starterKey = () => global.SoduWorkCreation?.draftKey(ctx) || 'new';
   function _composeDraftControls() {
@@ -69,11 +77,11 @@
           `<div class='cp-permission-state' id='cpPermissionState' hidden><p id='cpPermissionStatus' role='status'></p>` +
             `<button type='button' id='cpPermissionRetry'>重新检查</button></div>` +
           `<button class='wc-pop-row' data-mode='standard'>` + WorkComposer.icons.shield +
-            `<span><b>默认权限</b><i>常规操作自动执行，敏感操作询问</i></span><b class='wc-check'>✓</b></button>` +
+            `<span><b>默认权限</b><i>敏感操作前先询问</i></span><b class='wc-check'>✓</b></button>` +
           `<button class='wc-pop-row' data-mode='full'>` + WorkComposer.icons.shieldAlert +
-            `<span><b>完全访问</b><i>读写文件、运行命令、访问网络</i></span></button>` +
+            `<span><b>完全访问</b><i>可读写文件、运行命令、访问网络</i></span></button>` +
           `<button class='wc-pop-row' data-mode='readonly'>` + WorkComposer.icons.shield +
-            `<span><b>只读</b><i>仅分析和读取，不修改文件</i></span></button></div>` +
+            `<span><b>只读</b><i>仅查看和分析，不修改文件</i></span></button></div>` +
         `<div class='wc-popover wc-cap-pop align-right' id='cpAbilityPop'><div class='wc-pop-title'>按需启用本次会话能力</div>` +
           `<div class='cp-caplist' id='cpCapList'><span class='cp-capwait'>正在检查这台电脑…</span></div>` +
           `<span class='wc-cap-note' id='cpCapNote'></span></div></div>`;
@@ -284,6 +292,11 @@
           global.FirstChatReadiness?.paint();
           const previousKey = ctx._capabilityKey();
           ctx._pickedModel = String(selection && selection.modelName || '');
+          // A fresh Pi draft clears its model while checking the directory.
+          // Probing that placeholder queues the real probe behind it. Native
+          // Agents can legitimately use a nameless default.
+          if (!ctx._pickedModel && global.ComposeRuntime?.value?.() === 'pi' &&
+              ComposeModelPicker.modelReadiness?.() === 'checking') return;
           // The model picker also notifies when it repaints a cached
           // catalogue.  Re-probe only when the effective capability key
           // changed; otherwise every paint can start another probe forever.
@@ -506,24 +519,6 @@ function _renderMorePlugins() {
     module.appendChild(list);
     host.appendChild(module);
   }
-  async function _composeRecInstall(pluginId, item, input) {
-    try {
-      await SoduWorkAPI.setEnterprisePluginInstalled(pluginId, true, item.versionId || '');
-      try { await ctx._pluginMention?.refresh?.(); } catch (_) {}
-      try {
-        await ctx._pluginMention?.select(pluginId, () => true, { keepText: true });
-      } catch (_) { /* selection failure does not affect the install result */ }
-      if (typeof petSay === 'function') {
-        petSay('已安装「' + (item.name || '应用') + '」，可以直接发起对话。');
-      }
-      input && input.focus();
-    } catch (_) {
-      try { if (global.WorkComposer) WorkComposer.openPlugins(); } catch (_e) {}
-      if (typeof petSay === 'function') {
-        petSay('「' + (item.name || '应用') + '」需要在插件中心完成安装。');
-      }
-    }
-  }
 
 function _paintSetup() {
     if (global.ComposeRuntime) ComposeRuntime.paint(document);
@@ -724,8 +719,7 @@ function _paintSetup() {
     const id = String(taskId || '').trim();
     if (!id || !global.NativeChat || typeof NativeChat.openTask !== 'function') return Promise.resolve(false);
     const label = String(title || '当前协作需求');
-    const p = panel;
-    if (p) p.dataset.stage = 'chat';
+    if (panel) setStage(panel, 'chat');
     if (global.WorkEntrySheet && typeof WorkEntrySheet.close === 'function' &&
         typeof WorkEntrySheet.active === 'function' && WorkEntrySheet.active()) {
       WorkEntrySheet.close(true, true);
@@ -767,5 +761,5 @@ function _paintSetup() {
       panel.removeEventListener('scroll', position, true); host.remove();
     } };
   }
-  global.ComposeSurface = { openCreatedTask, renderLegacyModelPicker, create, taskBridge, newSessionWorkspace, createAccessConsent, requirementPickerHost };
+  global.ComposeSurface = { setStage, openCreatedTask, renderLegacyModelPicker, create, taskBridge, newSessionWorkspace, createAccessConsent, requirementPickerHost };
 })(window);

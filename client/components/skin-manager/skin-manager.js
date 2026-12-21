@@ -10,7 +10,7 @@ function _getSections() {
   const builtin = [{ key: '__builtin__', title: '精选皮肤', hint: '点击切换', builtin: true }];
   /* Create separate groups for new remote characters. */
   if (typeof SkinRegistry !== 'undefined') {
-    const remoteSkins = SkinRegistry.getSkins().filter(s => s._remote);
+    const remoteSkins = SkinRegistry.getSkins().filter(s => s._remote && s.id !== 'soduwork-signature');
     const remoteChars = Array.from(new Set(remoteSkins.map(s => s.character)));
     const known = new Set(builtin.map(b => b.key));
     remoteChars.forEach(ch => {
@@ -32,17 +32,42 @@ function _getSections() {
   }
   return builtin;
 }
-const SKIN_SECTIONS = _getSections();
+
+/* Desktop companions have their own picker. The branded companion palette remains
+   available as a theme preview, while companion selection stays on its own page. */
+function _appearanceSkins(skins) {
+  const local = skins.filter(s => !s._remote);
+  /* The branded palette can be shadowed by the companion manifest under the same ID.
+     Keep a theme-only copy in this page so its artwork and palette remain available. */
+  if (!local.some(s => s.id === 'soduwork-signature')) {
+    const branded = skins.find(s => s.id === 'soduwork-signature');
+    if (branded) local.push(Object.assign({}, branded, {
+      _remote: false,
+      _owner: undefined,
+      shot: false,
+      shotFile: undefined,
+      previewType: 'soduwork'
+    }));
+  }
+  return local;
+}
+
+function _appearanceCurrentId() {
+  return currentSkinId();
+}
 
 /* Render the skin grid. */
 function renderSkinGrid() {
-  const body = document.getElementById('skinBody');
+  const body = document.getElementById('skinCatalog') || document.getElementById('skinBody');
   if (!body) return;
-  const curId = currentSkinId();
+  const curId = _appearanceCurrentId();
   const sections = _getSections();
   const current = SkinRegistry.getSkin(curId);
   const focused = body.contains(document.activeElement) && document.activeElement.closest('.skin-card');
-  let html = current ? skinHero(current) : '';
+  const preview = document.getElementById('skinPreview');
+  const hero = current ? skinHero(current) : '';
+  if (preview) preview.innerHTML = hero;
+  let html = preview ? '' : hero;
   sections.forEach(sec => {
     let list;
     if (sec.mine) {
@@ -54,7 +79,7 @@ function renderSkinGrid() {
     } else if (sec.remote) {
       list = _getSkins().filter(s => s.character === sec.key && s._remote);
     } else if (sec.builtin) {
-      list = SkinRegistry.getSelectableSkins().filter(s => !s._remote);
+      list = _appearanceSkins(SkinRegistry.getSelectableSkins());
     } else {
       list = _getSkins().filter(s => s.character === sec.key && !s._remote);
     }
@@ -81,10 +106,12 @@ function renderSkinGrid() {
   });
 }
 
-/* Each built-in has two compositions. Keep all labels and controls in the DOM. */
+/* Featured themes use the same text-free artwork in the large preview and cards.
+   Companion artwork stays in the separate desktop-companion picker. */
 function skinScene(s, kind = 'card') {
-  const src = SkinArt.source(s.id, kind);
-  return src ? '<img class="skin-scene" src="' + src + '" alt="" draggable="false">' : '';
+  const src = typeof SkinArt !== 'undefined' && typeof SkinArt.source === 'function'
+    ? SkinArt.source(s.id, kind) : '';
+  return src ? '<img class="skin-scene" src="' + esc(src) + '" alt="" draggable="false">' : '';
 }
 
 function skinSwatches() {
@@ -92,7 +119,7 @@ function skinSwatches() {
 }
 
 function skinHero(s) {
-  const featured = !s._remote && !s.legacy;
+  const featured = !s.legacy && (!s._remote || s.id === 'soduwork-signature');
   const scene = featured ? skinScene(s, 'hero') : !s._remote && s.shotFile
     ? '<img class="skin-legacy" alt="" src="components/skin-manager/previews/' + esc(s.shotFile) + '.png">'
     : '';
@@ -109,7 +136,7 @@ const _PALETTE_LABEL = { vivid: '活力', steady: '稳重', warm: '暖调', mini
 /* Render one skin card. */
 function renderSkinCard(s, curId) {
   const active = s.id === curId;
-  if (!s._remote && !s.legacy) {
+  if (!s.legacy && (!s._remote || s.id === 'soduwork-signature')) {
     return '<button type="button" class="skin-card skin-choice' + (active ? ' active' : '') +
       '" aria-pressed="' + active + '" data-id="' + esc(s.id) + '">' + skinScene(s) +
       '<span class="skin-caption"><span class="skin-label">' + esc(s.name) + '</span>' + skinSwatches() + '</span></button>';
@@ -216,6 +243,10 @@ window.addEventListener('soduwork-locale-change', () => {
 function openSkinManager() {
   const sm = document.getElementById('skinManager');
   if (!sm) return;
+  if (typeof _syncSeg === 'function' && typeof cfg !== 'undefined') {
+    _syncSeg('scaleSeg', 'scale', cfg.uiScale || 'medium');
+    _syncSeg('fontSeg', 'font', cfg.fontScale || 'medium');
+  }
   renderSkinGrid();
   sm.classList.add('show');
   if (typeof expandForOverlay === 'function') expandForOverlay();
