@@ -87,8 +87,9 @@ class UsagePassthroughTests(unittest.TestCase):
         self.assertEqual(obj["usage"]["input_tokens_details"]["cached_tokens"], 8)
 
     def test_streaming_flag_does_not_touch_stream_path(self):
-        # Streaming remains byte passthrough; _usage_passthrough applies only to non-streaming responses.
-        self.assertIn("yield chunk", _source_of("_stream_upstream_response"))
+        # Streaming forwards complete SSE events (finish_reason stamped when usage is
+        # present); _usage_passthrough applies only to non-streaming responses.
+        self.assertNotIn("_usage_passthrough", _source_of("_stream_upstream_response"))
 
 
 def _source_of(func_name: str) -> str:
