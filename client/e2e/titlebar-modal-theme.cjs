@@ -321,7 +321,7 @@ async function verifySkinPicker() {
     'jade-orb':'#e4f2ea', 'soduwork-signature':'#e3edfd'
   };
   const minimalColors = {
-    ...flowColors, 'bear-vivid':'#daf1fd', 'diamond-ice':'#eee8fc', 'soduwork-signature':'#edf9f8'
+    ...flowColors, 'bear-vivid':'#daf1fd', 'diamond-ice':'#eee8fc', 'soduwork-signature':'#edf4fe'
   };
   assert.deepEqual(skins.map(s => s.id).sort(), Object.keys(flowColors).sort());
   function selectSkin(id) {
