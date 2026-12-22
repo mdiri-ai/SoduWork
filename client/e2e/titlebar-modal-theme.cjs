@@ -231,7 +231,7 @@ async function verifyFlowLaunch() {
   await js("document.querySelector('.skin-flow-guide button[aria-label]').click()");
   await until(() => js("document.documentElement.dataset.workspaceView === 'skin'"), 'appearance retains flow');
   assert.equal(await js('cfg.visualStyle'), 'minimal');
-  await js("document.getElementById('titlebarMotion').click()");
+  await js("const motion=document.getElementById('titlebarMotion'); motion.checked=true; motion.dispatchEvent(new Event('change',{bubbles:true}))");
   assert.equal(await js('cfg.titlebarMotion'), true, 're-enable motion for the animation checks');
   await tools.sendCommand('Emulation.setEmulatedMedia', { features: [] });
   report.cases.push('Navigation to plugins closes the prompt and restores Minimal. Focus changes leave the prompt open.');
