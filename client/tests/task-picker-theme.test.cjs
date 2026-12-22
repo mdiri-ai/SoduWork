@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const css=fs.readFileSync(path.join(__dirname,'../components/panels/chat-collaboration.css'),'utf8').replace(/\r\n/g,'\n');
+const chatCss=fs.readFileSync(path.join(__dirname,'../components/panels/panels-chat.css'),'utf8').replace(/\r\n/g,'\n');
 const pickerSource=fs.readFileSync(path.join(__dirname,'../components/panels/chat-collaboration.js'),'utf8');
 const picker=css.slice(css.indexOf('.ncollab-picker{\n'),css.indexOf('.ncollab-session-notice{z-index:'));
 test('task picker shares semantic foreground, surface and theme accent tokens',()=>{
@@ -17,7 +18,9 @@ test('task picker uses the shared UI scale with a 12px readable floor',()=>{
  assert.doesNotMatch(picker,/font-size:\s*\d+px/);assert.doesNotMatch(picker,/font-size:[^;}]+!important/);
 });
 test('search focus, hover, checked and disabled states use theme tokens',()=>{
- for(const text of ['border-color:var(--accent)','background:var(--accent-hover)','background:var(--picker-soft)','background:var(--bg-2);color:var(--ink-4)','border-color:var(--picker-line)'])assert.ok(picker.includes(text),text);
+ for(const text of ['border-color:var(--accent)','background:var(--picker-soft)','border-color:var(--line);background:transparent;color:var(--ink-4)'])assert.ok(picker.includes(text),text);
+ assert.match(picker,/\.ncollab-picker-row\[aria-checked=true\]\{border-color:transparent;background:transparent/);
+ assert.match(picker,/--picker-line:color-mix\(in srgb,var\(--accent\)/);
 });
 test('task picker inherits shared radii, shadows and scrollbar without local chrome',()=>{
  assert.match(picker,/border-radius:var\(--r-xl\)/);assert.match(picker,/box-shadow:var\(--shadow-xl\)/);
@@ -29,5 +32,13 @@ test('task picker stays concise and keeps its own 12px readable floor',()=>{
  assert.doesNotMatch(pickerSource,/保留当前会话的上下文、Agent、模型与工作目录/);
  assert.doesNotMatch(pickerSource,/带入说明与材料，按当前会话顺序执行/);
  assert.match(pickerSource,/暂无需求/);
- assert.match(pickerSource,/未选择需求/);
+ assert.doesNotMatch(pickerSource,/data-collab-selection-title/);
+ assert.doesNotMatch(pickerSource,/data-collab-match-count/);
+ assert.doesNotMatch(pickerSource,/ncollab-picker-caption/);
+ assert.match(pickerSource,/ncollab-picker-submit-head/);
+ assert.doesNotMatch(pickerSource,/在本会话执行'\s*\+\s*icon\('arrow'\)/);
+ assert.match(pickerSource,/ncollab-picker-radio.*ncollab-picker-copy/s);
+ assert.match(picker,/min-height:40px/);
+ assert.match(picker,/\.ncollab-picker-radio\{[^}]*width:16px;height:16px/);
+ assert.match(chatCss,/\.cp-requirement-picker \.ncollab-picker\{bottom:0;height:auto;min-height:250px;max-height:min\(520px,calc\(100% - 8px\)\)/);
 });

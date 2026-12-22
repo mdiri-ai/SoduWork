@@ -215,7 +215,7 @@ async function verifyFlowLaunch() {
   assert.equal(await js("!!document.querySelector('.skin-flow-guide')"), false);
   await launch(false, false, reset + `
     localStorage.setItem('soduwork.skin-flow.v1:' + JSON.stringify(['fixture','launch']), '1');
-    cfg._lastSkinId='jade-orb'; cfg.visualStyle='minimal'; cfg.titlebarMotion=false;`);
+    cfg._lastSkinId='jade-orb'; cfg.visualStyle='minimal'; cfg.titlebarMotion=false; saveCfg();`);
   await until(() => js(guide), 'existing skin gets its own guide after upgrade', 300);
   assert.equal(await js('document.documentElement.dataset.flowSkin'), 'jade-orb');
   assert.equal(await js("document.documentElement.hasAttribute('data-flow-running')"), true);
