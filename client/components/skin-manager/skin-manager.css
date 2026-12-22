@@ -504,5 +504,5 @@
 @container skin-picker (max-width:415px) {
   #skinBody .skin-display-controls { gap:7px; }
   #skinBody .skin-display-control { padding-left:8px; }
-  #skinBody .skin-display-label { font-size:var(--ui-font-11,11px); }
+  #skinBody .skin-display-label { font-size:var(--ui-font-12,12px); }
 }

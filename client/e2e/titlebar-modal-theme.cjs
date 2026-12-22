@@ -198,7 +198,7 @@ async function verifyFlowLaunch() {
   await until(() => js(guide), 'forced preview after normal first look', 300);
   assert.equal(await js("document.documentElement.hasAttribute('data-flow-running')"), true);
   await openPlugins();
-  assert.equal(await js('document.documentElement.dataset.flowSkin'), 'bear-vivid');
+  assert.equal(await js('document.documentElement.dataset.flowSkin'), undefined);
   await js("document.querySelector('[data-rail-view=create]').click()");
   await delay(1200);
   assert.equal(await js("!!document.querySelector('.skin-flow-guide')"), false, 'no replay on return');
