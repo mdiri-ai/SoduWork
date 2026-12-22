@@ -318,7 +318,7 @@ async function verifySkinPicker() {
     'soduwork-logo':'#ffffff',
     'bear-vivid':'#e1edfd', 'box-biz':'#fef4f7', 'diamond-ice':'#deeefd',
     'bear-ruby':'#fbe9e4',
-    'jade-orb':'#e4f2ea', 'soduwork-signature':'#e3edfd'
+    'jade-orb':'#e4f2ea', 'soduwork-signature':'#dfebfd'
   };
   const minimalColors = {
     ...flowColors, 'bear-vivid':'#daf1fd', 'diamond-ice':'#eee8fc', 'soduwork-signature':'#edf4fe'
