@@ -28,6 +28,6 @@ test('task picker stays concise and keeps its own 12px readable floor',()=>{
  assert.match(picker,/--font-min-readable:var\(--ui-font-12,\s*12px\)/);
  assert.doesNotMatch(pickerSource,/保留当前会话的上下文、Agent、模型与工作目录/);
  assert.doesNotMatch(pickerSource,/带入说明与材料，按当前会话顺序执行/);
- assert.match(pickerSource,/暂无可添加的待办/);
+ assert.match(pickerSource,/暂无需求/);
  assert.match(pickerSource,/未选择需求/);
 });

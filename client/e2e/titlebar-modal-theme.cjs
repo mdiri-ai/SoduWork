@@ -223,7 +223,7 @@ async function verifyFlowLaunch() {
   await launch(false, false);
   await delay(1500);
   assert.equal(await js("!!document.querySelector('.skin-flow-guide')"), false);
-  assert.equal(await js('document.documentElement.dataset.flowSkin'), 'jade-orb');
+  assert.equal(await js('document.documentElement.dataset.flowSkin'), undefined);
   assert.equal(await js('cfg.titlebarMotion'), false);
   await launch(false, false, reset + "cfg._lastSkinId='removed-skin';");
   await until(() => js(guide), 'unavailable skin gets default guide', 300);

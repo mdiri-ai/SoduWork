@@ -406,7 +406,7 @@
     const selected = tasks.find(task => String(task.id) === ui.selection);
     const busy = Boolean(picker.submitting);
     const project = task => text(task.projectName || (task.project || {}).name || task.repoName ||
-      (task.workRouting || {}).projectName || task.source, '独立需求');
+      (task.workRouting || {}).projectName, '');
     const rows = tasks.map(task => {
       const title = text(task.title || task.name, '未命名需求'), meta = project(task);
       const reason = policy?.compatibility(task, context) || '', relation = policy?.relation(task,context) || 'unbound';
@@ -415,9 +415,9 @@
         '" tabindex="' + (checked || !ui.selection && task === tasks[0] ? 0 : -1) +
         '" data-collab-task-select="' + esc(task.id) + '" data-task-title="' + esc(title + ' ' + meta) +
         '" data-project-id="' + esc(task.projectId || '') + '" data-related="' + (['project','repo'].includes(relation) ? 'true' : 'false') +
-        '"' + (busy || reason ? ' disabled' : '') + '><span class="ncollab-picker-task-icon">' + icon('task') +
-        '</span><span class="ncollab-picker-copy"><b>' + esc(title) +
-        '</b><small>' + esc(meta) + '</small>' + (reason ? '<small class="ncollab-picker-reason">' + esc(reason) + '</small>' : '') +
+        '"' + (busy || reason ? ' disabled' : '') + '><span class="ncollab-picker-copy"><b>' + esc(title) +
+        '</b>' + (meta ? '<small>' + esc(meta) + '</small>' : '') +
+        (reason ? '<small class="ncollab-picker-reason">' + esc(reason) + '</small>' : '') +
         '</span><span class="ncollab-picker-radio">' + icon('check') + '</span></button>';
     }).join('');
     return '<div class="ncollab-picker" role="dialog" aria-modal="false" aria-labelledby="ncollabPickerTitle" aria-busy="' + busy + '">' +
@@ -431,14 +431,14 @@
       (context.projectId || context.repoId ? '<option value="related"' + (ui.scope === 'related' ? ' selected' : '') + '>本项目 / 本工程</option>' : '') +
       '<option value="all"' + (ui.scope === 'all' ? ' selected' : '') + '>全部需求</option>' +
       projects.map(([id,name]) => '<option data-user-content value="' + esc(id) + '"' + (ui.scope === id ? ' selected' : '') + '>' + esc(name) + '</option>').join('') + '</select></div>' : '') +
-      '<div class="ncollab-picker-caption"><span>可添加的待办 <b data-collab-match-count>' + tasks.length +
+      '<div class="ncollab-picker-caption"><span>选择需求 <b data-collab-match-count>' + tasks.length +
       '</b></span></div>' +
       (picker.error ? '<div class="ncollab-picker-error" role="alert"><span>' + esc(picker.error) +
         '</span><button type="button" data-collab-picker-retry' + (busy ? ' disabled' : '') + '>重试</button></div>' : '') +
       '<div class="ncollab-picker-list" role="radiogroup" aria-label="选择要加入的待办需求">' +
       (picker.loading ? '<div class="ncollab-picker-empty" role="status"><span class="ncollab-notice-spinner"></span><b>正在读取待办需求</b></div>' :
         rows || (picker.error ? '' : '<div class="ncollab-picker-empty">' + icon('check') +
-        '<b>暂无可添加的待办</b></div>')) +
+        '<b>暂无需求</b></div>')) +
       '<div class="ncollab-picker-empty" data-collab-no-match hidden>' + icon('search') +
       '<b>没有找到匹配的需求</b></div></div>' +
       '<footer class="ncollab-picker-foot"><div><b data-collab-selection-title title="' + esc(selected && selected.title || '') + '">' +

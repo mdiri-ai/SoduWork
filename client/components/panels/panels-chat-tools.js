@@ -276,7 +276,7 @@
       state,
       commandsOnly,
       title: running.length
-        ? (commandsOnly ? '正在运行命令' : '正在执行操作')
+        ? (commandsOnly ? '正在运行命令' : intent ? intent.running : '正在执行操作')
         : errors.length
           ? (commandsOnly ? '命令执行有异常' : '执行有异常')
           : cancelled.length === items.length && items.length
