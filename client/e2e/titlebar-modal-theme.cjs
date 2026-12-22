@@ -154,8 +154,8 @@ async function verifyFlowLaunch() {
     await js("document.querySelector('[data-rail-view=skills]').click()");
     await until(() => js("document.documentElement.dataset.workspaceView === 'skills'"), 'open plugins');
     assert.equal(await js("!!document.querySelector('.skin-flow-guide')"), false, 'no guide over plugins');
-    assert.equal(await js("document.documentElement.hasAttribute('data-flow-visible')"), true);
-    assert.equal(await js("JSON.parse(localStorage.getItem('soduwork_work_cfg_v5')).visualStyle"), 'flow');
+    assert.equal(await js("document.documentElement.hasAttribute('data-flow-visible')"), false);
+    assert.equal(await js("JSON.parse(localStorage.getItem('soduwork_work_cfg_v5')).visualStyle"), 'minimal');
   };
   const marker = "localStorage.getItem('soduwork.skin-flow.v2:' + JSON.stringify(['fixture', 'launch']))";
   async function launch(previewFlow, limited, setup = '') {
@@ -218,8 +218,8 @@ async function verifyFlowLaunch() {
     cfg._lastSkinId='jade-orb'; cfg.visualStyle='minimal'; cfg.titlebarMotion=false;`);
   await until(() => js(guide), 'existing skin gets its own guide after upgrade', 300);
   assert.equal(await js('document.documentElement.dataset.flowSkin'), 'jade-orb');
-  assert.equal(await js("document.documentElement.hasAttribute('data-flow-running')"), false);
-  assert.equal(await js('cfg.visualStyle'), 'flow');
+  assert.equal(await js("document.documentElement.hasAttribute('data-flow-running')"), true);
+  assert.equal(await js('cfg.visualStyle'), 'minimal');
   await launch(false, false);
   await delay(1500);
   assert.equal(await js("!!document.querySelector('.skin-flow-guide')"), false);
@@ -230,11 +230,11 @@ async function verifyFlowLaunch() {
   assert.equal(await js('document.documentElement.dataset.flowSkin'), 'soduwork-logo');
   await js("document.querySelector('.skin-flow-guide button[aria-label]').click()");
   await until(() => js("document.documentElement.dataset.workspaceView === 'skin'"), 'appearance retains flow');
-  assert.equal(await js('cfg.visualStyle'), 'flow');
+  assert.equal(await js('cfg.visualStyle'), 'minimal');
   await js("document.getElementById('titlebarMotion').click()");
   assert.equal(await js('cfg.titlebarMotion'), true, 're-enable motion for the animation checks');
   await tools.sendCommand('Emulation.setEmulatedMedia', { features: [] });
-  report.cases.push('Navigation to plugins keeps the current glow before and after the prompt. Focus changes leave the prompt open.');
+  report.cases.push('Navigation to plugins closes the prompt and restores Minimal. Focus changes leave the prompt open.');
   report.cases.push('Source preview is independent of first use, limited graphics display static art, and the guide follows the restored skin or falls back to SoduWork.');
 }
 
