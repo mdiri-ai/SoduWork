@@ -159,6 +159,7 @@
       arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
       pin: '<path d="m14.5 4.5 5 5-2.4 2.4-.3 4.1-2.4 2.4-1.8-4.1-3.2-3.2-4.1-1.8 2.4-2.4 4.1-.3z"/><path d="m13 13-5.5 5.5M7 18.5l-1.5 1.5"/>',
       task: '<rect x="5" y="4" width="14" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/>',
+      inbox: '<path d="M4 6h16v12H4z"/><path d="M4 13h4l2 2h4l2-2h4"/>',
       check: '<path d="m5 12 4 4L19 6"/>',
       search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
       close: '<path d="m7 7 10 10M17 7 7 17"/>',
@@ -438,7 +439,7 @@
         '</span><button type="button" data-collab-picker-retry' + (busy ? ' disabled' : '') + '>重试</button></div>' : '') +
       '<div class="ncollab-picker-list" role="radiogroup" aria-label="选择要加入的待办需求">' +
       (picker.loading ? '<div class="ncollab-picker-empty" role="status"><span class="ncollab-notice-spinner"></span><b>正在读取待办需求</b></div>' :
-        rows || (picker.error ? '' : '<div class="ncollab-picker-empty">' + icon('check') +
+        rows || (picker.error ? '' : '<div class="ncollab-picker-empty ncollab-picker-empty-state">' + icon('inbox') +
         '<b>暂无需求</b></div>')) +
       '<div class="ncollab-picker-empty" data-collab-no-match hidden>' + icon('search') +
       '<b>没有找到匹配的需求</b></div></div></div>';

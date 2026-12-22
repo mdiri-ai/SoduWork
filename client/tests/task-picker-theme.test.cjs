@@ -40,5 +40,11 @@ test('task picker stays concise and keeps its own 12px readable floor',()=>{
  assert.match(pickerSource,/ncollab-picker-radio.*ncollab-picker-copy/s);
  assert.match(picker,/min-height:40px/);
  assert.match(picker,/\.ncollab-picker-radio\{[^}]*width:16px;height:16px/);
+ assert.match(picker,/\.ncollab-picker-mark\{[^}]*width:30px;height:30px/);
+ assert.match(picker,/\.ncollab-picker-mark svg\{width:16px;height:16px\}/);
+ assert.match(picker,/\.ncollab-picker-head h2\{[^}]*font-size:var\(--ui-font-16, 16px\)/);
+ assert.match(pickerSource,/ncollab-picker-empty-state.*icon\('inbox'\)/s);
+ assert.match(picker,/\.ncollab-picker-empty-state>svg\{color:var\(--ink-4\)\}/);
+ assert.match(picker,/\.ncollab-picker-empty-state>b\{color:var\(--ink-3\);font-weight:500\}/);
  assert.match(chatCss,/\.cp-requirement-picker \.ncollab-picker\{bottom:0;height:auto;min-height:250px;max-height:min\(520px,calc\(100% - 8px\)\)/);
 });

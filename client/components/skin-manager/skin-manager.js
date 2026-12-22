@@ -106,6 +106,9 @@ function renderSkinGrid() {
     builtinHead.appendChild(controls);
     controls.hidden = false;
     globalThis.SoduWorkI18n?.translateNode?.(controls);
+    if (typeof _syncSeg === 'function') _syncSeg('visualStyleSeg', 'style', cfg.visualStyle);
+    const motion = controls.querySelector('#titlebarMotion');
+    if (motion) motion.checked = cfg.titlebarMotion !== false;
   }
   /* Bind selection handlers. */
   body.querySelectorAll('.skin-card').forEach(card => {
