@@ -236,6 +236,21 @@ test('automatic review offers bound evidence references to the model and retains
   assert.deepEqual(f.calls.find(call => call.body).body.report.checks[0].evidenceRefs, refs);
   assert.ok(turn.text.includes('"evidenceRefs": [\n        {\n          "kind": "file"'));
   assert.match(turn.text, /不要填附件 ID 字符串/);
+  assert.match(turn.text, /不要给 ref 增加 artifact: 前缀或 :files 后缀/);
+});
+
+test('artifact-wrapped attachment refs normalize only to the exact current fixed choice', async t => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const ref = { kind: 'file', ref: id, fingerprint: 'a'.repeat(64) };
+  const f = fixture(t, { attachmentIds: [id], attachments: [{ id, filename: '春天短文.html' }], evidenceRefOptions: [ref] });
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' },
+    runtime: f.runtime, request: f.request });
+  fs.writeFileSync(turn.reportPath, JSON.stringify({ verdict: 'approve', summary: '已核验', checks: [{
+    criterion: 'c1', result: 'pass', evidence: '已读取成果',
+    evidenceRefs: [{ ...ref, ref: 'artifact:' + id + ':files' }],
+  }] }));
+  await turn.afterTurn('completed');
+  assert.deepEqual(f.calls.find(call => call.body).body.report.checks[0].evidenceRefs, [ref]);
 });
 
 test('legacy attachment-ID strings become the unique Hub-issued fixed-version references for every criterion', async t => {
@@ -606,6 +621,43 @@ test('自动验收不会从上轮报告或不完整检查项中推断通过', as
   assert.ok(f.calls.every(c => !c.body));
 });
 
+test('automatic review binds the report to the current acceptance directory', async t => {
+  const f = fixture(t);
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' },
+    runtime: f.runtime, request: f.request });
+  assert.ok(turn.text.includes(JSON.stringify(turn.reportPath)));
+  assert.match(turn.text, /唯一验收报告路径/);
+  assert.match(turn.text, /禁止从附件路径.*\.soduwork-inputs.*chat-\*/);
+  assert.match(turn.text, /从上述唯一路径读回/);
+  assert.match(turn.text, /write 工具写入报告、read 工具读回/);
+});
+
+test('only automatic review receives a client-generated report path', async t => {
+  const f = fixture(t);
+  const supplied = path.join(f.cwd, '验收报告-supplied.json');
+  const review = acceptanceMode => prepare({ identity: {}, taskId: 't', runtime: f.runtime, request: f.request,
+    requested: { acceptanceMode, reportPath: supplied, acceptanceReportPath: supplied } });
+  const automatic = await review('auto');
+  assert.equal(path.dirname(automatic.reportPath), f.cwd);
+  assert.notEqual(automatic.reportPath, supplied);
+  assert.equal((await review('manual')).reportPath, undefined);
+});
+
+test('automatic review reports a missing report without scanning another directory', async t => {
+  const f = fixture(t);
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' },
+    runtime: f.runtime, request: f.request });
+  const wrongDirectory = path.join(f.cwd, 'attachment-workspace');
+  fs.mkdirSync(wrongDirectory);
+  fs.writeFileSync(path.join(wrongDirectory, path.basename(turn.reportPath)), JSON.stringify({
+    verdict: 'approve', summary: 'Valid report in the wrong directory',
+    checks: [{ criterion: 'c1', result: 'pass', evidence: 'Read the submitted file' }],
+  }));
+  await assert.rejects(turn.afterTurn('completed'), error =>
+    error.code === 'ACCEPTANCE_REPORT_MISSING' && /未写入指定路径/.test(error.message));
+  assert.ok(f.calls.every(c => !c.body));
+});
+
 test('过程文件默认不进入验收上下文，明确选择后才按附件 ID 读取', async t => {
   const f = fixture(t, {
     attachmentIds: ['file-a'],
@@ -836,6 +888,9 @@ test('deferred review saves a pending card and supplies evidence when restarted'
   const request = async (identity, route, body) => body
     ? { ok: true, verdict: 'deferred', closed: false, rework: null } : f.context;
   const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' }, runtime: f.runtime, request });
+  assert.match(turn.text, /没有 fail 但存在 blocked 时选择 defer/);
+  assert.ok(turn.text.includes('唯一验收报告路径是 ' + JSON.stringify(turn.reportPath)));
+  assert.match(turn.text, /从上述唯一路径读回/);
   const report = { verdict: 'defer', summary: 'Preview unavailable',
     checks: [{ criterion: 'c1', result: 'blocked', evidence: 'Start the preview service' }] };
   fs.writeFileSync(turn.reportPath, JSON.stringify(report));

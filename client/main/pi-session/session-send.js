@@ -143,8 +143,6 @@ function create(ctx) {
         if (!selection.ok) return selection;
         const continuing = Boolean(turn.continuing);
         if (interrupted() || ctx.closed) return { ok: true, cancelled: true, manualStop: true };
-        // A rejected preflight must not make later plain messages inherit an unusable plugin.
-        if (turn.clearPluginSelection !== true && requestedPluginIds.length) ctx.persistPluginSelection(effectivePluginIds);
         const internal = Boolean(turn.internal);
         if (!internal || !ctx.desktopControlScope) {
           ctx.desktopControlScope = 'pi:' + ctx.ref + ':' + require('node:crypto').randomUUID();
@@ -156,10 +154,6 @@ function create(ctx) {
         }
         const runAsGoal = typeof turn.goalMode === 'boolean'
           ? turn.goalMode : Boolean(ctx.goalEnabled && !ctx.limitRequest);
-        if (runAsGoal) {
-          ctx.goalPluginIds = effectivePluginIds.slice();
-          ctx.goalPluginProjectId = String(turn.projectId || '').slice(0, 36);
-        }
         ctx.goalCancelled = false;
         if (!internal) {
           ctx.displayTitle = ctx.displayTitle || titleForTurn(rawText);
@@ -227,6 +221,13 @@ function create(ctx) {
           const prepared = await selection.activate(stopped, rawText);
           if (stopped()) return { ok: true, cancelled: true, manualStop: true };
           if (!prepared.ok || prepared.cancelled) return prepared;
+          // Activation can still reject a fixed binding. Only accepted selections
+          // may be inherited by later messages or goal recovery.
+          if (turn.clearPluginSelection !== true && requestedPluginIds.length) ctx.persistPluginSelection(effectivePluginIds);
+          if (runAsGoal) {
+            ctx.goalPluginIds = effectivePluginIds.slice();
+            ctx.goalPluginProjectId = String(turn.projectId || '').slice(0, 36);
+          }
           restoreSkills = skillTurn.installPi(ctx.piSession, ctx.resources, selectedSkills, creating);
           ctx.turnReadScope = ctx.resourceReads.combine(ctx.resourceReads.create(prepared.readRoots), selectedSkills.readScope);
           if (runAsGoal && !continuing && profile.kind !== 'conversation') {
@@ -295,7 +296,8 @@ function create(ctx) {
           }
           if (interrupted()) return { ok: true, cancelled: true, manualStop: true };
           const contract = require('../conversation/agent-contract');
-          const drawingRequest = ordinaryChat && drawingDelivery.requested(inputPrepText);
+          const drawingTarget = ordinaryChat && drawingDelivery.target(inputPrepText);
+          const drawingRequest = drawingTarget === 'image';
           const creationKind = ordinaryChat && !drawingRequest && !ctx.opts.readOnly && !selectedSkills.names.length &&
             !turn.modelRecovery && require('./edit-recovery.cjs').creationKind(inputPrepText);
           const tools = ctx.piSession.getActiveToolNames?.() || [];
@@ -359,9 +361,9 @@ function create(ctx) {
                 fileCreation: Boolean(creationKind),
                 reasoningRecovery: turn.reasoningRecovery,
                 workflowOutputFiles: ctx.opts.workflowOutputFiles });
-            verifyDrawing = !completion?.incomplete && drawingRequest &&
+            verifyDrawing = !completion?.incomplete && drawingTarget &&
               !stopped() && ctx.acc.status() === 'idle' && drawingDelivery.needsFile(ctx.acc.state, initialFromMessage);
-            if (verifyDrawing && repairAllowed() && drawingDelivery.canCorrect(ctx, ctx.acc.state.tools.slice(toolFrom))) {
+            if (verifyDrawing && drawingRequest && repairAllowed() && drawingDelivery.canCorrect(ctx, ctx.acc.state.tools.slice(toolFrom))) {
               completion = await ctx._promptComplete(drawingDelivery.RECOVERY,
                 { images: [], drawingRequest, drawingCorrection: true, canResume: repairAllowed });
               verifyDrawing = drawingDelivery.needsFile(ctx.acc.state, initialFromMessage);
@@ -578,15 +580,18 @@ function create(ctx) {
           if (verifyDrawing && !stopped() && require('./task-turn').resultState(deliveryResult) === 'completed') {
             // Finalize once so asynchronous media downloads and the ordinary
             // delivery archive share the same turn boundary and file receipts.
+            let missing = drawingTarget;
             const verified = await ctx.finishTurnJournal(deliveryResult, async () => {
-              const file = !stopped() && await drawingDelivery.verify(ctx, toolFrom, initialFromMessage, inputPrepText, stopped).catch(() => null);
-              if (!file || stopped()) return false;
+              const file = !stopped() && await drawingDelivery.verify(ctx, toolFrom, initialFromMessage,
+                inputPrepText, stopped, drawingTarget).catch(() => null);
+              if (file?.missing) missing = file.missing;
+              if (!file || file.missing || stopped()) return false;
               if (file.link) ctx.handle.appendTaskMessage('assistant', file.link, [], '', 'drawing:' + ctx.desktopControlScope, ctx.prep.model.id);
               return true;
             });
             if (interrupted() || ctx.closed) return (deliveryResult = { ok: true, cancelled: true, manualStop: true });
             if (!stopped() && !verified) {
-              ctx.acc.markIncomplete('missing-image');
+              ctx.acc.markIncomplete(missing === 'image' ? 'missing-image' : 'missing-html');
               deliveryResult = { ok: false, failureKind: 'output-incomplete', retrySafe: false,
                 reason: ctx.acc.snapshot().statusText };
             }

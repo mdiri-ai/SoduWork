@@ -156,6 +156,68 @@ test('a history preview shows its own saved mode during discovery without granti
   assert.equal(label(), '权限未确认');
 });
 
+test('a loaded device page does not project the account default as an archive permission', async t => {
+  const f = fixture(t, 'done', { adapterId: 'pi', devicePage: true, localReplica: true,
+    previewAccessMode: 'full', execution: { readOnly: true, canContinueOnDevice: true } });
+  const policy = { schema: 'soduwork.access-policy/v1', approval: 'native-acp', supported: true,
+    modes: ['standard', 'readonly', 'full'] };
+  f.ctx._api = () => ({ runtimes: async () => ({ ok: true,
+    availableRuntimes: [{ id: 'pi', accessControl: policy }] }) });
+  f.ctx._sessionOptions = { adapterId: 'pi' };
+  await f.options.draft.runtimes();
+  assert.equal(f.state().accessPolicy, null);
+  assert.equal(f.state().previewAccessMode, 'full');
+  f.ctx._sessionOptions.accessMode = 'readonly';
+  f.ctx._paintBar();
+  assert.equal(f.state().accessPolicy.mode, 'readonly');
+});
+
+test('late device labels refresh the composer without granting access or overwriting a newer selection', async t => {
+  const f = fixture(t, 'done', { adapterId: 'pi', devicePage: true, localReplica: true,
+    execution: { readOnly: true, canContinueOnDevice: true } });
+  const saved = { name: 'saved', providerId: 'archive', model: { id: 'saved', label: 'Saved' } };
+  const chosen = { name: 'chosen', model: { id: 'chosen', label: 'Chosen' } };
+  const refresh = () => f.window.ChatComposerBindings.refreshDeviceLabels(f.ctx);
+  let resolve;
+  f.ctx._api = () => ({ snapshot: (ref, options) => {
+    assert.equal(ref, 'same-ref');
+    assert.equal(options.readLabels, true);
+    return new Promise(done => { resolve = () => done({ ok: true, labels: {
+      modelSelection: saved, previewAccessMode: 'full', accessPolicy: { mode: 'full' } } }); });
+  } });
+  const paint = t.mock.method(f.ctx, '_paintBar');
+  const old = refresh();
+  f.ctx._viewEpoch++;
+  resolve(); await old;
+  assert.equal(paint.mock.callCount(), 0);
+  const opening = Promise.withResolvers();
+  f.ctx._openingTask = Object.assign(opening.promise, { previewRef: 'same-ref' });
+  const current = refresh();
+  resolve();
+  await new Promise(done => setImmediate(done));
+  assert.equal(paint.mock.callCount(), 0, 'a label must not change the selection during a pending archive read');
+  opening.resolve(false);
+  await current;
+  f.ctx._openingTask = null;
+  assert.equal(paint.mock.callCount(), 1);
+  assert.equal(f.state().selection.name, 'saved');
+  assert.equal(f.ctx._sessionOptions.archivedModelName, 'saved');
+  assert.equal(f.root.querySelector('#nchatModeName').textContent, '完全访问');
+  assert.equal(f.ctx._sessionOptions.accessMode, undefined);
+  assert.equal(f.ctx._snap.accessPolicy, undefined);
+  assert.equal(f.state().accessPolicy, null);
+  const changed = refresh();
+  f.options.modelSelected(chosen);
+  f.ctx._sessionOptions.accessMode = 'readonly';
+  resolve(); await changed;
+  assert.equal(f.state().selection.name, 'chosen');
+  assert.equal(f.state().previewAccessMode, undefined);
+  const switched = refresh();
+  f.select('qwen');
+  resolve(); await switched;
+  assert.equal(f.ctx._snap.previewAccessMode, undefined);
+});
+
 test('a draft rechecks the chosen runtime on click, even when the open picker still lists it', async t => {
   const f = fixture(t);
   const runtime = { id: 'cursor', modelMode: 'account', availability: { ok: true } };
@@ -262,4 +324,14 @@ test('unfinished controlled review and rework keep their original dispatch ident
     assert.equal(f.state().adapterId, 'kimi');
     assert.equal(f.state().taskRuntime, 'qwen');
   }
+});
+
+test('a local history Agent switch marks the draft and clears the old Agent permission badge', t => {
+  const f = fixture(t, 'done', { adapterId: 'qwen', devicePage: true, localReplica: true, previewAccessMode: 'full',
+    execution: { readOnly: true, canContinueOnDevice: true } });
+  f.ctx._sessionOptions.deviceModelSelected = true;
+  f.select('pi');
+  assert.equal(f.ctx._sessionOptions.deviceRuntimeSelected, true);
+  assert.equal(f.ctx._sessionOptions.deviceModelSelected, undefined);
+  assert.equal(f.state().previewAccessMode, undefined);
 });

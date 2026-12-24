@@ -17,6 +17,43 @@
     return libraryRow ? libraryRow.querySelector('.noutput-library-name[data-preview-file]')
       : header.querySelector('.ndelivery-heading > button[data-open-app]');
   }
+  function mergeDevicePageSnapshot(previous, next) {
+    if (!previous?.devicePage || !next) return next;
+    const merged = { ...next, devicePage: true };
+    for (const key of ['adapterId', 'displayName', 'modelSelection', 'previewAccessMode']) {
+      if (Object.hasOwn(previous, key)) merged[key] = previous[key];
+    }
+    if (previous.historyRecovery && !next.historyRecovery) merged.historyRecovery = previous.historyRecovery;
+    return merged;
+  }
+  async function refreshDeviceLabels(ctx) {
+    const ref = ctx._ref, epoch = ctx._viewEpoch, scope = ctx._draftScopeEpoch;
+    const owner = ctx._draftOwnerScope?.(), initial = ctx._snap?.modelSelection;
+    let response;
+    try { response = await ctx._api().snapshot(ref, { readLabels: true }); }
+    catch { return; } // The transcript remains usable without optional labels.
+    // A late badge is not a new user selection. Do not invalidate a pending
+    // archive read by changing its model in the middle of the request.
+    if (ctx._openingTask?.previewRef === ref && ref) await ctx._openingTask.catch(() => {});
+    const draft = ctx._sessionOptions;
+    if (!response?.ok || !response.labels || ref !== ctx._ref || epoch !== ctx._viewEpoch ||
+        scope !== ctx._draftScopeEpoch || owner !== ctx._draftOwnerScope?.() ||
+        !ctx._snap?.devicePage || draft.deviceRuntimeSelected) return;
+    // Copy presentation fields only. A late badge cannot grant access or
+    // replace a choice made while this page was reading the archive.
+    const { modelSelection, previewAccessMode } = response.labels;
+    const patch = {};
+    if (previewAccessMode && !draft.accessMode) patch.previewAccessMode = previewAccessMode;
+    if (modelSelection?.name && !draft.deviceModelSelected && ctx._snap.modelSelection === initial) {
+      patch.modelSelection = modelSelection;
+      draft.archivedModelName = draft.modelName = modelSelection.name;
+      draft.modelProviderId = modelSelection.providerId || '';
+    }
+    if (!Object.keys(patch).length) return;
+    ctx._snap = { ...ctx._snap, ...patch };
+    ctx._rememberConversationSnapshot?.(ctx._sessionId, ctx._snap);
+    ctx._paintBar();
+  }
   const nextMessageWindowSize = current => Math.min(2000, Math.max(80, Number(current) || 80) + 80);
   // Empty and form-only conversations use new-session options; selecting an option does not initialize an Agent.
   function createDraftControls(ctx) {
@@ -86,7 +123,10 @@
       loading = {scope:requested, promise:job, residentOnly};
       return job;
     }
-    const offRuntimes = api()?.onRuntimesChanged?.(() => { void load(true); });
+    const offRuntimes = api()?.onRuntimesChanged?.(() => {
+      if (ctx._snap?.devicePage && !loaded && !loading) return;
+      void load(true);
+    });
     function runtimeAccess(runtime) {
       if (!loaded || error || !runtime) return null;
       // Resident Pi runs in the desktop and is also available during Runner discovery.
@@ -100,7 +140,7 @@
       const previewAdapter = devicePreview() && ctx._snap.adapterId;
       // Pi is built in. Its permission contract is in the catalog, independent
       // of Runner health. Opening the Agent picker still requires discovery.
-      if (!loaded && (!loading || !matches(loading.scope))) void load(false, previewAdapter === 'pi');
+      if (!ctx._snap?.devicePage && !loaded && (!loading || !matches(loading.scope))) void load(false, previewAdapter === 'pi');
       // Discovery can temporarily return only Pi while the Runner starts.
       // A history snapshot or an explicit switch already identifies the selected runtime.
       if (devicePreview() && !previewAdapter && loaded && !error && catalog.some(item => item.id === 'pi') &&
@@ -110,20 +150,27 @@
         ctx._snap = { ...ctx._snap, modelSelection: null };
       }
       const adapterId = previewAdapter || ctx._sessionOptions.adapterId || 'pi', runtime = catalog.find(item => item.id === adapterId);
-      const mode = ctx._sessionOptions.accessMode || (ctx._sessionOptions.mode === 'readonly' ? 'readonly' :
+      const explicitAccessMode = ['standard', 'readonly', 'full'].includes(ctx._sessionOptions.accessMode)
+        ? ctx._sessionOptions.accessMode : '';
+      const mode = explicitAccessMode || (ctx._sessionOptions.mode === 'readonly' ? 'readonly' :
         devicePreview() ? previewMode() : defaultMode);
       const selection = ctx._snap?.modelSelection;
       const access = runtimeAccess(runtime);
       const saved = continuationAccess();
       const accessControl = devicePreview() && !saved && Array.isArray(access?.modes)
         ? { ...access, modes: access.modes.filter(value => value === 'readonly' || value === 'standard') } : access;
+      let previewAccessMode;
+      if (ctx._snap?.devicePage) {
+        if (!explicitAccessMode) previewAccessMode = ctx._snap.previewAccessMode || saved?.mode;
+      } else if (!loaded && saved?.mode === mode) previewAccessMode = mode;
       return {draftOnly:true, devicePreview:devicePreview(), archivedModelName:ctx._sessionOptions.archivedModelName,
         draftId:ctx._sessionId || 'new:' + ctx._viewEpoch, adapterId,
         displayName:runtime?.displayName || (previewAdapter && ctx._snap.displayName) || ctx._sessionOptions.displayName,
-        accessPolicy:accessControl?.supported === true && accessControl.modes?.includes(mode) ? {mode} : null,
+        accessPolicy:accessControl?.supported === true && accessControl.modes?.includes(mode) &&
+          (!ctx._snap?.devicePage || Boolean(explicitAccessMode)) ? {mode} : null,
         // Show the current archive's verified choice while discovery is pending.
         // Only the live capability response can enable changes.
-        previewAccessMode: !loaded && saved?.mode === mode ? mode : undefined,
+        previewAccessMode,
         nextAccessPolicy:null, accessControl:accessControl || null,
         draftAccessHint:ctx._workCards?.draftSelectionError?.() || error || (!loaded ? '正在读取执行选项…' : ''),
         selection:(selection && (!devicePreview() || selection.name || selection.model?.unavailable) ? selection : null) || {name:ctx._sessionOptions.modelName || '',
@@ -133,7 +180,10 @@
           ? {thinking:{level:(adapterId === 'codex' || global.SoduWorkModelChoice?.parseVendorModelRef?.(ctx._sessionOptions.modelName)
             ? ctx._sessionOptions.reasoningEffort : ctx._sessionOptions.thinkingLevel) || ''}} : {})};
     }
-    return {active, state, async runtimes(force = false) {
+    return {active, state, prepareAccess() {
+        if (active() && ctx._snap?.devicePage && !loaded) void load(false, ctx._snap.adapterId === 'pi');
+      },
+      async runtimes(force = false) {
         const requested = scope();
         await load(force === true);
         if (!matches(requested)) return {ok:false, reason:'会话已切换，请重新选择 Agent'};
@@ -215,7 +265,7 @@
             if (!loaded) await load();
             if (!matches(requested) || error) return false;
           }
-          if (continuationAccess() || !ctx._snap?.execution?.requirementPreview)
+          if (!ctx._snap?.devicePage && (continuationAccess() || !ctx._snap?.execution?.requirementPreview))
             ctx._sessionOptions.accessMode ||= previewMode();
           return true;
         }
@@ -260,7 +310,7 @@
     global.addEventListener('soduwork-locale-change', refresh);
     refresh();
   }
-function _mount() {
+function _mount({ sendingStarter = false } = {}) {
     ctx._ensureHlCss();
     // Global keyboard/outside-click behavior of the chain popover binds once; binding failure must not affect the message flow.
     try { global.ChatCrew?.bind(); } catch (error) { /* popover degrades to title */ }
@@ -334,8 +384,10 @@ function _mount() {
     el = host.querySelector('.nchat');
     _bindComposerLocale(el);
     ctx._ensureCollabView(el);
-    // Binding annotations emits input synchronously; seed the saved draft first.
-    el.querySelector('#nchatInput').value = ctx._conversationDraftText();
+    // Binding annotations emits input synchronously. The outgoing starter stays
+    // in its own draft until admission. Seeding it here would fold a long prompt
+    // into a second, unsent TXT card in the follow-up composer.
+    if (!sendingStarter) el.querySelector('#nchatInput').value = ctx._conversationDraftText();
     if (ctx._withConversationDraftRestore) ctx._withConversationDraftRestore(() => _bind(el));
     else _bind(el);
     return el;
@@ -528,7 +580,7 @@ function bindHistoryScroll(el) {
           const got = await api.snapshot(ref, { messageLimit: nextSize, toolLimit: nextSize * 2 });
           if (!current()) return;
           if (!got?.ok || !got.snapshot) throw Error(got?.reason);
-          if (ctx._snap === before) { snapshot = got.snapshot; break; }
+          if (ctx._snap === before) { snapshot = mergeDevicePageSnapshot(ctx._snap, got.snapshot); break; }
           // Prefer a newer publication if it already covers the expanded window.
           if (ctx._snap?.history?.messageLimit >= nextSize) { snapshot = ctx._snap; break; }
         }
@@ -542,7 +594,7 @@ function bindHistoryScroll(el) {
         const offset = anchor?.getBoundingClientRect().top, messageOwner = anchor?.dataset.messageOwner;
         ctx._rememberExpandedPage?.(snapshot);
         ctx._messageWindowSize = nextSize; ctx._snap = snapshot; ctx._render();
-        if (messageOwner != null) {
+        if ((messageOwner !== null && messageOwner !== undefined)) {
           const same = el.querySelector('#nchatList > [data-message-owner="' + messageOwner + '"]');
           if (same) scroll.scrollTop += same.getBoundingClientRect().top - offset;
         }
@@ -701,12 +753,13 @@ function _bind(el) {
       if (_canStop()) { ctx._cancel(); return; }
       ctx._send();
     });
-    const mic = el.querySelector('#nchatMic');
-    if (mic) mic.addEventListener('click', _toggleChatMic);
     const draftControls = createDraftControls(ctx);
+    // The access picker can be opened with a keyboard or pointer. Do not probe
+    // installed agents just because the transcript or its footer is visible.
+    el.querySelector('#nchatMode')?.addEventListener('click', () => draftControls.prepareAccess());
     if (global.ChatComposerControls) ctx._composerControls = ChatComposerControls.create(el, {
       draft: draftControls,
-      state: () => ({ ref: ctx._ref, restoringHistory: Boolean(ctx._sessionId && !ctx._ref && !ctx._snap?.workOnly && !ctx._snap?.openBlocked),
+      state: () => ({ ref: ctx._ref, devicePage: ctx._snap?.devicePage === true, restoringHistory: Boolean(ctx._sessionId && !ctx._ref && !ctx._snap?.workOnly && !ctx._snap?.openBlocked),
         readOnlyHistory: !!ctx._snap?.localReplica && !ctx._snap.execution?.canContinueOnDevice,
         adapterId: ctx._snap?.adapterId || ctx._sessionOptions.adapterId || 'pi', displayName: ctx._snap?.displayName || ctx._sessionOptions.displayName, model: ctx._model,
         mode: ctx._mode, accessPolicy: ctx._snap?.accessPolicy, nextAccessPolicy: ctx._snap?.nextAccessPolicy, accessControl: ctx._snap?.accessControl,
@@ -735,6 +788,11 @@ function _bind(el) {
       runtimeSelected: result => { const draft = draftControls.active();
         delete ctx._sessionOptions.archivedModelName;
         if (result.snapshot) ctx._snap = result.snapshot;
+        if (ctx._snap?.devicePage && ctx._ref) {
+          ctx._sessionOptions.deviceRuntimeSelected = true;
+          delete ctx._sessionOptions.deviceModelSelected;
+          delete ctx._snap.previewAccessMode;
+        }
         ctx._sessionOptions.adapterId = result.snapshot?.adapterId || result.adapterId;
         ctx._sessionOptions.displayName = result.snapshot?.displayName || result.displayName;
         ctx._sessionOptions.modelName = result.snapshot?.modelSelection?.name || '';
@@ -748,6 +806,7 @@ function _bind(el) {
         ctx._model = result.snapshot?.modelSelection?.model || null;
         if (draft && ctx._snap?.workOnly) void ctx._workCards?.saveDraftSelection?.(); ctx._render(); },
       modelSelected: selection => { const draft = draftControls.active();
+        if (ctx._snap?.devicePage && ctx._ref) ctx._sessionOptions.deviceModelSelected = true;
         const providerId = selection.providerId || selection.model?.providerId || '';
         if (draft && (ctx._sessionOptions.modelName !== selection.name || (ctx._sessionOptions.modelProviderId || '') !== providerId)) {
           ctx._sessionOptions.reasoningEffort = ''; ctx._sessionOptions.thinkingLevel = '';
@@ -774,7 +833,10 @@ function _bind(el) {
           if (ctx._snap?.workOnly) void ctx._workCards?.saveDraftSelection?.(); }
         if (ctx._composerControls && typeof ctx._composerControls.render === 'function') ctx._composerControls.render(); },
     });
-    el.querySelector('[data-chat-requirement]')?.addEventListener('click', () => { void ctx._openTaskPicker(); });
+    el.querySelector('[data-chat-requirement]')?.addEventListener('click', () => {
+      if (ctx._collabState?.().picker?.open) ctx._collabAction?.('picker-close');
+      else void ctx._openTaskPicker();
+    });
     el.querySelector('#nchatQueue').addEventListener('click', (event) => {
       const rework = event.target.closest('[data-task-rework]');
       if (rework) { void ctx._collabAction('rework-task', { taskId: rework.getAttribute('data-task-rework') }); return; }
@@ -869,6 +931,33 @@ function _bind(el) {
       e.preventDefault(); e.target.click();
     });
     function handleMessageContent(e, historyPage) {
+      if (ctx._snap?.devicePage && !historyPage) {
+        const button = e.target.closest('[data-device-expand],[data-device-details]');
+        if (button) {
+          const ref = ctx._ref;
+          button.disabled = true;
+          const expand = async () => {
+            if (button.hasAttribute('data-device-details')) {
+              if (!document.documentElement.classList.contains('soduwork-auth-pending'))
+                await ctx._ensure(ctx._sessionId, ref);
+              return;
+            }
+            const result = await ctx._api().snapshot(ref, { expandMessage: Number(button.dataset.deviceExpand) });
+            if (ctx._ref !== ref || !button.isConnected) return;
+            if (!result?.ok || result.message?.historyDisplayTruncated)
+              throw Error('消息暂时无法完整展开，请加载原始记录');
+            const text = document.createElement('pre');
+            text.className = 'nchat-device-text';
+            text.dataset.userContent = '';
+            text.textContent = result.message.text;
+            button.replaceWith(text);
+          };
+          void expand().catch(error => {
+            if (button.isConnected && ctx._ref === ref) global.petSay?.(error.message);
+          }).finally(() => { if (button.isConnected) button.disabled = false; });
+          return true;
+        }
+      }
       const attachmentImage = e.target.closest('[data-catt-message-image]');
       const attachmentFile = e.target.closest('[data-catt-message-file]');
       if (attachmentImage || attachmentFile) {
@@ -1188,27 +1277,7 @@ function _bind(el) {
     });
   }
 
-function _toggleChatMic() {
-    const button = document.getElementById('nchatMic');
-    const SR = global.SpeechRecognition || global.webkitSpeechRecognition;
-    if (!SR) { if (typeof petSay === 'function') petSay('这台机器上没有可用的语音识别'); return; }
-    if (ctx._speech) { try { ctx._speech.stop(); } catch (e) {} ctx._speech = null; if (button) button.classList.remove('on'); return; }
-    try {
-      const rec = new SR();
-      const input = document.getElementById('nchatInput');
-      const base = input ? input.value : '';
-      rec.lang = 'zh-CN'; rec.interimResults = true; rec.continuous = true;
-      rec.onresult = (event) => {
-        let text = ''; for (let i = 0; i < event.results.length; i += 1) text += event.results[i][0].transcript;
-        if (input) { input.value = base + text; input.dispatchEvent(new Event('input', { bubbles: true })); }
-      };
-      rec.onerror = () => { if (typeof petSay === 'function') petSay('语音识别没有连上，请改用键盘输入'); };
-      rec.onend = () => { ctx._speech = null; if (button) button.classList.remove('on'); };
-      ctx._speech = rec; rec.start(); if (button) button.classList.add('on');
-    } catch (error) { ctx._speech = null; if (button) button.classList.remove('on'); }
+  return { _bind, _bindWorkbenchReference, _mount, _loadChatSkills, _openPluginBuilder };
   }
-
-  return { _bind, _bindWorkbenchReference, _mount, _loadChatSkills, _openPluginBuilder, _toggleChatMic };
-  }
-  global.ChatComposerBindings = { create, createDraftControls, outputPreviewButton, _nextMessageWindowSize: nextMessageWindowSize };
+  global.ChatComposerBindings = { create, createDraftControls, refreshDeviceLabels, outputPreviewButton, _nextMessageWindowSize: nextMessageWindowSize };
 })(window);

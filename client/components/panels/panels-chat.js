@@ -76,7 +76,6 @@
     get _messageFooter() { return _messageFooter; },
     get _finalReplyIndexes() { return _finalReplyIndexes; },
     get _restoreRetryDraft() { return _restoreRetryDraft; },
-    get _speech() { return _speech; }, set _speech(value) { _speech = value; },
     get _draftKey() { return _draftKey; }, set _draftKey(value) { _draftKey = value; },
     get _draftScopeEpoch() { return _draftScopeEpoch; }, set _draftScopeEpoch(value) { _draftScopeEpoch = value; },
     get _conversationDrafts() { return _conversationDrafts; },
@@ -218,7 +217,6 @@
   let _submitTail = Promise.resolve();
   let _model = null;
   let _composerControls = null;
-  let _speech = null;
   let _sessionOptions = {};  // Session capabilities are fixed; model and permission changes apply only to later turns.
   let _pending = '';
   let _pendingSentAt = 0;
@@ -270,7 +268,8 @@
     // A passive history must be admitted again before showing its transcript
     // or enabling its controls. Only its badge is needed for that first paint.
     const preview = snapshot.localReplica && snapshot.execution?.readOnly;
-    const saved = snapshot.execution?.continuationAccess;
+    const saved = snapshot.execution?.continuationAccess || (snapshot.devicePage &&
+      { adapterId: snapshot.adapterId, mode: snapshot.previewAccessMode });
     const previewAccessMode = saved && saved.adapterId === snapshot.adapterId &&
       ['standard', 'readonly', 'full'].includes(saved.mode) ? saved.mode : undefined;
     const badge = preview && owner && snapshot.execution.canContinueOnDevice && (selection?.name || previewAccessMode) ? {
@@ -357,6 +356,33 @@
       if (ref === _ref && epoch === _viewEpoch) void _pullOuts();
     }, 150);
   }
+  function paintOutputs(files, replyFiles, partial = false) {
+    // Leave unmatched media pending until the remote inventory arrives.
+    const key = partial ? '' : JSON.stringify(replyFiles.length ? [files, replyFiles] : files);
+    if (partial || key !== _outAt) { _outAt = key; _outs = files.slice(); _replyFiles = replyFiles; _render(); }
+  }
+  let pluginChanges = 0;
+  async function checkInstalled(files, isCurrent) {
+    // Catalog workers coalesce concurrent reads. If the user installed or removed a
+    // plugin during one, wait for that read to finish before asking for a fresh one.
+    let generation, checked;
+    do {
+      generation = pluginChanges;
+      checked = await global.ChatPluginDraftPlacement.withInstallState(files, global.soduWorkAPI?.personalPlugins, global.SoduWorkAPI);
+    } while (generation !== pluginChanges && isCurrent());
+    return checked;
+  }
+  async function refreshInstalled(event) {
+    if (event.detail?.platformStatusOnly) return;
+    pluginChanges++;
+    if (!_ref || !_outs.some(file => global.ChatPluginDraftPlacement?.installChecksum(file))) return;
+    const files = _outs, epoch = _viewEpoch, ref = _ref;
+    const current = () => files === _outs && epoch === _viewEpoch && ref === _ref;
+    const checked = await checkInstalled(files, current);
+    if (current()) paintOutputs(checked, _replyFiles);
+  }
+  global.addEventListener?.('soduwork:plugins-changed', refreshInstalled);
+  global.addEventListener?.('soduwork:skills-changed', refreshInstalled);
   if (typeof global.addEventListener === 'function') global.addEventListener('soduwork-task-source', event => {
     if (event.detail?.state === 'ready' && _snap?.execution?.requirementPreview && _collabTasks.size) _renderQueue(_mount());
   });
@@ -403,12 +429,23 @@
     if (!ref || !api || !api.outputs) return;
     clearTimeout(_outRetryTimer); _outRetryTimer = null;
     const requirementPreview = _snap?.execution?.requirementPreview === true;
+    const firstHistory = _snap?.localReplica === true && !requirementPreview && !_snap.cloudHandoff &&
+      !_snap.execution?.cloud && !live && !retry && !_outAt && !_outs.length;
     const isCurrent = () => request === _outRequest && ref === _ref && epoch === _viewEpoch;
     let replyFiles = [];
-    const paint = files => {
+    let paintedHistory = false;
+    const paint = (files, partial = false) => {
       if (!isCurrent()) return;
-      const key = JSON.stringify(replyFiles.length ? [files, replyFiles] : files);
-      if (key !== _outAt) { _outAt = key; _outs = files.slice(); _replyFiles = replyFiles; _render(); }
+      if (partial) {
+        // Package, receipt and catalog reads can all offer the same early files.
+        // Never expose an install action before its checks finish.
+        if (!firstHistory || paintedHistory || _outAt) return;
+        files = files.filter(file => !file.pluginDraft && !file.matePlugin && !file.pluginRelativePath &&
+          !global.ChatOutputLinks?.isPluginDraft?.(file));
+        if (!files.length && !replyFiles.length) return;
+        paintedHistory = true;
+      }
+      paintOutputs(files, replyFiles, partial);
     };
     let shouldRetry = false;
     const latestUser = (_snap?.messages || []).findLastIndex(message => message?.role === 'user');
@@ -441,10 +478,11 @@
             ? _snap.messages[latestUser].submissionId : _snap?.history?.leadingUserSubmissionId,
           historyOnly: Boolean(_snap?.localReplica),
           onReplyFiles: rows => { replyFiles = rows; },
+          isCurrent,
           ...(requirementPreview ? {
             requirementDeliveryReceipts: _snap.requirementDeliveryReceipts || {},
-            onLocal: files => { if (files.length) paint(files); }, isCurrent,
-          } : {}),
+            onLocal: files => { if (files.length) paint(files); },
+          } : firstHistory ? { onHistoryFiles: files => paint(files, true) } : {}),
         })
         : await api.outputs(ref).then(r => {
           if (!r || r.ok === false) throw Error('成果索引暂时不可用');
@@ -468,6 +506,10 @@
         (_snap?.execution?.cloud ? _snap.execution.taskId : '') || '');
       if (cloudTaskId) files = files.map(file => file.taskId === cloudTaskId && !file.remoteMaterialized
         ? { ...file, cloudPending: true } : file);
+      if (isCurrent() && files.some(file => global.ChatPluginDraftPlacement?.installChecksum(file))) {
+        paint(files, true);
+        files = await checkInstalled(files, isCurrent);
+      }
       const waitingForHistory = _snap?.localReplica && !live && !requirementPreview && !files.length &&
         (_snap.hasArchivedOutputs || localOutputMayBeLate);
       if (waitingForHistory && retry < 2) shouldRetry = true;
@@ -834,6 +876,8 @@
     const requestedAt = launchOptions.requestedAt;
     delete launchOptions.requestedAt;
     const routed = global.WorkspaceNavigation?.consumeApplicationRoute?.(launchOptions.applicationRoute, chatId);
+    const deviceRoute = routed && launchOptions.applicationRoute?.deviceHistory === true &&
+      launchOptions.passiveHistory && !launchOptions.taskRef && !first && chatId && _api()?.readLocalHistory;
     delete launchOptions.applicationRoute;
     if (!routed && !first && chatId && !launchOptions.taskRef && !launchOptions.taskSession && !launchOptions.requireTaskBinding && _api()?.openApplication) {
       const capturedEpoch = _viewEpoch;
@@ -852,6 +896,9 @@
     // enter() slice; production always provides the renderer LRU above.
     const cachedSnapshot = chatId && typeof _cachedConversationSnapshot === 'function'
       ? _cachedConversationSnapshot(chatId) : null;
+    // Keep the saved badge during IPC. Never reuse a live transcript or
+    // authorization from a previous view as the new passive device page.
+    const showCached = cachedSnapshot && (!deviceRoute || (!cachedSnapshot.execution && !cachedSnapshot.messages?.length));
     const initialPlugins = Array.isArray(launchOptions.initialPlugins)
       ? launchOptions.initialPlugins.slice() : [];
     const initialSkills = Array.isArray(launchOptions.skills) ? launchOptions.skills.slice() : [];
@@ -874,7 +921,8 @@
       homeDraft?.key || activeDraftKey || 'new').trim() || 'new';
     // An unsent fork owns a transcript and input listeners before it has a native handle.
     if (chatId && (_ref || _sessionId || _busy || _sessionOptions.localForkId) &&
-        (String(chatId) !== _sessionId || (_busy && !_ref))) reset();
+        (String(chatId) !== _sessionId || (_busy && !_ref) ||
+          (_snap?.devicePage && (launchOptions.taskRef || launchOptions.requireTaskBinding)))) reset();
     else if (chatId && String(chatId) !== _sessionId) {
       // New navigation invalidates earlier asynchronous history restoration, even from an empty page.
       _viewEpoch += 1;
@@ -895,15 +943,19 @@
       _sessionInputs = _sessionOptions.attachments || [];
     }
     _pendingAttachmentNames = _sessionInputs.map((item) => item && (item.name || item.filename)).filter(Boolean);
-    if (cachedSnapshot && !_ref) _snap = cachedSnapshot;
+    if (showCached && !_ref) _snap = cachedSnapshot;
     if (first && !global.ChatSessionController?.ordinaryFirstSend?.(context)) _clearConversationDraft(_draftKey);
-    const chatRoot = _mount();
+    const chatRoot = _mount({ sendingStarter: Boolean(first && homeDraft) });
     if (chatRoot?.dataset?.firstSendDraftId) delete chatRoot.dataset.firstSendDraftId;
     if (!first) _restoreConversationDraft(_draftKey);
-    if (first && homeDraft?.creation) global.SoduWorkCreation?.resume(context, { ...homeDraft.creation, key: undefined });
+    if (first && homeDraft?.creation) {
+      // Keep the chat's exact selection for its receipt, separate from the starter.
+      homeDraft = { ...homeDraft, creation: { ...homeDraft.creation, key: undefined } };
+      global.SoduWorkCreation?.resume(context, homeDraft.creation);
+    }
     if (inputFiles.length) _messageAttachments?.addReferences(inputFiles);
     if (global.WorkIntent) WorkIntent.showGoal(chatRoot, _sessionOptions, 'nchat');
-    if (cachedSnapshot) {
+    if (showCached) {
       if (launchOptions.chatTitle && global.ChatChrome) ChatChrome.resume(launchOptions.chatTitle);
       _render();
     } else if (_snap) _render();                 // Render restored messages immediately instead of flashing an empty conversation.
@@ -935,11 +987,57 @@
       });
       return accepted;
     }
+    let localRead;
+    if (deviceRoute && !_ref && !retainedWorkDraft) {
+      const api = _api();
+      const began = performance.now();
+      localRead = await api.readLocalHistory(String(chatId)).catch(() => null);
+      // A login can change the draft owner while a device page is being read.
+      // Only a newer navigation may replace this reading target.
+      if (entryRequest !== _entryRequest || _sessionId !== String(chatId)) {
+        if (localRead?.ref) void api.release(localRead.ref).catch(() => {});
+        return false;
+      }
+      if (localRead?.ok) {
+        _sessionId = localRead.sessionId;
+        _draftKey = _sessionId;
+        _ref = localRead.ref;
+        _snap = localRead.snapshot;
+        if (!_snap.workOnly) _rememberConversationSnapshot(_sessionId, _snap);
+        _sessionOptions = { passiveHistory: true, adapterId: _snap.adapterId,
+          archivedModelName: _snap.modelSelection?.name || '',
+          ...(launchOptions.restoreRef ? { restoreRef: launchOptions.restoreRef } : {}),
+          modelName: _snap.modelSelection?.name || '', modelProviderId: _snap.modelSelection?.providerId || '' };
+        _workCards?.showLocalHistory?.(localRead.workCards);
+        global.ChatChrome?.resume?.(localRead.title || launchOptions.chatTitle);
+        global.ChatChrome?.identify?.(_sessionId);
+        _paintBar();
+        _render();
+        const target = _ref;
+        if (localRead.labelsPending && target) void global.ChatComposerBindings.refreshDeviceLabels(context);
+        const painted = () => {
+          if (_ref !== target || _entryRequest !== entryRequest) return;
+          const timing = localRead.timing;
+          global.performance?.measure?.('soduwork.local-history.readable', {
+            start: began, detail: timing && { ...timing, messages: _snap?.messages?.length || 0 },
+          });
+          // Only an already running turn needs a live subscription while reading.
+          if (localRead.live && target && _snap?.devicePage && _snap.execution?.canContinueOnDevice)
+            void _ensure(_sessionId, target);
+        };
+        global.requestAnimationFrame(() => global.requestAnimationFrame(painted));
+      } else if (!localRead?.fallback) {
+        _snap = { openBlocked: true, messages: [], tools: [] };
+        _fail('打不开对话', localRead?.reason || '本机历史已变化，请重新打开');
+        return false;
+      }
+    }
     const cardEpoch = _viewEpoch;
     const scrollInteraction = () => document.getElementById('nchatScroll')?.__soduworkScrollFollow?.interaction || 0;
     const openingInteraction = openingHistory ? scrollInteraction() : 0;
     let workCards;
-    try { workCards = chatId && typeof _workCards !== 'undefined' ? await _workCards?.restore(chatId) : null; }
+    const readingDevice = localRead?.ok || _snap?.devicePage;
+    try { workCards = readingDevice ? localRead?.workCards || { workOnly: _snap?.workOnly } : chatId && typeof _workCards !== 'undefined' ? await _workCards?.restore(chatId) : null; }
     catch (error) { workCards = {blocked: true, reason: String(error?.message || error || '')}; }
     if (cardEpoch !== _viewEpoch || workCards?.stale) return false;
     if (workCards?.blocked) {
@@ -964,12 +1062,12 @@
       _fail('打不开对话', _taskOpenError);
       return false;
     }
-    if (!workCards?.workOnly && !(await _ensure(chatId))) {
+    if (!readingDevice && !workCards?.workOnly && !(await _ensure(chatId))) {
       if (cardEpoch === _viewEpoch && chatId) _readingPosition?.clear?.(String(chatId), _draftOwnerScope());
       return false;
     }
     if (cardEpoch !== _viewEpoch) return false;
-    if (workCards && !workCards.workOnly) {
+    if (!readingDevice && workCards && !workCards.workOnly) {
       // The saved card is already on the timeline. Opening its editor may load
       // teammates and other business details after the transcript is usable.
       Promise.resolve(_workCards?.restoreActive?.()).catch(error => {
@@ -980,12 +1078,12 @@
     if (cardEpoch !== _viewEpoch) return false;
     // Restoring a form deliberately skips Agent startup, but its pending
     // requirements still belong to this conversation and must reappear.
-    if (workCards?.workOnly && typeof _restoreCollaboration === 'function') _restoreCollaboration(_sessionId);
-    if (workCards) _workCards?.restoreRequirements?.();
+    if (!readingDevice && workCards?.workOnly && typeof _restoreCollaboration === 'function') _restoreCollaboration(_sessionId);
+    if (!readingDevice && workCards) _workCards?.restoreRequirements?.();
     _restoreRetainedConversationFailure();
     global.SoduWorkQuotaNotice?.modelChanged?.(_snap?.modelSelection?.model || _model,
       _snap?.adapterId || _sessionOptions.adapterId || 'pi', document.querySelector('#cpChat .work-composer'));
-    _render();
+    if (!localRead?.ok) _render();
     if (openingHistory && !workCards?.workOnly && !_snap?.cloudHandoff && _readingPosition) {
       const current = () => entryRequest === _entryRequest && cardEpoch === _viewEpoch;
       if (restoreReading) {
@@ -1111,7 +1209,7 @@
     const projectId = String(_snap?.requirementContext?.projectId || _sessionOptions.projectId || active.projectId || task.projectId ||
       task.project && task.project.id || '').trim();
     return {
-      ref: _ref, sessionId: _sessionId, projectId,
+      ref: _ref, sessionId: _sessionId, projectId, ...(_snap?.devicePage ? { devicePage: true } : {}),
       repoId: _snap?.requirementContext?.repoId || _sessionOptions.repoId || active.repoId || '',
       cwd: _wd?.dir || _sessionOptions.cwd || '', model: _workModel(),
       title: global.ChatChrome?.sessionTitle || _sessionOptions.sidebarProjectName || _sessionOptions.workspaceLabel || _wd?.name || '',
@@ -1269,7 +1367,7 @@
     },
     readingPosition: () => _readingPosition?.capture(),
     restoreReadingPosition: (reading, isCurrent) => _readingPosition?.restore(reading, isCurrent),
-    revealSearchMatch: (query, isCurrent) => _readingPosition?.revealSearchMatch(query, isCurrent),
+    revealSearchMatch: (query, isCurrent, hit) => _readingPosition?.revealSearchMatch(query, isCurrent, hit),
     rememberDraft: (key, text, skills) => _rememberConversationText(key, text, skills),
     rememberComposerDraft: _rememberConversationDraft,
     restoreComposerDraft: _restoreConversationDraft,

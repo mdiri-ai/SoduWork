@@ -146,8 +146,8 @@ app.whenReady().then(async () => {
     throw Error('New chat returned before native consent: ' + JSON.stringify(result));
   })]);
   assert.equal(await dialog.webContents.executeJavaScript('document.activeElement.id'), 'consentCancel');
-  assert.equal(await dialog.webContents.executeJavaScript('document.querySelector("#consentAllow").disabled'), true);
-  assert.equal(await dialog.webContents.executeJavaScript('document.querySelector("#consentAcknowledged").checked'), false);
+  assert.equal(await dialog.webContents.executeJavaScript('document.querySelector("#consentAllow").disabled'), false);
+  assert.equal(await dialog.webContents.executeJavaScript('document.querySelector("#consentAcknowledged").checked'), true);
   const backdrop = parent.contentView.children.at(-1);
   assert.ok(backdrop instanceof electron.View && !backdrop.webContents);
   const surface = parent.contentView.getBounds();
@@ -157,9 +157,11 @@ app.whenReady().then(async () => {
   assert.equal(report.screenshots.at(-1).title, '允许完全访问？');
   await press(dialog, 'Enter'); assert.equal((await settled(task)).cancelled, true); assert.equal(newChat.calls.length, 0);
   assert.equal(parent.contentView.children.includes(backdrop), false);
-  report.cases.push('actual new-conversation entry: unchecked confirmation disabled; initial Enter cancels without opening');
+  report.cases.push('actual new-conversation entry: session confirmation is pre-acknowledged; initial Enter still cancels without opening');
 
   task = newChat.open(parent); dialog = await shown(parent);
+  await click(dialog, '#consentAcknowledged');
+  assert.equal(await dialog.webContents.executeJavaScript('document.querySelector("#consentAllow").disabled'), true);
   await click(dialog, '#consentAllow'); assert.equal(newChat.calls.length, 0);
   const payload = await dialog.webContents.executeJavaScript('fullAccessConsent.content()');
   const outsider = new BrowserWindow({ show: false, webPreferences: { preload: path.resolve(__dirname, '../main/access-control/full-access-consent-preload.cjs'), sandbox: true, contextIsolation: true } });
@@ -188,7 +190,7 @@ app.whenReady().then(async () => {
     assert.equal((await settled(task)).cancelled, true); assert.equal(writes, 0); assert.equal(policy.mode, 'standard');
   }
   task = requestChange(); dialog = await shown(parent);
-  await click(dialog, '#consentAcknowledged'); await click(dialog, '#consentAllow');
+  await click(dialog, '#consentAllow');
   const applied = await settled(task); assert.equal(applied.ok, true); assert.equal(applied.effective, 'current-turn'); assert.equal(policy.mode, 'full'); assert.equal(writes, 1);
   report.cases.push('production current-session IPC: Cancel/Escape/close preserve old policy; trusted modal confirmation applies current-turn policy exactly once');
 
@@ -219,7 +221,6 @@ app.whenReady().then(async () => {
 
   nativeTheme.themeSource = 'light';
   task = confirm(parent); dialog = await shown(parent);
-  await click(dialog, '#consentAcknowledged');
   for (const theme of ['azure', 'ruby', 'warm', 'minimal', 'steady']) {
     await parent.webContents.executeJavaScript('setFixtureTheme(' + JSON.stringify(theme) + ')');
     await until(() => dialog.webContents.executeJavaScript('document.documentElement.dataset.theme === ' + JSON.stringify(theme)));

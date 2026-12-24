@@ -73,7 +73,7 @@ function harness(t, { readyDuringLoad = false, synchronousBlur = false, translat
       this.calls = [];
       this.reloads = 0;
       this.focusCount = 0;
-      this.focusable = true;
+      this.focusable = options.focusable !== false;
       const wc = this.webContents = new EventEmitter();
       wc.isDestroyed = () => this.destroyed;
       wc.isDevToolsOpened = () => false;
@@ -239,6 +239,54 @@ test('native companion visibility waits for the first shape and follows workspac
   assert.equal(updates().length, 6, 'foreign documents must not receive visibility updates');
 });
 
+test('a visible overlay resumes animated pets even when showInactive omits the show event', t => {
+  const h = companionFixture(t), win = h.win;
+  const updates = () => win.calls.filter(call => call[1] === 'overlay-companion-visibility').map(call => call[2]);
+  h.controller.hide();
+  h.ready(win);
+  assert.deepEqual(updates(), [false]);
+  win.showInactive = () => { win.visible = true; };
+  h.controller.show();
+  assert.deepEqual(updates(), [false, true]);
+  win.emit('show');
+  h.send('renderer-heartbeat', win);
+  assert.deepEqual(updates(), [false, true], 'a late event must not restart the actor');
+});
+
+test('a delayed native show recovers on the existing heartbeat without waking a hidden pet', t => {
+  const h = companionFixture(t), win = h.win;
+  const updates = () => win.calls.filter(call => call[1] === 'overlay-companion-visibility').map(call => call[2]);
+  h.controller.hide();
+  h.ready(win);
+  win.showInactive = () => {};
+  h.controller.show();
+  h.send('renderer-heartbeat', win);
+  assert.deepEqual(updates(), [false]);
+  win.visible = true;
+  h.send('renderer-heartbeat', win);
+  h.send('renderer-heartbeat', win);
+  assert.deepEqual(updates(), [false, true]);
+  h.controller.hide();
+  h.send('renderer-heartbeat', win);
+  assert.deepEqual(updates(), [false, true, false]);
+});
+
+test('a heartbeat repairs a missed visibility message using only the native window state', t => {
+  const h = companionFixture(t), win = h.win;
+  h.ready(win);
+  win.calls.length = 0;
+  const updates = () => win.calls.filter(call => call[1] === 'overlay-companion-visibility').map(call => call[2]);
+  h.send('renderer-heartbeat', win, false);
+  h.send('renderer-heartbeat', win, true);
+  assert.deepEqual(updates(), [true]);
+  h.controller.hide();
+  win.calls.length = 0;
+  h.send('renderer-heartbeat', win, true);
+  h.send('renderer-heartbeat', win, false);
+  assert.deepEqual(updates(), [false]);
+  assert.equal(win.isVisible(), false);
+});
+
 test('companion returns null for missing, denied or invalid operating system samples', t => {
   const h = companionFixture(t);
   h.ready(h.win);
@@ -288,6 +336,8 @@ test('preload offers the no-argument companion query only on the local overlay m
   api.setCompanionLayer(true, false);
   api.setCompanionLayer(false);
   assert.deepEqual(sent, [['window-companion-layer', true], ['window-companion-layer', false]]);
+  api.sendHeartbeat(false);
+  assert.deepEqual(sent.pop(), ['renderer-heartbeat', false]);
   const offDock = api.onDockSuppression((...args) => dock.push(args));
   ipcRenderer.emit('overlay-dock-suppression', {}, true, true);
   ipcRenderer.emit('overlay-dock-suppression', {}, false);
@@ -659,6 +709,74 @@ test('moving between the pet and shortcut rail avoids redundant blur on macOS an
   assert.equal(h.query('window-get-overlay-shape', win).revision, revision);
 });
 
+test('macOS pet and rail drags never order the shared overlay out when the pointer leaves', t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const h = harness(t, { synchronousBlur: true }), win = h.controller.createWindow();
+  h.ready(win);
+  const shape = () => h.query('window-get-overlay-shape', win);
+  const revision = shape().revision;
+  const pet = { x: 1400, y: 200, width: 80, height: 110 };
+  const rail = { x: 1850, y: 200, width: 50, height: 200 };
+  const grip = { x: 1860, y: 210, width: 28, height: 16 };
+  const report = () => h.send('window-set-overlay-shape', win, [pet, rail], revision, [pet, rail], [pet, grip], []);
+  const move = (x, ignored) => {
+    h.screen.cursor = { x, y: 220 };
+    h.timers.tick(80);
+    assert.equal(win.ignored, ignored);
+    assert.equal(win.visible, true);
+    assert.equal(win.focusable, false, 'the next press must not take keyboard focus');
+  };
+  report();
+  assert.equal(win.options.acceptFirstMouse, true);
+  assert.equal(win.options.focusable, false);
+  move(1420, false);
+  h.send('window-set-overlay-dragging', win, true);
+  move(1720, false);
+  pet.x = 1700;
+  report();
+  h.send('window-set-overlay-dragging', win, false);
+  win.calls.length = 0;
+  // Even a stale native key-window flag must not turn passthrough into orderOut/orderBack.
+  win.isFocused = () => true;
+  for (let round = 0; round < 3; round++) {
+    move(1820, true);
+    move(1870, false);
+    move(1853, false); // rail padding outside its priority grip
+    move(1820, true);
+    move(1720, false);
+  }
+  assert.deepEqual(win.calls.map(([op]) => op), Array(12).fill('ignore'));
+  assert.equal(shape().revision, revision);
+  h.send('window-set-overlay-dragging', win, true);
+  win.emit('blur');
+  assert.equal(shape().revision, revision + 1, 'real focus loss still cancels capture');
+  assert.equal(shape().awaitingShape, true);
+  assert.equal(win.ignored, true);
+  assert.equal(win.calls.at(-1)[1], 'overlay-window-blur');
+  assert.equal(win.calls.some(([op]) => op === 'blur'), false);
+});
+
+test('macOS panel focus changes independently of mouse passthrough', t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const h = harness(t), win = h.controller.createWindow();
+  h.ready(win);
+  const revision = h.query('window-get-overlay-shape', win).revision;
+  const pet = { x: 100, y: 100, width: 60, height: 100 };
+  const panel = { x: 160, y: 100, width: 160, height: 100 };
+  const report = keyboard => h.send('window-set-overlay-shape', win, [pet, panel], revision, [pet, panel], [pet], keyboard);
+  report([panel]);
+  h.screen.cursor = { x: 180, y: 120 }; h.timers.tick(40);
+  assert.equal(win.ignored, false);
+  assert.equal(win.focusable, true);
+  win.calls.length = 0;
+  h.screen.cursor = { x: 120, y: 120 }; h.timers.tick(40);
+  assert.equal(win.focusable, false);
+  h.screen.cursor = { x: 180, y: 120 }; h.timers.tick(40);
+  report([]);
+  assert.equal(win.ignored, false);
+  assert.deepEqual(win.calls, [['focusable', false], ['focusable', true], ['focusable', false]]);
+});
+
 test('parking an unfocused Windows overlay only restores the work window displaced by setFocusable', t => {
   const h = harness(t), win = h.controller.createWindow();
   h.ready(win);
@@ -719,7 +837,7 @@ test('a work window hidden, minimized or closed during the transition stays inac
   }
 });
 
-test('a click that really focused the overlay still releases keyboard ownership on exit', t => {
+test('a focused panel parks on exit and macOS waits for natural blur to dismiss it', t => {
   const h = harness(t, { synchronousBlur: true }), win = h.controller.createWindow();
   h.ready(win);
   h.screen.cursor = { x: 110, y: 110 };
@@ -728,7 +846,13 @@ test('a click that really focused the overlay still releases keyboard ownership 
   win.calls.length = 0;
   h.screen.cursor = { x: 10, y: 10 };
   h.timers.tick(40);
-  assert.deepEqual(win.calls.map(([op]) => op), ['ignore', 'focusable', 'blur', 'send']);
+  if (process.platform === 'darwin') {
+    assert.deepEqual(win.calls.map(([op]) => op), ['ignore', 'focusable']);
+    win.emit('blur');
+    assert.deepEqual(win.calls.map(([op]) => op), ['ignore', 'focusable', 'send']);
+  } else {
+    assert.deepEqual(win.calls.map(([op]) => op), ['ignore', 'focusable', 'blur', 'send']);
+  }
   assert.equal(win.calls.at(-1)[1], 'overlay-window-blur');
   assert.equal(win.ignored, true);
   assert.equal(win.focusable, false);

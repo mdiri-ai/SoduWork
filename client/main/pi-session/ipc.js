@@ -34,6 +34,8 @@ const OPEN_TIMEOUT_MS = 45000;
 const _streamTransport = eventPublication.createStreamScheduler((context, touched, snapshot) =>
   _publish(context.BrowserWindow, context.handle, touched, snapshot));
 const _releaseTimers = new Map();
+const _releasedPreviewRefs = new WeakMap();
+const RECENT_HISTORY_PREVIEWS = 2;
 const _wired = new WeakMap();
 const RELEASE_GRACE_MS = 5 * 60 * 1000;
 const { entryContextPrompts: _entryContextPrompts, awaitOpen: _awaitBounded,
@@ -138,27 +140,55 @@ function _isActive(handle) {
 }
 
 function _clearRelease(ref) {
-  const timer = _releaseTimers.get(ref);
-  if (timer) clearTimeout(timer);
+  const pending = _releaseTimers.get(ref);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending.previews?.delete(ref);
   _releaseTimers.delete(ref);
 }
 
-function _scheduleRelease(handle) {
+function _scheduleRelease(handle, owner) {
   if (!handle || !handle.detached || _isActive(handle) || _releaseTimers.has(handle.ref)) return;
   const timer = setTimeout(() => {
-    _releaseTimers.delete(handle.ref);
+    _clearRelease(handle.ref);
     if (handle.detached && !_isActive(handle) && runtimeSession.get(handle.ref) === handle) {
       artifactRuntime.closeRef(handle.ref);
       handle.close();
     }
   }, RELEASE_GRACE_MS);
   if (timer && typeof timer.unref === 'function') timer.unref();
-  _releaseTimers.set(handle.ref, timer);
+  const pending = { timer };
+  _releaseTimers.set(handle.ref, pending);
+  // A sidebar preview has a fresh ref on every open, even for the same chat.
+  // Keep a short handoff window without pinning every page and its watchers
+  // for the full reconnect grace period used by executable sessions.
+  if (!owner || !_canTrimPreview(handle)) return;
+  let previews = _releasedPreviewRefs.get(owner);
+  if (!previews) _releasedPreviewRefs.set(owner, previews = new Set());
+  pending.previews = previews;
+  previews.add(handle.ref);
+  while (previews.size > RECENT_HISTORY_PREVIEWS) {
+    const ref = previews.values().next().value;
+    previews.delete(ref);
+    const old = runtimeSession.get(ref);
+    // A tab may have started an HTML or media server after navigation.
+    if (!_canTrimPreview(old) || _isActive(old)) continue;
+    _discardRenderer(old);
+    void old.close();
+  }
+}
+
+function _canTrimPreview(handle) {
+  return handle?.historyPreview === true && handle.localReplica === true && handle.readOnly === true &&
+    handle.detached && !handle.attachedWindow && !artifactRuntime.hasPreview(handle.ref);
 }
 
 function _wire(BrowserWindow, handle) {
   if (!handle || _wired.has(handle)) return;
-  _sharedHistory?.observe(handle, require('../conversation/requirement-context').cachedIdentity(_app));
+  _sharedHistory?.observe(handle, require('../conversation/requirement-context').cachedIdentity(_app), () => {
+    if (_wired.has(handle) && !handle.detached)
+      _push(BrowserWindow, handle, { kind: 'delivery-sync' }, handle.snapshot());
+  });
   const timing = require('../conversation/send-timing.cjs');
   if (timing.enabled) handle.measureDispatch = (attempt, requestedAt) => timing.observeDispatch(handle, attempt, requestedAt);
   const dispose = handle.on((touched, snapshot) => {
@@ -188,7 +218,6 @@ function _bindUsage(handle, identity, adapterId, automationContext) {
   if (!handle || !identity) return;
   require('./skill-failure-context.cjs').bind(_app, handle, identity);
   _deliverySync?.bind(handle, identity);
-  _accountSync?.bind(handle, identity);
   handle.usageIdentity = {
     hub: String(identity.hub || ''),
     clientId: String(identity.clientId || ''),
@@ -209,11 +238,12 @@ function _unwatchOwner(handle, nextWindow) {
 function _detach(handle) {
   if (!handle) return;
   _publicationQueue.flush(handle.ref);
+  const owner = handle.attachedWindow;
   _unwatchOwner(handle);
   _uiWindow.reset(handle);
   handle.detached = true;
   handle.attachedWindow = null;
-  _scheduleRelease(handle);
+  _scheduleRelease(handle, owner);
 }
 
 function _attach(handle, win) {
@@ -339,9 +369,8 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     replayTaskCopy: _cloudHandoff.replayTaskCopy });
   session.setReplicaHistory?.(_sharedHistory);
   // Native conversations stay on this device, including their directory metadata.
-  // Do not open the legacy outbox: startup replay would publish old PC history.
   _accountSync = require('../conversation/account-sync').create({
-    app, enabled: false, legacyOnly: true, identityOf: sendIdentityOf || identityOf,
+    app, legacyOnly: true, identityOf: sendIdentityOf || identityOf,
   });
   const localRequirementParse = require('../local-requirement-parser.cjs').createLocalRequirementParser({
     app, identityOf: sendIdentityOf || identityOf,
@@ -353,19 +382,15 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       return { ok: false, code: 'APP_AI_UNAVAILABLE', reason: '本地需求解析只允许工作台调用' };
     return localRequirementParse(raw);
   });
-  // Conversation branching is an account mutation like lifecycle changes; the
-  // branch request resolves the source conversation through account sync and
-  // posts to the Hub on the caller's behalf.
+  // Branching explicitly references a saved Hub copy. Never upload a local
+  // transcript to make it eligible for a branch.
   ipcMain.handle('pi-session-conversation-branch', async (event, sessionId, input) => {
     const frame = event?.senderFrame, sender = event?.sender;
     const url = frame?.url || sender?.getURL?.() || '';
     if ((frame && frame !== sender?.mainFrame) || (url && !String(url).startsWith('file:')))
       return { ok: false, reason: '会话分支只允许工作台调用' };
-    // The chat renderer passes the runtime handle ref like every other session
-    // API. Account sync resolves native conversation ids, so translate the
-    // handle ref into its session id first; the raw value still reaches
-    // branch() when no handle matches so the caller sees the normal sync-state
-    // error for already-archived ids.
+    // The renderer may pass a runtime handle or an archived session ID.
+    // Resolve active handles before looking up the original history entry.
     const handle = session.get(String(sessionId || ''));
     return _accountSync.branch(String(handle?.sessionId || sessionId || ''), {
       instruction: input?.instruction, agentId: input?.agentId,
@@ -400,7 +425,7 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       // while the best-effort realtime repaint is in flight.
     }
   });
-  // Only Hub-managed cloud conversations participate in account history.
+  // Merge cloud history with existing copies visible on their source device.
   // Explicit selected-device history uses the guarded capability service below.
   session.setExternalHistory?.({
     historyEntry(id) { return _cloudHandoff.historyEntry?.(id) || null; },
@@ -526,6 +551,8 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     const trusted = raw?.chatId && event && !expectedIdentity && !automationContext &&
       require('../access-control/preferences').isTrusted(event) && !raw.nativeRelay && !raw.appRequestId &&
       !require('../work-preview').appContextFor(event.sender);
+    if (raw?.previewOnly && (!trusted || raw.historyIntent !== 'view' ||
+        Object.keys(raw).some(key => !['chatId', 'historyIntent', 'previewOnly'].includes(key)))) return { ok: false };
     if (typeof raw?.chatId === 'string' && raw.chatId.startsWith('rq-view-'))
       return { ok: false, reason: '请切回原账号打开需求会话' };
     if (trusted) {
@@ -595,6 +622,10 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
         ? resolvedLocal : null;
       const desktopContinuation = Boolean(event && preferences.isTrusted(event) && !opts.nativeRelay &&
         !automationContext && !expectedIdentity && !appPluginId);
+      // Automatic details must never navigate to an app, resume a live runtime
+      // or fall through to a native/account open when no local view exists.
+      if (opts.previewOnly && (!desktopContinuation || !local || local.cached || local.deleted || local.workOnly ||
+          require('../conversation/app-origin.cjs').exists(app, local.id))) return { ok: false };
       const fork = opts.localForkId || opts.chatId
         ? _sharedHistory?.localForks?.prepare(requestActor, event, opts, firstIntent, desktopContinuation) : null;
       if (opts.localForkId && !fork) throw Error('聊天分支暂不可用。');
@@ -690,11 +721,13 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
           app, opts.chatId, historyAccess.actor(app), local); }
         catch (_) { executable = false; }
         const blocked = session.deviceTransfer?.()?.blocked(local.id);
+        if (opts.previewOnly && (!executable || blocked)) return { ok: false };
         if (startDeviceSegment && (blocked || local.deleted || !executable))
           return { ok: false, reason: '当前会话无法在此设备继续，请重新打开历史' };
         if (ownerRequirementView && executable && !blocked) {
           const live = session.findBySessionId(local.id);
           if (live && !live.localReplica && live.adapterId !== 'account-sync' && !_cloudHandoff.guard?.(live)) {
+            if (opts.previewOnly) return { ok: false };
             historyAccess.assertOwner(app, local.id, requestActor, local, { readOnly: true });
             // This runtime is already authenticated and may still be streaming. Browsing
             // reattaches the renderer without starting a turn or refreshing the task.
@@ -735,6 +768,7 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
               (!switching.busy(live) && !switching.goalSwitchBlocked(live.snapshot())))
             return await openLocalHistory(true, executable && !blocked);
         }
+        if (opts.previewOnly) return { ok: false };
         if (local.deleted || (local.cached && !startSavedCopy) || !executable || blocked ||
             (!startDeviceSegment && Object.hasOwn(require('../agent-runtime/retired-runtimes.cjs'), local.adapterId))) return await openLocalHistory();
         // Canonical local identity wins over stale renderer projection flags.
@@ -1493,7 +1527,7 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
   ipcMain.handle('pi-session-open', async (event, raw) => {
     // Only foreground history navigation redirects. Runner, automation and
     // requirement binding calls retain their execution/open contracts.
-    if (raw?.chatId && !raw.taskRef && !raw.taskSession && !raw.requireTaskBinding && !raw.appRequestId) {
+    if (raw?.chatId && !raw.previewOnly && !raw.taskRef && !raw.taskSession && !raw.requireTaskBinding && !raw.appRequestId) {
       try {
         const result = await applicationEntries.navigate(event, raw.chatId);
         if (!result.ok || result.handled) return { ...result, applicationOpened: result.handled === true };
@@ -1695,6 +1729,8 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     if (creation.containsTemplate(text, rawOptions) ||
         rawAttachments?.length && await require('./attachments').hasCredentialFile(rawAttachments))
       return { ok: false, accepted: false, notSent: true, reason: creation.templateWarning };
+    const refused = creation.rejectPrivateInput(text, rawOptions);
+    if (refused) return refused;
     const effectiveIds = clearing ? [] : selectedPluginIds.length
       ? [...new Set(selectedPluginIds)] : s.snapshot?.().activePlugins || [];
     const creating = creation.selected(effectiveIds);
@@ -1816,10 +1852,9 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       ...(automationTurn ? { source: 'automation' } : {}),
       ...(!automationTurn && !appRequest && !taskTurn && !taskId && !s.taskRef && !s.taskIds?.length &&
         !s.requirementBotStart && !ownAppId && !rawOptions?.nativeRelayGuard &&
-        (guardFirstSend || ordinaryWorkflowSend(rawOptions))
-        ? { interactiveConnectors: true } : {}),
+        (guardFirstSend || ordinaryWorkflowSend({ ...rawOptions, skills: [] })) ? { interactiveConnectors: true } : {}),
       ...(taskTurn?.acceptanceOnly ? { beforeTurn: taskTurn.beforeTurn, afterTurn: taskTurn.afterTurn,
-        promptText: taskTurn.text } : {}),
+        promptText: taskTurn.text, ...(taskTurn.reportPath ? { acceptanceReportPath: taskTurn.reportPath } : {}) } : {}),
       ...(nativeRework ? { promptText: staged.promptText } : {}),
       ...(taskLifecycle ? { taskId, taskTitle: taskTurn.task.title || '',
         beforeTurn: taskTurn.beforeTurn, afterTurn: taskTurn.afterTurn, beforeRetry: taskTurn.beforeRetry,
@@ -1922,6 +1957,8 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       return { ...(!submitted.result?.uncertain && guardFirstSend ? { notSent: true } : {}),
         ...(submitted.result || { ok: false, reason: '这条消息没有被接收' }) };
     }
+    if (taskTurn?.acceptanceOnly && s.acceptanceSession?.acceptanceArtifactId)
+      require('../conversation/acceptance-session').trackReview(app, s, currentIdentity, sendOptions.submissionId, submitted.completion);
     // Switchable handles keep assignments in a proxy overlay, including clears.
     if (s.requirementBotStart) s.requirementBotStart = null;
     if (!submitted.queued) void firstTurnTitle.accepted(s, titleRequest, submitted.completion);
@@ -1964,6 +2001,13 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     return sendConversation(ref, text, files, options, undefined, request, undefined, event);
   });
 
+  ipcMain.handle('pi-session-review-failed', (event, attempt) => {
+    try {
+      if (!require('../access-control/preferences').isTrusted(event)) return false;
+      const owner = require('../conversation/requirement-context').cachedIdentity(app);
+      return !!owner && require('../conversation/acceptance-session').reviewFailed(app, owner, attempt);
+    } catch { return false; }
+  });
   ipcMain.handle('pi-session-queue-cancel', (event, ref, queueId) => {
     const s = session.get(ref);
     if (!s) return { ok: false, reason: '这条对话已经不在了（可能已关闭）' };
@@ -1977,7 +2021,18 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     if (!s || typeof s.updateQueue !== 'function') return { ok: false, reason: '会话暂不可用' };
     if (_cloudHandoff.guard(s)) return { ok: false, reason: '请先处理云端交接，再操作本地队列' };
     if (!['resume', 'edit', 'up', 'down', 'before', 'retry-model', 'send-now'].includes(action)) return { ok: false, reason: '不支持的队列操作' };
-    return s.updateQueue(String(id || ''), action, String(value || '').slice(0, 50000));
+    const input = String(value || '').slice(0, 50000);
+    if (action === 'edit') {
+      // Edits retain the original turn's capabilities. Only its attached
+      // desktop may replace the text, subject to the same input checks.
+      if (!require('../access-control/preferences').isTrusted(event) || s.detached || s.attachedWindow?.webContents !== event.sender)
+        return { ok: false, reason: '请在当前会话所属的工作台窗口编辑排队消息。' };
+      const creation = require('./creation-turn.cjs');
+      if (creation.containsTemplate(input)) return { ok: false, reason: creation.templateWarning };
+      const refused = creation.rejectPrivateInput(input);
+      if (refused) return refused;
+    }
+    return s.updateQueue(String(id || ''), action, input);
   });
 
   require('./runtime-selection-ipc').install({ app, ipcMain, session, BrowserWindow, confirmFullAccess,
@@ -2111,7 +2166,7 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     _streamTransport.clear();
     _companionActivity?.dispose();
     _companionActivity = null;
-    _releaseTimers.forEach((t) => clearTimeout(t));
+    _releaseTimers.forEach(({ timer }) => clearTimeout(timer));
     _releaseTimers.clear();
     session.list().forEach(_unwatchOwner);
     artifactRuntime.closeAll();
@@ -2141,7 +2196,6 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
       return { ...result, completion };
     },
     find: id => session.findBySessionId(id),
-    sync: () => _accountSync.flush(),
   };
 }
 module.exports = { install, _skillDirs, _defaultCwd };

@@ -24,7 +24,7 @@
   const loadErrors = new Map();
   let skillEditRevision = 0, connectorEditRevision = 0;
   let connectorScope = 0;
-  let awaitingConnectorAccount = false;
+  const awaitingAccount = new Set();
   const ICON = {
     plugins: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h5a3 3 0 1 1 6 0h4v5a3 3 0 1 1 0 6v4h-5a3 3 0 1 0-6 0H4v-5a3 3 0 1 0 0-6z"/></svg>',
     connections: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 6-6m-4-2 2.5-2.5a4.25 4.25 0 0 1 6 6L17 13m-4 4-2.5 2.5a4.25 4.25 0 0 1-6-6L7 11"/></svg>',
@@ -87,7 +87,7 @@
       isActive: skillPanelActive,
       isDirty: dirty,
       selection: function () { return [...enabled]; },
-      saveSelection: function (selection) { return SoduWorkAPI.setMySkills(selection); },
+      saveSelection: function (selection) { return SoduWorkAPI.setMySkills(selection, data?.skills); },
       onSaved: function (selection, result, unchanged) {
         saved = new Set(Array.isArray(result?.enabled) ? result.enabled : selection);
         if (unchanged) enabled = new Set(saved);
@@ -195,10 +195,13 @@
     }
     async function read(section, fetch, apply) {
       if (onlySection && onlySection !== section) return;
-      if (section === 'connections') {
-        // The plugin page can open before the desktop restores its account.
-        awaitingConnectorAccount = !!SoduWorkAPI.clientAuthSnapshot && !SoduWorkAPI.clientAuthSnapshot()?.user?.id;
-        if (awaitingConnectorAccount) return;
+      if (section === 'skills' || section === 'connections') {
+        // Both directories include local records owned by the restored account.
+        if (SoduWorkAPI.clientAuthSnapshot && !SoduWorkAPI.clientAuthSnapshot()?.user?.id) {
+          awaitingAccount.add(section);
+          return;
+        }
+        awaitingAccount.delete(section);
       }
       const edited = () => section === 'connections' && connectorEdits !== connectorEditRevision;
       try {
@@ -846,13 +849,13 @@
       mcp, data, companyMcp, query, matches, h, ICON, sectionTitle, empty,
       isCurrent, clearSearch,
       refresh: () => isCurrent() && loadCurrent('connections'),
-      onTagsSaved: (kind, id, tags) => {
+      onTagsSaved: (kind, id, tags, localRevision) => {
         connectorEditRevision++;
-        connectorController().applyTags(kind, id, tags);
+        connectorController().applyTags(kind, id, tags, localRevision);
       },
-      onNameSaved: (id, name) => {
+      onNameSaved: (id, name, localRevision) => {
         connectorEditRevision++;
-        connectorController().applyName(id, name);
+        connectorController().applyName(id, name, localRevision);
       },
       openMcpEditor, createConnection, capabilityEditors, editorContext, openModal, closeModal,
       getMcp: () => mcp, toggle: (kind, id) => { connectorEditRevision++; connectorController().toggle(kind, id); },
@@ -885,10 +888,12 @@
     return connectorSync;
   }
   window.addEventListener('soduwork-device-auth', () => {
-    if (awaitingConnectorAccount && panel()?.classList.contains('show')) void loadCurrent('connections');
+    if (awaitingAccount.size && panel()?.classList.contains('show')) {
+      for (const section of [...awaitingAccount]) void loadCurrent(section);
+    }
   });
   window.addEventListener('soduwork-data-scope-changed', () => {
-    awaitingConnectorAccount = false;
+    awaitingAccount.clear();
     loadRevision++; viewRevision++; connectorScope++;
     catalogReady = false; loadErrors.clear();
     loadFlight = null; data = null; mcp = null; runtimeSkills = new Map(); runtimeRevision++; query = '';
@@ -939,6 +944,7 @@
   function openModal(title, sub, body, foot) {
     viewRevision++;
     const layer = ensureModal();
+    layer._cancelPluginReview?.();
     layer.classList.remove('cap-hub-drawer');
     layer._publicationClose = null;
     if (layer.pluginPresentationCleanup) layer.pluginPresentationCleanup.abort();
@@ -971,6 +977,7 @@
     if (layer) {
       const publicationClose = layer._publicationClose;
       layer._publicationClose = null;
+      layer._cancelPluginReview?.();
       layer.connectorDirectoryCleanup?.(); layer.connectorDirectoryCleanup = null;
       layer.hidden = true;
       layer._skillView?.cancel?.();
@@ -1083,6 +1090,26 @@
   window.openConversationConnectorDraft = (ref, target, button) =>
     window.SoduWorkMcpManagement.openConversationDraft(ref, target, button, editorContext());
   window.SoduWorkCapabilities = {
+    reviewSkillDraft: (review, choose, cancel) => capabilityEditors().reviewSkillDraft(review, choose, cancel),
+    reviewPluginDraft(review, choose, cancel) {
+      // Use the local import UI only. The conversation owns revalidation and the write.
+      const layer = window.SoduWorkCapabilityPlugins.openLocalReview(review.preview, pluginContext(), review);
+      const only = layer.querySelector('#capLocalOnly'), launch = layer.querySelector('#capLocalInstall');
+      function release() {
+        layer._cancelPluginReview = null;
+        only.onclick = launch.onclick = null;
+      }
+      function dismiss() { release(); cancel(); }
+      layer._cancelPluginReview = dismiss;
+      only.onclick = () => choose(false);
+      launch.onclick = () => choose(true);
+      return () => {
+        if (layer._cancelPluginReview !== dismiss) return;
+        release();
+        closeModal();
+      };
+    },
+    tryPlugin: item => pluginContext().tryPlugin(item),
     openPlatform: (key, item, onConnected) => SoduWorkConnectorDirectory.openPlatform(key, connectorDirectoryContext(), item, onConnected),
     async openConnectorDirectory() {
       const scope = SoduWorkAPI.taskStorageKey();

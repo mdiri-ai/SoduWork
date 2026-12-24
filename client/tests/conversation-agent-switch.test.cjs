@@ -381,6 +381,18 @@ test('retiring a recovered segment waits for its actual user receipt before free
   assert.equal(segments.read(f.app, row.id).historyRecovery.transcriptTail, undefined);
 });
 
+test('the last turn keeps its receipt warning when an unresolved tool cannot be placed', () => {
+  const { hasUnresolvedToolsInLatestTurn } = require('../main/conversation/tool-terminal-receipts.cjs');
+  const messages = ['user', 'assistant', 'user', 'assistant'].map(role => ({ role }));
+  const check = (...tools) => hasUnresolvedToolsInLatestTurn({ messages, tools });
+  const prior = { state: 'unknown', after: 1 };
+  assert.equal(check(prior, { state: 'done', after: 3 }, { phase: 'preparing', after: 3 }), false);
+  assert.equal(check(prior, { state: 'unknown', after: 2 }), true);
+  assert.equal(check(prior, { state: 'unknown' }), true);
+  assert.equal(check({ state: 'unknown', after: -1 }), true);
+  assert.equal(hasUnresolvedToolsInLatestTurn({ messages: [{ role: 'assistant' }], tools: [prior] }), true);
+});
+
 for (const outcome of ['ended', 'interrupted before restart', 'parallel writes interrupted', 'partial batch interrupted']) test(
   'Pi turn ' + outcome + ' with an unknown publication accepts only new messages in the original chat', async t => {
   const f = fixture(t, { persistPiTurns: true }), actor = identity('alice'), id = 'original-pi';
@@ -464,7 +476,12 @@ for (const outcome of ['ended', 'interrupted before restart', 'parallel writes i
     await history.close();
     await f.restart();
     history = openHistory();
-    assert.equal((await preview()).execution.canContinueOnDevice, true);
+    const next = await preview();
+    assert.equal(next.execution.canContinueOnDevice, true);
+    assert.equal(next.messages.at(-1).text, 'Pi reply');
+    assert.equal(next.tools.find(tool => tool.id === id + ':lost-call').state, 'unknown');
+    assert.notEqual(next.historyRecovery?.reasonCode, 'HISTORY_RETIRED_TOOL_RECEIPT');
+    await assert.rejects(history.exportPortable(id), { code: 'HISTORY_UNRESOLVED_TOOLS' });
     const resumed = await f.bridge.open({ ...options(f), runtimeConversationId: id });
     assert.ok(resumed.ok, resumed.reason);
     assert.equal(resumed.session.sessionId, id);
@@ -798,7 +815,7 @@ test('retired runtime switches preserve the active runtime and transcript withou
 
 const options = f => ({ app: f.app, ref: 'chat-switch', cwd: f.root, identity: identity('alice'), adapterId: 'pi', modelName: 'model-a',
   resolvePlugins: async ids => ({ items: ids.map(pluginId => ({ pluginId, name: 'Meeting', context: 'Fixture plugin context' })) }) });
-async function send(handle, text) { const sent = handle.submit(text, [], {}); assert.equal(sent.accepted, true); const done = await sent.completion; assert.equal(done.ok, true, JSON.stringify(done)); }
+async function send(handle, text, turn = {}) { const sent = handle.submit(text, [], turn); assert.equal(sent.accepted, true); const done = await sent.completion; assert.equal(done.ok, true, JSON.stringify(done)); }
 
 test('a pending Pi archive read cannot publish after the logical conversation switches to another native Agent', async t => {
   const f = fixture(t), opened = await f.bridge.open(options(f)), handle = opened.session;
@@ -1496,7 +1513,7 @@ test('ordinary connector resolver survives Pi -> OpenCode -> Qwen -> Pi without 
   const h = opened.session;
   for (const agent of ['opencode', 'qwen']) {
     assert.equal((await h.selectAgent(agent)).ok, true);
-    await send(h, 'Read without selecting a plugin ' + agent);
+    await send(h, 'Read #fixture', { interactiveConnectors: true, submissionId: 'read-' + agent });
   }
   const notes = f.requests.filter(row => row.op === 'job.dispatch').map(row => row.input.task.note);
   assert.match(notes[0], /SWITCH-CONNECTOR-1/); assert.match(notes[1], /SWITCH-CONNECTOR-2/);

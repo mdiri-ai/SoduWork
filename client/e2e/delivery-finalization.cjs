@@ -258,6 +258,11 @@ if (typeof electron === 'string') {
     assert.deepEqual(await js('packageCounts()'), [1, 1, 0]);
     assert.deepEqual(await js('render();packageCounts()'), [1, 1, 0]);
     report.cases.push('A nested app keeps one install action through two checks and a history switch without a duplicate package');
+    await js(`ctx._outs=[{...manifest,pluginInstalled:true},page,backup(page),backup(manifest)];render();`);
+    assert.deepEqual(await js('packageCounts()'), [1, 0, 0]);
+    assert.deepEqual(await js('render();packageCounts()'), [1, 0, 0]);
+    assert.equal(await js('nchatList.querySelector(".nplugin-draft button:disabled")?.textContent'), '已安装');
+    report.cases.push('An installed app keeps its disabled card without duplicating archived resources in deliveries');
     await js(`renderer.reset();nchatList.innerHTML='';ctx._ref='delayed-calendar';
       ctx._snap={...savedCalendar,messages:savedCalendar.messages.slice(0,2)};
       ctx._outs=[{...page,changedInTurn:true,pluginRelativePath:undefined}];render();`);
@@ -330,8 +335,8 @@ if (typeof electron === 'string') {
       ctx._snap={...catSnapshot,localReplica:true,status:'idle',execution:{readOnly:true}};render();`);
     assert.deepEqual(await imageState(), ['version:cat', 1024, false], 'a passive archive can use the pinned drawing without its live file');
     assert.deepEqual(await js('imageCalls'), [
-      ['pi-local-drawing', 'version:cat', 'image-full'], ['pi-local-drawing', 'version:cat', 'image-full'],
-      ['pi-history-preview', 'version:cat', 'image-full'],
+      ['pi-local-drawing', 'version:cat', 'image'], ['pi-local-drawing', 'version:cat', 'image'],
+      ['pi-history-preview', 'version:cat', 'image'],
     ]);
     const draft = '.soduwork-drafts/cat-chat/小猫.png';
     const draftReply = catReply.replace('"url":"小猫.png"', '"url":' + JSON.stringify(draft));
@@ -345,7 +350,92 @@ if (typeof electron === 'string') {
       ctx._snap={...catSnapshot,messages:[catSnapshot.messages[0],answer(${JSON.stringify(echo)}),...catSnapshot.messages.slice(2)]};render();`);
     assert.equal(await js(`(async()=>{const photo=nchatList.querySelector('[data-output-image="version:cat"] img');
       if(!photo)return false;await decodeDrawing(photo);return photo.naturalWidth===1024&&!nchatList.textContent.includes('代码围栏内写')})()`), true);
-    report.cases.push('A Chinese-named Pi PNG keeps its original pixels through a running or incomplete follow-up, chat switching and archive replay');
+    report.cases.push('A Chinese-named Pi PNG retains its inline preview through a running or incomplete follow-up, chat switching and archive replay');
+    const device = await js(`(async () => {
+      renderer.reset(); nchatList.innerHTML = '';
+      const previous = ctx._api, requests = [];
+      ctx._sessionId = 'synthetic'; ctx._ref = 'device-page-photo'; ctx._outAt = ''; ctx._outs = [];
+      ctx._api = () => ({ ...previous(), outputs: () => {} });
+      ctx._ensure = async (id, ref) => {
+        requests.push([id, ref]);
+        ctx._ref = 'verified-preview'; ctx._snap = { ...ctx._snap, devicePage: false };
+        ctx._outAt = 'verified'; ctx._outs = [catVersion]; render(); return true;
+      };
+      ctx._snap = { localReplica:true, devicePage:true, status:'idle', tools:[],
+        execution:{readOnly:true,canContinueOnDevice:true}, messages:[catSnapshot.messages[0],answer('plain text')] };
+      const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      render(); await paint();
+      const plain = requests.length;
+      ctx._snap.messages[1] = answer(${JSON.stringify(catReply)});
+      render(); render();
+      const waiting = nchatList.querySelectorAll('[data-media-diagnostic="pending"]').length;
+      await paint();
+      const photo = nchatList.querySelector('[data-output-image] img');
+      if (photo) await decodeDrawing(photo);
+      const page = ref => {
+        renderer.reset(); nchatList.innerHTML = '';
+        ctx._outs = []; ctx._outAt = ''; ctx._ref = ref; ctx._snap.devicePage = true; render();
+      };
+      page('device-page-left');
+      ctx._ref = 'another-page';
+      await paint();
+      document.documentElement.classList.add('soduwork-auth-pending');
+      page('device-page-signed-out');
+      await paint();
+      const beforeSignIn = requests.length;
+      document.documentElement.classList.remove('soduwork-auth-pending');
+      await paint();
+      ctx._snap.historyRecovery = { bodyMissing:true };
+      page('device-page-missing');
+      await paint();
+      const manual = nchatList.querySelector('[data-device-details]')?.textContent;
+      delete ctx._snap.historyRecovery;
+      ctx._ensure = async (id, ref) => { requests.push([id, ref]); return false; };
+      page('device-page-unavailable');
+      await paint();
+      const retry = !!nchatList.querySelector('[data-device-details]') &&
+        !nchatList.querySelector('[data-media-diagnostic="pending"]');
+      const state = [plain, waiting, beforeSignIn, requests, photo?.naturalWidth, manual, retry];
+      ctx._api = previous; delete ctx._ensure; delete ctx._sessionId; delete ctx._outAt;
+      return state;
+    })()`);
+    assert.deepEqual(device, [0, 1, 1, [
+      ['synthetic', 'device-page-photo'], ['synthetic', 'device-page-signed-out'], ['synthetic', 'device-page-unavailable'],
+    ], 1024, '加载原始记录', true]);
+    report.cases.push('Device previews wait for sign-in, skip plain text and missing bodies, and offer a manual retry on failure');
+    const evidence = '.soduwork/evidence/tree.png';
+    const deviceImage = async (text, relative = evidence) => js(`(async () => {
+      renderer.reset(); nchatList.innerHTML = '';
+      const previous = ctx._api, requests = [];
+      ctx._sessionId = 'synthetic'; ctx._ref = 'device-page-tree'; ctx._outAt = ''; ctx._outs = [];
+      ctx._api = () => ({ ...previous(), outputs: () => {} });
+      ctx._ensure = async (id, ref) => {
+        requests.push([id, ref]);
+        ctx._ref = 'verified-tree'; ctx._snap = { ...ctx._snap, devicePage: false };
+        ctx._outAt = 'verified';
+        ctx._outs = [{...catVersion, relative:${JSON.stringify(relative)}, name:${JSON.stringify(path.basename(relative))}, processEvidence:true}];
+        render(); return true;
+      };
+      ctx._snap = { localReplica:true, devicePage:true, status:'idle', tools:[],
+        execution:{readOnly:true,canContinueOnDevice:true},
+        messages:[{...user('Draw [tree](tree.png)'),submissionId:'cat'},answer(${JSON.stringify(text)})] };
+      render(); render(); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const photo = nchatList.querySelector('[data-output-image] img');
+      if (photo) await decodeDrawing(photo);
+      ctx._api = previous; delete ctx._ensure; delete ctx._sessionId; delete ctx._outAt;
+      return [requests, photo?.naturalWidth || 0];
+    })()`);
+    for (const reply of ['[tree.png](' + evidence + ')', '![](' + evidence + ')', '成品在 `' + evidence + '`。']) {
+      assert.deepEqual(await deviceImage(reply), [[['synthetic', 'device-page-tree']], 1024], reply);
+    }
+    const spaced = '.soduwork/evidence/Spring Tree.png';
+    assert.deepEqual(await deviceImage('`' + spaced + '`', spaced), [[['synthetic', 'device-page-tree']], 1024]);
+    assert.deepEqual(await deviceImage('![](' + evidence + ')', 'assets/tree.png'), [[['synthetic', 'device-page-tree']], 0]);
+    assert.deepEqual(await deviceImage([
+      'tree.png', '`cat tree.png`', '![tree](https://example.invalid/tree.png)', '[tree](../tree.png)',
+      '[`tree.png`](https://example.invalid/)', '[notes](notes.txt)', '```\ntree.png\n```',
+    ].join('\n\n')), [[], 0]);
+    report.cases.push('Explicit local Markdown images, links and inline paths load only verified evidence, ignoring prose, examples and remote links');
     const drawings = [
       { agent: 'deepseek', request: '画一只可爱的熊猫', name: 'panda.png', status: 'idle', wrapped: true },
       { agent: 'opencode', request: '画一个蜻蜓', name: 'art/蜻蜓_01.png', status: 'incomplete', wrapped: false },

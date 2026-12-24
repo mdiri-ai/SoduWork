@@ -216,6 +216,7 @@ require('./main/library-local.cjs').install({ app, ipcMain, BrowserWindow, shell
 require('./main/pi-session/attachment-materialize').install({ app, ipcMain,
   identityOf: _deviceAuth.authenticatedIdentity, sessionOf: ref => _piSessions.get(String(ref || '')) });
 require('./main/file-type-icons.cjs').install({ app, ipcMain });
+require('./main/personal-skill-ipc.cjs').install({ app, ipcMain });
 _personalPlugins.install({ app, ipcMain, dialog: require('electron').dialog, safeStorage, identityOf: _sessionIdentity });
 _runnerRuntime.setMobileCapabilities(require('./main/mobile-capabilities.cjs').create({
   app, identityOf: _deviceAuth.authenticatedIdentity, conversation: _ordinaryConversations }));
@@ -316,7 +317,7 @@ function openFirstChatSettings(link) {
   else openDeskWindow({ panel: 'workspace', view: _firstChatLinks.view(link) }, null);
 }
 
-/* panel -> BrowserWindow. Standard application entries route to workspace; console and multi remain separate. */
+/* Standard application entries route to the workspace. Task consoles open separately. */
 const _workWindows = new Map();
 const _fileOpenModule = require('./main/file-open.cjs');
 const _fileOpen = _fileOpenModule.create({
@@ -374,7 +375,7 @@ function openDeskWindow(payload, sourceWin) {
   const restored = _geom.restore(saved, spec);
   const bounds = restored || _geom.initial(spec, sourceWin, [..._workWindows.values()]);
   const limits = _geom.limits(spec, bounds);
-  const rendererDirectory = rendererRoot(), titlebarOptions = _workspaceTitlebar.windowOptions(rendererDirectory);
+  const rendererDirectory = rendererRoot(), titlebarOptions = _workspaceTitlebar.windowOptions(rendererDirectory, panel);
   const win = new BrowserWindow({
     ...bounds,
     minWidth: limits.minWidth,
@@ -466,16 +467,22 @@ function openDeskWindow(payload, sourceWin) {
   if (panel === 'workspace') {
     q.view = _workspaceState.valid(p.view) || 'create';
     if (p.workspaceRestore) q.workspaceRestore = p.workspaceRestore;
+    if (q.view === 'history' && p.requirementId) {
+      q.requirementId = String(p.requirementId);
+      if (p.focusApproval === true) {
+        q.focusApproval = '1';
+        if (p.reviewRequestId) q.reviewRequestId = String(p.reviewRequestId);
+        if (p.reviewArtifactId) q.reviewArtifactId = String(p.reviewArtifactId);
+      }
+    }
   } else if (p.view) q.view = String(p.view);
   if (p.taskId) q.taskId = String(p.taskId);
   if (p.providerId) q.providerId = String(p.providerId);
-  if (p.teamEntry) q.teamEntry = String(p.teamEntry);
   if (p.chatId) q.chatId = String(p.chatId);
   if (p.tab) q.tab = String(p.tab);
   if (p.newSession) q.newSession = '1';
   if (p.createRequirement === true) q.createRequirement = '1';
   if (p.approvalId) q.approvalId = String(p.approvalId);
-  if (p.console) q.console = '1';
   // Deliver a prefilled draft over IPC once the new workspace can receive it.
   if (panel === 'workspace' && ((p.newSession && typeof p.prefill === 'string' && p.prefill) ||
       (p.view === 'agents' && p.runnerId && p.agentKey && ['model', 'account', 'cli'].includes(p.mode)))) win._pendingDeskTarget = p;
@@ -719,7 +726,11 @@ if (!gotTheLock) {
   });
 
   _fileOpen.fromCommand(process.argv, process.cwd());
-  app.whenReady().then(() => {
+  // Finish any legacy header replacements before the first catalog snapshot.
+  // Bound the startup pass; remaining files can be handled on a later launch.
+  const compact = require('./main/conversation/runtime-segments')
+    .compactHistory(app, { budgetMs: 2500 }).catch(() => {});
+  Promise.all([app.whenReady(), compact]).then(() => {
     if (!_linuxStartup.showRecovery({ app, BrowserWindow, safeStorage, onUnlock: startDesktop })) startDesktop();
     if (!app.isPackaged && process.env.SODUWORK_SOURCE_SESSION === '1' && process.env.SODUWORK_USER_DATA) {
       require('./main/source-workspace-activation.cjs').listen(app, () => {
@@ -812,8 +823,8 @@ app.on('window-all-closed', () => {
  */
 
 /*
- * Open or focus a native workspace or terminal window. Workspace pages use panel=workspace
- * and view; terminals use console or multi. taskId optionally selects a task.
+ * Open or focus a native window. Workspace pages use panel=workspace and view.
+ * Task consoles use panel=console and taskId.
  */
 ipcMain.on('open-desk-window', (event, payload) => {
   try {
