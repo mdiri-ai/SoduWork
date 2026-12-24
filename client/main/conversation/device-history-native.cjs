@@ -7,6 +7,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const MAX_BYTES = 128 * 1024 * 1024;
 const PARSE_GUARD_INTERVAL_MS = 250;
+const PI_TAIL_BACKOFF_MS = Object.freeze([100, 300, 700, 1500]);
+const PI_TAIL_STABLE_LIMIT = 2;
 const EMPTY_JOURNAL = crypto.createHash('sha256').digest('hex');
 const failure = (code, message) => Object.assign(Error(message), { code });
 const stamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -130,14 +132,29 @@ function extendsPiArchive(bytes, revision, previous) {
   }
   return false;
 }
-async function readPiArchive(app, session, id, guard, previous, knownOversizedPath) {
+async function readPiArchive(app, session, id, guard, previous, knownOversizedPath, options = {}) {
   // A reader can observe the final JSONL record mid-append. Reopen the file
   // for each attempt, preserving all identity, ownership and prefix checks.
-  const backoff = [60, 180];
+  // Native Pi writes append JSONL in small chunks. Give the writer a bounded
+  // window to finish the final record before exposing an incomplete-history
+  // recovery state. Only a syntactically incomplete final line is retried;
+  // malformed interior records still fail closed immediately.
+  const retryDelays = options?.retryDelays;
+  const backoff = Array.isArray(retryDelays) && retryDelays.every(value => Number.isFinite(value) && value >= 0)
+    ? retryDelays : PI_TAIL_BACKOFF_MS;
+  let lastTailStamp = '', stableTailReads = 0;
   for (let attempt = 0; ; attempt++) {
     try { return await readPiSnapshot(app, session, id, guard, previous, knownOversizedPath); }
     catch (error) {
       if (!error.incompletePiTail || attempt >= backoff.length) throw error;
+      const tailStamp = error.incompletePiTailStamp || '';
+      if (tailStamp && tailStamp === lastTailStamp) stableTailReads++;
+      else { lastTailStamp = tailStamp; stableTailReads = 0; }
+      // A writer that has not changed the archive for several fresh reads is
+      // not making progress. Stop early rather than repeatedly parsing a
+      // permanently torn 128 MB file, while still allowing two intervals for
+      // a slow append to finish.
+      if (stableTailReads >= PI_TAIL_STABLE_LIMIT) throw error;
       await new Promise(resolve => setTimeout(resolve, backoff[attempt]));
       guard();
     }
@@ -174,8 +191,10 @@ async function readPiSnapshot(app, session, id, guard, previous, knownOversizedP
     try { entries.push(JSON.parse(line)); }
     catch (_) {
       const error = failure('NATIVE_HISTORY_UNAVAILABLE', '原生档案尚未完整写入，请稍后重试');
-      if (index === lines.length - 1 && entries[0]?.type === 'session' && entries[0]?.id === id)
+      if (index === lines.length - 1 && entries[0]?.type === 'session' && entries[0]?.id === id) {
         error.incompletePiTail = true;
+        Object.defineProperty(error, 'incompletePiTailStamp', { value: stamp(before) });
+      }
       throw error;
     }
     if (entries.length % 500 === 0) {
