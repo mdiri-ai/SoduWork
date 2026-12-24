@@ -1,6 +1,6 @@
 # SoduWork 第三方声明
 
-**简体中文** · [English](NOTICE.md) · [文档导航](docs/README.zh-CN.md)
+**简体中文** · [English](NOTICE.md) · [Tiếng Việt](NOTICE.vi.md) · [文档导航](docs/README.zh-CN.md)
 
 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 适用于 MDiRi 自有或已获授权按该协议发布的内容。[原 MIT 声明](third-party/licenses/soduwork-legacy-MIT.txt) 仅适用于此前已按 MIT 发布的内容。除非权利人同意变更，既有贡献保留原许可。
 
