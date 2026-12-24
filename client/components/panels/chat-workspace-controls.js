@@ -216,10 +216,10 @@ function restoreFileView(tab) {
     }
 
 function canEditFile(file) {
-      if (!file && !ctx.WB?.historyPreview && !file.archivedReadOnly || file.readSnapshot || file.taskId || !(file.path || file.relative)) return false;
-      // Markdown preview can return only a prefix of a large file. Its source
-      // remains readable, but must not overwrite the full document with that prefix.
-      return !(ctx.WB.previewTooBig && ctx.WB.previewKey === previewKey(file) && ctx.previewKind(file) === 'markdown');
+      if (!file || ctx.WB?.historyPreview || file.archivedReadOnly || file.readSnapshot || file.taskId || !(file.path || file.relative)) return false;
+      // Previewing a large file returns only a prefix. Its source remains
+      // readable, but must not overwrite the full document with that prefix.
+      return !(ctx.WB.previewTooBig && ctx.WB.previewKey === previewKey(file));
     }
 
 function isCodeFile(file) {

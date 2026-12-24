@@ -481,3 +481,71 @@ test('a retained website uses its journal revision even after the original works
     }
   }
 });
+
+test('canEditFile guards missing tabs, archived revisions, history previews, and truncated non-Markdown files', async () => {
+  const f = fixture('C:/project', false), writes = [];
+  f.window.soduWorkAPI.conversationSession.writeOutput = (ref, target, text) => {
+    writes.push({ ref, target, text });
+    return Promise.resolve({ ok: true });
+  };
+
+  // 1. Clicking save with no active tab must not throw TypeError or write.
+  assert.doesNotThrow(() => f.click('data-wb-code-save'));
+  assert.equal(writes.length, 0);
+
+  // 2. Archived read-only revision must remain read-only and never write.
+  const archived = artifact('app.js', { primary: false, archivedReadOnly: true });
+  f.render(journal('app.js'), [archived]);
+  f.wb.openOutput(archived.artifactId);
+  await f.flush();
+  if (f.reads.length) {
+    f.reads.at(-1).resolve({ ok: true, text: 'console.log(1);' });
+    await f.flush();
+  }
+  assert.equal(f.textarea.readOnly, true);
+  assert.doesNotMatch(f.body.innerHTML, /data-wb-code-save(?![^>]*hidden)/);
+  f.click('data-wb-code-save');
+  await f.flush();
+  assert.equal(writes.length, 0);
+
+  // 3. Local history replica (historyPreview === true) must keep opened files read-only.
+  const hist = fixture('C:/project', false), histWrites = [];
+  hist.window.soduWorkAPI.conversationSession.writeOutput = (ref, target, text) => {
+    histWrites.push({ ref, target, text });
+    return Promise.resolve({ ok: true });
+  };
+  const histFile = artifact('app.js', { primary: false });
+  hist.render({ ...journal('app.js'), localReplica: true }, [histFile]);
+  hist.wb.openOutput(histFile.artifactId);
+  await hist.flush();
+  if (hist.reads.length) {
+    hist.reads.at(-1).resolve({ ok: true, text: 'console.log(2);' });
+    await hist.flush();
+  }
+  assert.equal(hist.textarea.readOnly, true);
+  assert.doesNotMatch(hist.body.innerHTML, /data-wb-code-save(?![^>]*hidden)/);
+  hist.click('data-wb-code-save');
+  await hist.flush();
+  assert.equal(histWrites.length, 0);
+
+  // 4. Truncated non-Markdown source preview must remain read-only so Save cannot overwrite disk with a prefix.
+  const big = fixture('C:/project', false), bigWrites = [];
+  big.window.soduWorkAPI.conversationSession.writeOutput = (ref, target, text) => {
+    bigWrites.push({ ref, target, text });
+    return Promise.resolve({ ok: true });
+  };
+  const bigSnap = journal('app.js'), bigFile = artifact('app.js', { primary: false });
+  Object.assign(bigSnap.fileChanges.files[0].after, { text: '// prefix', textTruncated: true });
+  big.render(bigSnap, [bigFile]);
+  big.wb.openOutput(bigFile.artifactId);
+  await big.flush();
+  assert.equal(big.reads.length, 1);
+  big.reads[0].resolve({ ok: true, text: '// truncated prefix', tooBig: true });
+  await big.flush();
+  assert.equal(big.textarea.readOnly, true);
+  assert.match(big.body.innerHTML, /ncw-truncated/);
+  assert.doesNotMatch(big.body.innerHTML, /data-wb-code-save(?![^>]*hidden)/);
+  big.click('data-wb-code-save');
+  await big.flush();
+  assert.equal(bigWrites.length, 0);
+});
