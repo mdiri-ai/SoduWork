@@ -881,3 +881,74 @@ test('oversized acceptance context is compacted without losing review metadata',
   assert.equal(f.calls.length, 2);
   assert.ok(f.calls.every(c => !c.body));
 });
+
+
+test('deferred review saves a pending card and supplies evidence when restarted', async t => {
+  const f = fixture(t, { supportsDeferredAcceptance: true });
+  const request = async (identity, route, body) => body
+    ? { ok: true, verdict: 'deferred', closed: false, rework: null } : f.context;
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' }, runtime: f.runtime, request });
+  assert.match(turn.text, /没有 fail 但存在 blocked 时选择 defer/);
+  assert.ok(turn.text.includes('唯一验收报告路径是 ' + JSON.stringify(turn.reportPath)));
+  assert.match(turn.text, /从上述唯一路径读回/);
+  const report = { verdict: 'defer', summary: 'Preview unavailable',
+    checks: [{ criterion: 'c1', result: 'blocked', evidence: 'Start the preview service' }] };
+  fs.writeFileSync(turn.reportPath, JSON.stringify(report));
+  await turn.afterTurn('completed');
+  assert.match(f.notices[0][1], /验收暂缓卡/);
+  assert.doesNotMatch(f.notices[0][1], /本人的验收已通过/);
+  f.context.previousAcceptanceReport = report;
+  const next = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' }, runtime: f.runtime, request });
+  assert.match(next.text, /Start the preview service/);
+  assert.match(next.text, /重新核验全部标准/);
+});
+
+test('old Hub cannot receive blocked reports', async t => {
+  const f = fixture(t);
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' }, runtime: f.runtime, request: f.request });
+  fs.writeFileSync(turn.reportPath, JSON.stringify({ verdict: 'defer', summary: 'Offline',
+    checks: [{ criterion: 'c1', result: 'blocked', evidence: 'Restore service' }] }));
+  await assert.rejects(turn.afterTurn('completed'), /不支持暂缓验收/);
+  assert.equal(f.calls.filter(c => c.body).length, 0);
+});
+
+test('report parser rejects approval of blocked checks and deferral of failures', t => {
+  const f = fixture(t);
+  const file = path.join(f.cwd, 'report.json');
+  for (const [verdict, result] of [['approve', 'blocked'], ['defer', 'fail'], ['defer', 'pass'], ['reject', 'pass']]) {
+    fs.writeFileSync(file, JSON.stringify({ verdict, summary: 'Review', checks: [{ criterion: 'c1', result, evidence: 'Observed result' }] }));
+    assert.throws(() => require('../main/pi-session/acceptance-turn').reportOf(file, f.context.criteria));
+  }
+});
+
+
+test('deferred review rejects invalid receipts and retries without duplicating a saved decision', async t => {
+  const f = fixture(t, { supportsDeferredAcceptance: true });
+  let receipt = { verdict: 'deferred', closed: false }, writes = 0, archives = 0;
+  const request = async (identity, route, body) => {
+    if (!body) return f.context;
+    writes++;
+    return receipt;
+  };
+  const append = f.runtime.handle.appendTaskMessage;
+  f.runtime.handle.appendTaskMessage = (...args) => {
+    if (++archives === 1) throw Error('archive unavailable');
+    return append(...args);
+  };
+  const turn = await prepare({ identity: {}, taskId: 't', requested: { acceptanceMode: 'auto' }, runtime: f.runtime, request });
+  fs.writeFileSync(turn.reportPath, JSON.stringify({ verdict: 'defer', summary: 'Offline',
+    checks: [{ criterion: 'c1', result: 'blocked', evidence: 'Restore service' }] }));
+  for (const invalid of [{ verdict: 'deferred', closed: false },
+    { ok: true, verdict: 'approved', closed: true }, { ok: true, verdict: 'deferred', closed: true }]) {
+    receipt = invalid;
+    await assert.rejects(turn.afterTurn('completed'), /无法读取会话确认回执/);
+    assert.equal(archives, 0);
+  }
+  receipt = { ok: true, verdict: 'deferred', closed: false };
+  await assert.rejects(turn.afterTurn('completed'), /archive unavailable/);
+  const savedWrites = writes;
+  await Promise.all([turn.afterTurn('completed'), turn.afterTurn('completed')]);
+  assert.equal(writes, savedWrites);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0][1], /验收暂缓卡/);
+});
