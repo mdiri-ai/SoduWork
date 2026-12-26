@@ -10,7 +10,7 @@ const sync = main.slice(main.indexOf('function _syncOverlayInputNow('), main.ind
 test('native region dedup keeps show/reload recovery and failed-apply retries working', () => {
   const calls = [];
   let fail = false;
-  const scope = { _overlayShape:shape, _overlayShapeEnabled:false, _appliedOverlayShape:[], NATIVE_SHAPE:true, x11:false,
+  const scope = { viewport:null, _overlayShape:shape, _overlayShapeEnabled:false, _appliedOverlayShape:[], NATIVE_SHAPE:true, x11:false,
     _overlayShapeRevision:0, _overlayAwaitingShape:false, _overlayShapeReported:false, _lastOverlayRects:[],
     _overlayContentSize:()=>({width:1920,height:1080}), _startOverlayInputGuard(){}, _syncOverlayInputNow(){},
     _setOverlayInputIgnored(){},console:{error(){}},
@@ -63,7 +63,7 @@ test('dynamic passthrough accepts regions without setShape and parks on reload',
 
 test('dynamic input guard accepts the cursor inside any component and ignores elsewhere', () => {
   const cursor = { x:10, y:10 };
-  const scope = { _overlayShape:shape, _overlayGeometry:geometry, _overlayDragging:false, _emergencyMode:false, _overlayAwaitingShape:false, _overlayShapeEnabled:true,
+  const scope = { viewport:null, _overlayShape:shape, _overlayGeometry:geometry, _overlayDragging:false, _emergencyMode:false, _overlayAwaitingShape:false, _overlayShapeEnabled:true,
     _overlayInputRects:[], _overlayPetPriorityRects:[], NATIVE_SHAPE:false,
     screen:{ getCursorScreenPoint:()=>cursor },
     _isPointOverWorkWindow:()=>false,
@@ -96,7 +96,7 @@ test('dynamic input guard accepts the cursor inside any component and ignores el
 test('native platforms guard transparent gaps without disabling visible components', () => {
   const decisions = [];
   let cursor = { x: 10, y: 10 };
-  const scope = { _overlayShape:shape, _overlayGeometry:geometry, _overlayDragging:false, _emergencyMode:false, _overlayShapeEnabled:true,
+  const scope = { viewport:null, _overlayShape:shape, _overlayGeometry:geometry, _overlayDragging:false, _emergencyMode:false, _overlayShapeEnabled:true,
     _overlayAwaitingShape:false,
     _overlayPetPriorityRects:[],
     _overlayInputRects:[{x:1800,y:900,width:72,height:132},{x:1880,y:300,width:36,height:500}],

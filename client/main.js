@@ -72,7 +72,7 @@ const _attachmentFiles = require('./main/attachment-files');
 const _libraryExternal = require('./main/library-external.cjs');
 const _personalPlugins = require('./main/personal-plugins');
 const _desktopOverlay = require('./main/desktop-overlay.cjs').create({
-  app, BrowserWindow, ipcMain, screen, globalShortcut, Notification, powerMonitor,
+  app, BrowserWindow, WebContentsView, ipcMain, screen, globalShortcut, Notification, powerMonitor,
   getRendererRoot: rendererRoot, getIcon: _appIcon, translate: _nativeText,
   /* The transparent overlay must yield every point covered by a visible SoduWork window,
      including detached application/composer windows that are not in _workWindows. */
