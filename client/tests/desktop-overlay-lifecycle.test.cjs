@@ -846,6 +846,55 @@ test('a captured press keeps fast movement outside its last region, then restore
   assert.equal(win.ignored, true);
 });
 
+test('idle input guard only reads work-window bounds where overlap changes the decision', t => {
+  const h = harness(t), win = h.controller.createWindow();
+  h.ready(win); h.timers.tick(0);
+  const work = new win.constructor({ x: 0, y: 0, width: 900, height: 800, show: true });
+  let reads = 0;
+  work.getBounds = () => { reads++; return work.bounds; };
+  h.workWindows.push(work);
+  h.timers.tick(1000);
+  assert.equal(reads, 0, 'transparent desktop space already passes clicks through');
+  h.screen.cursor = { x: 110, y: 110 };
+  h.timers.tick(40);
+  assert.ok(reads > 0);
+  assert.equal(win.ignored, true, 'an overlapping workspace still wins');
+  work.bounds.x = 500;
+  h.timers.tick(40);
+  assert.equal(win.ignored, false, 'moving a work window is detected even with a stationary cursor');
+  const target = [{ x: 100, y: 100, width: 60, height: 180 }];
+  work.bounds.x = 0;
+  h.send('window-set-overlay-shape', win, target, h.query('window-get-overlay-shape', win).revision, target, target);
+  reads = 0;
+  h.timers.tick(1000);
+  assert.equal(reads, 0);
+  assert.equal(win.ignored, false, 'exact priority targets still receive input');
+});
+
+test('hidden and passive overlays stop polling and restore a single guard when interactive', t => {
+  const h = harness(t), win = h.controller.createWindow();
+  const guards = () => [...h.timers.pending.values()].filter(job => job.interval === 40).length;
+  assert.equal(guards(), 0);
+  h.ready(win); h.timers.tick(0);
+  assert.equal(guards(), 1);
+  h.controller.hide();
+  assert.equal(guards(), 0);
+  h.screen.cursor = { x: 110, y: 110 };
+  h.controller.show();
+  assert.equal(win.ignored, false);
+  assert.equal(guards(), 1);
+  h.timers.tick(0);
+  const visible = [{ x: 100, y: 100, width: 60, height: 180 }];
+  const revision = h.query('window-get-overlay-shape', win).revision;
+  h.send('window-set-overlay-shape', win, [], revision, visible);
+  assert.equal(win.visible, true);
+  assert.equal(win.ignored, true);
+  assert.equal(guards(), 0, 'visual feedback alone requires no input polling');
+  h.send('window-set-overlay-shape', win, visible, revision);
+  assert.equal(guards(), 1);
+  assert.equal(win.ignored, false);
+});
+
 test('native capture skips cursor and DPI work on region reports and guard ticks until release', t => {
   const h = harness(t), win = h.controller.createWindow();
   h.ready(win);

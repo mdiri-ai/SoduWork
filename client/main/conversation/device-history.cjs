@@ -104,6 +104,12 @@ function create({ app, session, store, resolve, guard, authorize, authorizeConti
     if (images) localArtifactHistory = await recoverImages(row, data, localArtifactHistory, check, createdOriginals);
     current();
     if (localArtifactHistory === data.localArtifactHistory) return data;
+    if (data.deferredHistoryImages) {
+      const complete = await store.deviceHistory(row.id);
+      current();
+      if (!complete || complete.digest !== data.digest) throw historyChanged();
+      data = complete;
+    }
     const { digest: oldDigest, savedAt, ...body } = data;
     const updated = { ...body, localArtifactHistory };
     let result;
@@ -515,7 +521,7 @@ function create({ app, session, store, resolve, guard, authorize, authorizeConti
     if (retry) retry.check(row);
     if (!row || row.deleted || row.cached) return null;
     const check = readGuard(row, verify); check();
-    const priorBody = await store.deviceHistory(row.id);
+    const priorBody = await store.deviceHistory(row.id, { preview: options.previewImages === true });
     check(priorBody?.historyProtection ? { historyProtection: priorBody.historyProtection } : undefined);
     let data = priorBody;
     if (data?.snapshot?.messages && data.digest) indexedMessages.set(data.snapshot.messages, data.digest);
@@ -589,7 +595,7 @@ function create({ app, session, store, resolve, guard, authorize, authorizeConti
           checkSource: retry?.check,
           idlePi: continuationPreview && manifest?.active?.adapterId === 'pi' && manifest.active.started === false
             ? session.findBySessionId?.(row.id) : options.idlePi,
-        }, priorBody);
+        }, priorBody?.deferredHistoryImages ? undefined : priorBody);
         refreshed = true;
         if (checkTail || continuationPreview) inspected = false;
       }
@@ -661,7 +667,10 @@ function create({ app, session, store, resolve, guard, authorize, authorizeConti
           await archive.retire(profile, row.id, prior.archive, updated.archive, !!result?.ok).catch(() => {});
         }
         if (!result.ok) throw Object.assign(Error('历史记录已变化，请重新读取'), { code: 'HISTORY_CONCURRENT_UPDATE' });
-        data = { ...data, localArtifactHistory: updated, digest: result.digest };
+        const snapshot = data.deferredHistoryImages ? { ...data.snapshot,
+          tools: data.snapshot.tools.map(tool => tool?.detailsDeferred && tool.detailVersion === oldDigest
+            ? { ...tool, detailVersion: result.digest } : tool) } : data.snapshot;
+        data = { ...data, snapshot, localArtifactHistory: updated, digest: result.digest };
         check();
         artifactsChanged(row.id, prior, updated);
       }

@@ -42,6 +42,43 @@ function overlay() {
   return { ctx, pet, timers, actors, listeners, fire, sync: ctx.CompanionHost.sync };
 }
 
+test('only a visible static face blinks, without invalidating the native overlay geometry', () => {
+  const { ctx, sync, pet, timers, listeners, fire } = overlay();
+  ctx.cfg.petStyleId = 'soduwork-logo';
+  const classes = new Set();
+  let lids = false;
+  const svg = { querySelector: selector => selector === '.lid' && lids,
+    classList: { add: value => classes.add(value), remove: value => classes.delete(value) } };
+  ctx.document.getElementById = id => id === 'petSvg' ? svg : pet;
+  sync();
+  assert.equal(timers.size, 0, 'art without eyelids does not schedule a blink');
+  lids = true;
+  sync(); sync();
+  const blink = () => {
+    assert.equal(timers.size, 1);
+    const [delay] = timers.values();
+    assert.ok(delay >= 3000 && delay <= 7500);
+    fire(delay);
+    assert.equal(classes.has('blinking'), true);
+    assert.equal(pet.classList.contains('blinking'), false);
+  };
+  blink();
+  fire(130);
+  assert.equal(classes.has('blinking'), false);
+  blink();
+  listeners.nativeVisibility(false);
+  assert.equal(timers.size, 0);
+  assert.equal(classes.has('blinking'), false);
+  listeners.nativeVisibility(true);
+  ctx.document.hidden = true; listeners.visibilitychange();
+  assert.equal(timers.size, 0);
+  ctx.document.hidden = false; listeners.visibilitychange();
+  blink();
+  ctx.cfg.petVisible = false; sync();
+  assert.equal(timers.size, 0);
+  assert.equal(classes.has('blinking'), false);
+});
+
 test('the ball and body receive clicks without reserving the gap between them', () => {
   const { ctx, sync, actors, pet } = overlay();
   ctx.cfg.petStyleId = 'basketball-chick';

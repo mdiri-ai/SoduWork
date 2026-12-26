@@ -116,6 +116,9 @@
       }
       return;
     }
+    // Compare complete Markdown blocks in Chromium. An appended token usually
+    // changes only the final paragraph, even in a reply with thousands of nodes.
+    if (current.isEqualNode(next)) return;
     for (const attr of Array.from(current.attributes)) {
       if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
     }

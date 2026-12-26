@@ -501,14 +501,20 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
     app, identityOf: sendIdentityOf || identityOf, request: taskInput.request,
   });
   _usage = usageReporter.createUsageReporter({ app, identityOf, onQuotaExceeded });
-  _localUsage = require('../agent-runtime/local-usage.cjs').createLocalUsage(app);
-  ipcMain.handle('pi-session-local-usage', (event, days) => {
-    if (!require('../access-control/preferences').isTrusted(event)) throw Error('仅工作台可以读取个人用量');
+  _localUsage = require('../agent-runtime/local-usage.cjs').createDesktopUsage(app);
+  ipcMain.handle('pi-session-local-usage', async (event, days) => {
+    const { isTrusted } = require('../access-control/preferences');
+    if (!isTrusted(event)) throw Error('仅工作台可以读取个人用量');
     const auth = require('../device-auth');
     const identity = auth.identity(app);
     const accountScope = auth.localOwner(app);
     if (!identity || !accountScope) throw Error('请先登录这台电脑');
-    const report = _localUsage.read({ hub: identity.hub, clientId: identity.clientId, accountScope }, days);
+    const { hub, clientId } = identity, epoch = auth.historyEpoch(identity);
+    const report = await _localUsage.read({ hub, clientId, accountScope }, days);
+    if (!isTrusted(event)) throw Error('仅工作台可以读取个人用量');
+    const current = auth.identity(app);
+    if (current?.hub !== hub || current.clientId !== clientId || auth.localOwner(app) !== accountScope ||
+        auth.historyEpoch(current) !== epoch) throw Error('账号已切换，请在当前账号重新打开用量');
     // Resolve display labels only for the current desktop view. The usage
     // database and Hub reporter never need provider addresses or wire names.
     if (report.byAgent.some(row => row.modelRef)) {
@@ -2261,7 +2267,7 @@ function install({ app, ipcMain, BrowserWindow, identityOf, sendIdentityOf, capa
   let persistenceClose = null;
   const disposePersistence = () => {
     if (!persistenceClose) persistenceClose = Promise.allSettled([
-      contentMigration.close(), _accountSync.close(), _sharedHistory?.close(), _usage?.persist?.(), localForks.close(),
+      contentMigration.close(), _accountSync.close(), _sharedHistory?.close(), _usage?.persist?.(), _localUsage?.close(), localForks.close(),
     ]).then(results => {
       if (results.some(result => result.status === 'rejected'))
         console.warn('[conversation] Pending local data could not be saved before exit');

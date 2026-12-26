@@ -43,9 +43,13 @@ const _piSessionIpc = require('./main/pi-session/ipc');
 require('./main/native-theme.cjs').install({ BrowserWindow, ipcMain });
 require('./main/screenshot-service.cjs').install({ getRendererRoot: rendererRoot });
 const _piSessions = require('./main/agent-runtime/pi-session-bridge');
-let _conversationWarmup;
+const _desktopHost = require('./main/desktop-host.cjs').desktop;
+app.once('will-quit', () => {
+  void _desktopHost.close(() => _piSessions.dispose()).catch(error => console.warn('[desktop] shutdown', error));
+});
+const _conversationWarmup = require('./main/desktop-plugins/conversation-warmup.cjs').createWarmupBridge(_desktopHost.context);
 function _pauseRunnerForIdentityChange() {
-  _conversationWarmup?.reset();
+  _conversationWarmup.reset();
   _piSessions.invalidateRuntimes();
   _runnerRuntime.pauseForHubChange();
 }
@@ -54,7 +58,7 @@ const _catalogChanges = require('./main/agent-runtime/catalog-changes.cjs').crea
   invalidateModels: () => {
     require('./main/pi-session/model-config').invalidate();
     require('./main/agent-runtime/process-session').invalidateModels();
-    _conversationWarmup?.refresh();
+    _conversationWarmup.refresh();
   },
 });
 require('./main/agent-runtime/process-session').installLifecycle(app, powerMonitor);
@@ -759,24 +763,30 @@ if (!gotTheLock) {
   });
 
   function startDesktop(credentials) {
+    _desktopHost.mount((_ctx, plugins) => installDesktop(credentials, plugins), {
+      pluginStateFile: path.join(app.getPath('userData'), 'desktop-plugins.json'),
+    });
+  }
+
+  function installDesktop(credentials, plugins) {
     if (_linuxModelStorage) _linuxModelStorage.bindVault(credentials);
     _deviceAuth.install({ app, ipcMain, safeStorage, credentials, onAuthUnavailable: _pauseRunnerForIdentityChange });
     _runnerRuntime.install({ app, ipcMain, identityOf: _deviceAuth.identity, sessionOf: _deviceAuth.session,
       canConnect: _deviceAuth.canConnect, localOwnerOf: _deviceAuth.localOwner, onSessionIssued: _deviceAuth.onSessionIssued,
-      onStarted: () => _conversationWarmup?.runnerStarted() });
+      onStarted: () => _conversationWarmup.runnerStarted() });
     /*
      * Adopt the Runner-managed office engine so client probes and child processes use the same
      * installation. Missing engines must not block startup.
      */
     try { _officeEngine.syncManagedOfficeCliEnv(); }
     catch (e) { console.warn('[office] managed engine adoption skipped:', e && e.message); }
-    _conversationWarmup = require('./main/agent-runtime/conversation-warmup.cjs').install({
+    _conversationWarmup.register(plugins, () => ({
       app, auth: _deviceAuth, pi: require('./main/agent-runtime/process-session'), session: _piSessions,
       resources: async () => ({
         skillDirs: await require('./main/conversation/skill-roots').discoverAsync(app),
         cwd: _piSessionIpc._defaultCwd(app),
       }),
-    });
+    }));
     _workspaceTitlebar.installMenu();
     _desktopOverlay.start();
     ensureAutostartDefault();

@@ -50,7 +50,8 @@ function recoveryOptions(session, model, options) {
     ['zai', 'deepseek', 'qwen', 'qwen-chat-template', 'openrouter', 'together', 'string-thinking'].includes(format);
   if (explicitOff && levels.includes('off')) {
     result.reasoning = undefined;
-  } else if (model.compat?.supportsReasoningEffort) {
+  } else if (model.compat?.supportsReasoningEffort || format === 'openrouter') {
+    // OpenRouter uses reasoning.effort independently of reasoning_effort.
     result.reasoning = recoveryEffort(model, levels, options?.reasoning);
   }
   return result;

@@ -163,6 +163,22 @@ In `client/`, run `node e2e/conversation-creation.cjs` to exercise a new databas
 
 ## Source map
 
+The Electron main process shares a Cordis root between the Agent registry and the `soduwork-desktop` plugin. Preflight, the instance lock and credential recovery stay in the bootstrap code. The desktop mounts once its credentials are ready. The existing bridge drains sessions before releasing its adapter scopes. Closing a borrowed runtime host leaves unrelated plugins running.
+
+### Built-in desktop plugins
+
+After mounting, trusted main-process modules use `desktop.plugins` from `main/desktop-host.cjs`. Only code shipped with the client registers initializers. Preferences supply no executable paths. This interface has no renderer IPC or third-party package loader.
+
+Use `plugins.register(manifest, apply)` with a unique ID, a three-part numeric version, `apiVersion: 1` and Cordis service names for dependencies. See the [warmup manifest](main/desktop-plugins/conversation-warmup.plugin.json). A missing required service suspends activation until it returns. Read optional services with `ctx.get(name)` at call time. They can change without restarting the plugin. The default is enabled. Put expensive imports inside `apply(ctx, config, signal)` and bind services with `ctx.set`.
+
+Use `ctx.on('dispose', fn)` for synchronous cleanup. For asynchronous work, honor the abort signal and return the cleanup function from the initializer, which may itself be async. The manager waits for returned cleanup before reusing the same ID. Use `setEnabled(id, boolean)`, `configure(id, object)`, `reload(id)` or `unregister(id)` outside lifecycle callbacks. Wait for `plugins.idle()` before inspecting `plugins.list()`. Startup time, CPU time and heap changes describe the process during initialization, so concurrent work can affect them.
+
+The profile stores non-sensitive settings in `desktop-plugins.json` only after a change. Keep credentials in the existing credential store. Unregistering preserves preferences unless passed `{ forget: true }`. The first managed plugin, `conversation-warmup`, prepares SDK and model resources. Disabling it leaves chat and Agent registration available. Run `node --expose-gc e2e/desktop-plugin-lifecycle.cjs` from `client/` for the offline reload and cleanup check.
+
+### Agent adapters and source locations
+
+The `dsh` catalog entry provides `soduWorkDsh` to trusted main-process plugins for capability discovery. Execution still goes through the Runner and ACP. DSH uses its own Cordis loader. From `client/`, run `node e2e/dsh-cordis-plugin.cjs "<installed @deepseek-ai/dsh package directory>"` to check a local installation with a temporary sample plugin. This optional test checks configuration, invocation and cleanup without a model or an account. It does not install plugins into the desktop.
+
 | Location | Responsibility |
 | --- | --- |
 | `main.js`, `main/` | Application lifecycle, native windows, device identity, updates, files, and execution runtimes; overlay lifecycle is in `main/desktop-overlay.cjs` |
@@ -336,6 +352,8 @@ Temporary chats get separate directories. Set `SODUWORK_FORK_SHARED=1` to allow 
 For isolated Electron tests, set the local, shared, memory and recall flags above, `SODUWORK_FORK_E2E=1`, `SODUWORK_FORK_WORKER=1` and `SODUWORK_FORK_FILES=1`. Point `SODUWORK_TEST_PYTHON` at Python with the Hub test dependencies. Run `node e2e/sidebar-chat-menu.cjs`. Use either `SODUWORK_FORK_SCRATCH=1` for temporary chats or the worktree flag for the Git case. The tests use a synthetic account, a deterministic provider and an isolated recycle directory.
 
 ## Local conversation history and access
+
+New or updated SQLite snapshots keep large, canonical base64 tool images as binary data keyed by conversation and content hash. A text window reads image counts. Opening an image checks the recorded generation and the requested bytes. Complete reads reconstruct and verify the original snapshot digest. Existing inline snapshots stay readable and are converted on a changed save. No bulk rewrite or automatic disk compaction runs at startup. Older desktop builds cannot decode the new compact records. Keep a backup of the profile before testing a downgrade.
 
 Ordinary conversations, requirement conversations and schedules targeting a personal computer keep their messages, tool receipts and workspace on the executing computer. The Hub owns the business requirement, versioned schedule definition, run status and explicitly submitted deliverables. Cloud conversations use cloud storage. A desktop can authorize another paired desktop to view its history through a directional read-only connection.
 

@@ -197,6 +197,22 @@ Write-Output $env:SODUWORK_REQUIREMENT_DIAGNOSTICS_DIR
 
 ## 模块边界
 
+Electron 主进程中的 Agent 注册表与 `soduwork-desktop` 插件共用一个 Cordis 根上下文。启动预检、单实例锁和凭据恢复保留在启动代码中。凭据就绪后，桌面插件只挂载一次。会话桥接层在释放适配器前先关闭会话。使用外部上下文的运行时退出时，其他插件可以继续运行。
+
+### 桌面内置插件
+
+桌面挂载后，可信主进程模块可以使用 `main/desktop-host.cjs` 导出的 `desktop.plugins`。只有客户端随附的代码可以注册初始化函数。偏好文件不能指定可执行路径。此接口未向渲染进程开放 IPC，也不加载第三方包。
+
+用 `plugins.register(manifest, apply)` 注册描述和初始化函数。插件使用唯一 ID、三段数字版本号和 `apiVersion: 1`，依赖项填写 Cordis 服务名，参见[预热插件描述文件](main/desktop-plugins/conversation-warmup.plugin.json)。缺少必需服务时插件暂停，服务恢复后自动启动。可选服务变动时插件继续运行，调用时通过 `ctx.get(name)` 获取最新服务。插件默认启用。将耗时的模块导入放进 `apply(ctx, config, signal)`，使用 `ctx.set` 注册服务。
+
+同步清理可以使用 `ctx.on('dispose', fn)`。异步任务应响应取消信号，并由初始化函数返回清理函数，二者都可以是异步函数。管理器会等返回的清理函数完成，再启动同一 ID 的插件。请在生命周期回调外调用 `setEnabled(id, boolean)`、`configure(id, object)`、`reload(id)` 或 `unregister(id)`。等待 `plugins.idle()` 后用 `plugins.list()` 查看状态。启动耗时、CPU 时间和堆内存变化取自初始化期间的进程采样，会受到并行工作的影响。
+
+首次修改配置后，客户端将非敏感偏好写入用户数据目录中的 `desktop-plugins.json`。凭据仍由原有凭据存储管理。注销插件默认保留偏好，传入 `{ forget: true }` 才会移除。首个接入的 `conversation-warmup` 插件负责预热 SDK 和模型资源，停用后会话与 Agent 注册仍可用。在 `client/` 下运行 `node --expose-gc e2e/desktop-plugin-lifecycle.cjs` 可离线验证反复重载和资源回收。
+
+### Agent 适配器与源码位置
+
+目录中的 `dsh` 底座通过 `soduWorkDsh` 向可信的主进程插件提供能力查询。执行仍经过 Runner 与 ACP。DSH 使用自己的 Cordis 加载器。在 `client/` 下运行 `node e2e/dsh-cordis-plugin.cjs "<已安装的 @deepseek-ai/dsh 包目录>"`，可以用临时样例插件检查本机安装。这个可选测试验证配置、调用和卸载，无需模型或账号，也不会向桌面客户端安装插件。
+
 | 位置 | 职责 |
 | --- | --- |
 | `main.js`、`main/` | 应用启动、原生窗口、设备身份、更新、文件及执行底座；覆盖窗生命周期在 `main/desktop-overlay.cjs` |
@@ -360,6 +376,8 @@ Runner 会话区分排队、等待执行环境启动和实际执行。队列显�
 隔离验收开启本机、共享目录、记忆和检索开关，设置 `SODUWORK_FORK_E2E=1`、`SODUWORK_FORK_WORKER=1`、`SODUWORK_FORK_FILES=1`，用 `SODUWORK_TEST_PYTHON` 指向已安装 Hub 测试依赖的 Python，运行 `node e2e/sidebar-chat-menu.cjs`。临时目录用 `SODUWORK_FORK_SCRATCH=1`，Git 工作树单独开启工作树开关。测试使用独立账号、固定回答的模拟模型服务和隔离的回收目录。
 
 ## 本地会话、执行权限与恢复
+
+SQLite 新增或更新快照时，按会话和内容摘要单独存储较大的、采用标准 Base64 编码的工具图片。正文窗口读取图片数量，打开图片时核对记录版本和目标图片内容。完整读取时会还原原始快照并校验摘要。旧版内嵌图片的快照可继续读取，内容变化后再次保存时才转换。启动时不会批量改写或压缩数据库。旧版客户端无法解码新格式的记录，测试降级前请先备份用户数据目录。
 
 普通对话、需求对话，以及在本机或指定本人电脑执行的定时对话，均由执行电脑保存正文、工具回执和工作目录。本人电脑之间可以显式建立单向只读配对。来源电脑确认对端后，可从运行详情打开目标电脑的历史。云端对话使用云端存储。Hub 管理需求、计划定义、调度状态和显式提交的交付物。
 

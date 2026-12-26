@@ -9,6 +9,7 @@
   let taskState = 'resting';
   let afterFeedback = 'resting';
   let feedbackTimer = 0;
+  let blinkTimer = 0;
   // Mount on first paint so the overlay can submit its initial native shape.
   let nativeVisible = true;
   let shape = null;
@@ -98,7 +99,27 @@
     }));
   }
 
+  // The overlay observes #pet class changes to track geometry for 500ms.
+  // Blinks affect only SVG eyelids and share the actor's visibility lifecycle.
+  function scheduleBlink() {
+    if (blinkTimer) return;
+    const art = document.getElementById('petSvg');
+    if (!art?.querySelector?.('.lid')) return;
+    blinkTimer = setTimeout(() => {
+      art.classList.add('blinking');
+      blinkTimer = setTimeout(() => {
+        art.classList.remove('blinking');
+        blinkTimer = 0;
+        scheduleBlink();
+      }, 130);
+    }, 3000 + Math.random() * 4500);
+  }
+
   function release() {
+    if (blinkTimer) {
+      clearTimeout(blinkTimer); blinkTimer = 0;
+      document.getElementById('petSvg')?.classList.remove('blinking');
+    }
     clearTimeout(feedbackTimer);
     delete node.dataset.companionFeedback;
     behavior?.dispose();
@@ -141,7 +162,7 @@
       if (resized && typeof restorePetPos === 'function') restorePetPos();
     }
     if (!cfg.petVisible || document.hidden || !nativeVisible) { release(); return; }
-    if (item.renderer === 'static') return;
+    if (item.renderer === 'static') { scheduleBlink(); return; }
     behavior?.refresh();
     if (!active) {
       node.classList.add('companion-active');

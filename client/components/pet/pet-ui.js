@@ -277,16 +277,6 @@ function playRemindChime() {
   } catch (e) { /* Continue silently when audio is unavailable. */ }
 }
 
-/* Blink animation. */
-function blink() {
-  pet.classList.add('blinking');
-  setTimeout(() => pet.classList.remove('blinking'), 130);
-}
-function _scheduleBlink() {
-  const delay = 3000 + Math.random() * 4500;
-  setTimeout(() => { blink(); _scheduleBlink(); }, delay);
-}
-
 /* Stable layout dimensions also work while the pet is display:none. Reserve its
    full awake size rather than clamping against a transient idle animation. */
 function _petPositionSize() {
@@ -794,11 +784,9 @@ if (document.readyState === 'loading') {
     _bindPetEvents();
     _syncSidebar();
     restorePetPos();
-    _scheduleBlink();
   });
 } else {
   _bindPetEvents();
   _syncSidebar();
   restorePetPos();
-  _scheduleBlink();
 }
