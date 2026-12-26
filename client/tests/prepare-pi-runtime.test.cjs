@@ -40,6 +40,22 @@ test('the staged SDK contains both compatibility patches even without npm prebui
   assert.match(fs.readFileSync(path.join(core, 'agent-session.js'), 'utf8'), /this\.soduworkRetryPolicy\?\./);
 });
 
+test('Windows namespace paths preserve production dependency staging', { skip: process.platform !== 'win32' }, t => {
+  const f = fixture(t);
+  f.add('node_modules/dependency', '2.0.0');
+  f.add('node_modules/@earendil-works/pi-coding-agent/node_modules/dependency', '1.0.0');
+  f.add('node_modules/@earendil-works/pi-coding-agent/node_modules/dev-only', '9.0.0', { dev: true });
+  const copy = fs.cpSync;
+  t.mock.method(fs, 'cpSync', (source, destination, options) => copy(source, destination, {
+    ...options, filter: file => options.filter(path.toNamespacedPath(file)),
+  }));
+  const { output } = f.run();
+  const sdk = path.join(output, 'node_modules/@earendil-works/pi-coding-agent');
+  assert.equal(require(path.join(sdk, 'node_modules/dependency')), '1.0.0');
+  assert.equal(require(path.join(output, 'node_modules/dependency')), '2.0.0');
+  assert.equal(fs.existsSync(path.join(sdk, 'node_modules/dev-only')), false);
+});
+
 test('staging rejects missing or incompatible SDK internals', t => {
   const f = fixture(t);
   fs.writeFileSync(path.join(f.core, 'agent-session.js'), 'export class AgentSession {}');

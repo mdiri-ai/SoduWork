@@ -48,9 +48,10 @@ function preparePiRuntime(client = path.resolve(__dirname, '..')) {
   for (const [name] of rows) {
     const source = path.join(client, name);
     if (!fs.existsSync(path.join(source, 'package.json'))) continue;
+    const sourcePath = path.toNamespacedPath(source);
     fs.cpSync(source, path.join(output, name), {
       recursive: true,
-      filter: file => file === source || !path.relative(source, file).split(path.sep).includes('node_modules'),
+      filter: file => !path.relative(sourcePath, path.toNamespacedPath(file)).split(path.sep).includes('node_modules'),
     });
     copied.push(name);
   }
