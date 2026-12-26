@@ -5,20 +5,287 @@ const { pathToFileURL } = require('node:url');
 const _overlayShape = require('./overlay-shape');
 const _overlayGeometry = require('./overlay-geometry.cjs');
 
+// Electron's setShape clips painting as well as clicks. Xwayland can present
+// the entire pixmap, including unpainted pixels outside that clip. On an ARGB
+// desktop change only ShapeInput. One isolated worker owns one fixed XID.
+const X11_INPUT = String.raw`
+import ctypes as c, json, os, select, struct, sys
+X = c.CDLL('libX11.so.6')
+S = c.CDLL('libXext.so.6')
+X.XOpenDisplay.restype = c.c_void_p
+d = c.c_void_p(X.XOpenDisplay(None))
+if not d:
+    sys.exit(1)
+w = c.c_ulong(int(sys.argv[1]))
+screen = X.XDefaultScreen(d)
+sel = X.XInternAtom(d, ('_NET_WM_CM_S%d' % screen).encode(), 1)
+major, minor = c.c_int(), c.c_int()
+if not sel or not X.XGetSelectionOwner(d, sel) or not S.XShapeQueryVersion(d, c.byref(major), c.byref(minor)) or (major.value, minor.value) < (1, 1):
+    sys.exit(1)
+root, depth, tmp = c.c_ulong(), c.c_int(), c.c_int()
+if not X.XGetGeometry(d, w, c.byref(root), *([c.byref(tmp)]*5), c.byref(depth)) or depth.value != 32:
+    sys.exit(1)
+# Reject stale handles before touching the window.
+pid_atom = X.XInternAtom(d, b'_NET_WM_PID', 1)
+kind, fmt, length, extra, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+if not pid_atom or X.XGetWindowProperty(d, w, pid_atom, 0, 1, 0, 6, c.byref(kind),
+                                        c.byref(fmt), c.byref(length), c.byref(extra), c.byref(data)):
+    sys.exit(1)
+if not data or fmt.value != 32 or length.value != 1 or c.c_ulong.from_address(data.value).value != os.getppid():
+    sys.exit(1)
+X.XFree(data)
+
+F = c.CDLL('libXfixes.so.3')
+if not F.XFixesQueryVersion(d, c.byref(major), c.byref(minor)) or major.value < 2:
+    sys.exit(1)
+fd = X.XConnectionNumber(d)
+S.XShapeSelectInput(d, w, 1)
+X.XSelectInput(d, w, 1 << 17)  # StructureNotifyMask
+
+# Resizing a cropped surface changes its origin. The old top-left pixels
+# must not be copied into the new coordinate system before the next paint.
+class Attributes(c.Structure):
+    _fields_ = [('background_pixmap', c.c_ulong), ('background_pixel', c.c_ulong),
+                ('border_pixmap', c.c_ulong), ('border_pixel', c.c_ulong),
+                ('bit_gravity', c.c_int), ('win_gravity', c.c_int), ('backing_store', c.c_int),
+                ('backing_planes', c.c_ulong), ('backing_pixel', c.c_ulong),
+                ('save_under', c.c_int), ('events', c.c_long), ('propagate', c.c_long),
+                ('override_redirect', c.c_int), ('colormap', c.c_ulong), ('cursor', c.c_ulong)]
+
+X.XChangeWindowAttributes(d, w, (1 << 1) | (1 << 4), c.byref(Attributes()))
+region = F.XFixesCreateRegion(d, None, 0)
+
+# KWin may promote a frequently changing translucent surface to a hardware
+# plane. Keep it composited by overlapping it with a stationary, transparent
+# input-empty surface. Only map it with this toolbar, never a desktop layer.
+def make_anchor():
+    session = os.environ.get('XDG_SESSION_TYPE')
+    if session != 'wayland' and (session or not os.environ.get('WAYLAND_DISPLAY')):
+        return None
+    if 'KDE' not in os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':') and not os.environ.get('KDE_FULL_SESSION'):
+        return None
+    class VisualInfo(c.Structure):
+        _fields_ = [('visual', c.c_void_p), ('id', c.c_ulong), ('screen', c.c_int),
+                    ('depth', c.c_int), ('kind', c.c_int), ('red', c.c_ulong),
+                    ('green', c.c_ulong), ('blue', c.c_ulong), ('size', c.c_int), ('bits', c.c_int)]
+    v = VisualInfo()
+    if not X.XMatchVisualInfo(d, screen, 32, 4, c.byref(v)):
+        return None
+    visual = c.c_void_p(v.visual)
+    attrs = Attributes(override_redirect=1, colormap=X.XCreateColormap(d, root, visual, 0))
+    mask = (1 << 1) | (1 << 3) | (1 << 9) | (1 << 13)
+    xid = X.XCreateWindow(d, root, 0, 0, 2, 2, 0, 32, 1, visual, mask, c.byref(attrs))
+    F.XFixesSetWindowShapeRegion(d, xid, 2, 0, 0, region)
+    prop = X.XInternAtom(d, b'_SODUWORK_COMPOSITION_ANCHOR', 0)
+    X.XChangeProperty(d, xid, prop, 33, 32, 0, c.byref(w), 1)
+    return xid
+
+DESTROY, UNMAP, MAP, CONFIGURE = 17, 18, 19, 22
+anchor = make_anchor()
+
+def follow_owner(event_type):
+    if event_type == UNMAP:
+        X.XUnmapWindow(d, anchor)
+    else:
+        x, y, child = c.c_int(), c.c_int(), c.c_ulong()
+        if X.XTranslateCoordinates(d, w, root, 0, 0, c.byref(x), c.byref(y), c.byref(child)):
+            X.XMoveWindow(d, anchor, x.value, y.value)
+            if event_type == MAP:
+                X.XMapRaised(d, anchor)
+    X.XFlush(d)
+
+S.XShapeGetRectangles.restype = F.XFixesFetchRegion.restype = c.c_void_p
+count, ordering = c.c_int(), c.c_int()
+def read(ptr):
+    if not ptr:
+        return b''
+    try:
+        return c.string_at(ptr, count.value * 8)
+    finally:
+        X.XFree(c.c_void_p(ptr))
+
+def apply():
+    F.XFixesSetWindowShapeRegion(d, w, 2, 0, 0, region)
+    X.XFlush(d)
+
+apply()
+X.XSync(d, 0)
+os.write(1, b'R')
+event = (c.c_long * 24)()
+pending = expected = b''
+while True:
+    ready, _, _ = select.select([0, fd], [], [], 0 if X.XPending(d) else None)
+    changed = False
+    while X.XPending(d):
+        X.XNextEvent(d, event)
+        kind = c.c_int.from_buffer(event).value
+        if kind == DESTROY:
+            sys.exit(0)
+        if anchor and kind in (UNMAP, MAP, CONFIGURE):
+            follow_owner(kind)
+        # The only extension event selected on this connection is ShapeNotify.
+        changed = changed or kind >= 64
+    if 0 in ready:
+        data = os.read(0, 65536)
+        if not data:
+            break
+        pending += data
+        if b'\n' in pending:
+            line, pending = pending.rsplit(b'\n', 1)
+            rects = json.loads(line.rsplit(b'\n', 1)[-1])
+            raw = b''.join(struct.pack('=hhHH', *r) for r in rects)
+            F.XFixesSetRegion(d, region, raw, len(rects))
+            expected = read(F.XFixesFetchRegion(d, region, c.byref(count)))
+            apply()
+            X.XSync(d, 0)
+            os.write(1, b'A')
+            continue
+    # Chromium refreshes frame hints on resize, resetting input to a tiny
+    # parking rectangle. Compare canonical regions to ignore our own writes.
+    if changed and read(S.XShapeGetRectangles(d, w, 2, c.byref(count), c.byref(ordering))) != expected:
+        apply()
+`;
+
 // Owns only the desktop pet/dock overlay. Work windows remain independent.
-function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notification,
+function create({ app, BrowserWindow, WebContentsView, ipcMain, screen, globalShortcut, Notification,
   powerMonitor, getRendererRoot: rendererRoot, getIcon: _appIcon, translate: _nativeText,
-  getWorkWindows = () => [], timers = globalThis, now = Date.now, platform = process.platform }) {
+  getWorkWindows = () => [], timers = globalThis, now = Date.now, platform = process.platform,
+  spawn = require('node:child_process').spawn, env = process.env }) {
   const ozone = platform === 'linux' && app.commandLine?.getSwitchValue?.('ozone-platform');
   // Native Wayland provides neither global cursor coordinates nor setShape.
   // Use a bounded, opaque window there so input can never cover the desktop.
   const waylandPanel = ozone === 'wayland';
   const NATIVE_SHAPE = platform === 'win32' || (platform === 'linux' && !waylandPanel);
   const x11 = platform === 'linux' && (ozone === 'x11' ||
-    ((!ozone || ozone === 'auto') && process.env.XDG_SESSION_TYPE === 'x11' && !!process.env.DISPLAY));
+    ((!ozone || ozone === 'auto') && env.XDG_SESSION_TYPE === 'x11' && !!env.DISPLAY));
   const setTimeout = timers.setTimeout.bind(timers), clearTimeout = timers.clearTimeout.bind(timers);
   const setInterval = timers.setInterval.bind(timers), clearInterval = timers.clearInterval.bind(timers);
   let mainWindow = null;
+  let viewport = null;
+
+  function createInputRegion(win) {
+    if (typeof win.getNativeWindowHandle !== 'function') return null;
+    const python = app.isPackaged ? path.join(process.resourcesPath, 'python/bin/python3') : '/usr/bin/python3';
+    const id = win.getNativeWindowHandle().readUInt32LE(0);
+    // Chromium must default to passthrough even if it refreshes its frame hints.
+    win.setIgnoreMouseEvents(true);
+    let worker;
+    try {
+      worker = spawn(python, ['-I', '-S', '-u', '-c', X11_INPUT, String(id)], { stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch {
+      return null;
+    }
+    let pending = true, closed = false, busy = false;
+    let sent = '[]', wanted = sent, release = false;
+    let lastTargets = null;
+    let timeout = setTimeout(fallback, 2000);
+    function close() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timeout);
+      worker.kill();
+    }
+    function fallback() {
+      if (closed) return;
+      close();
+      if (!isCurrent(win)) return;
+      viewport.input = null;
+      _overlayInputIgnored = null;
+      // An exiting helper may have left an active hit mask on the server.
+      // Reset Chromium's cached passthrough state while the window is hidden.
+      if (!pending) {
+        if (win.isVisible()) win.hide();
+        win.setIgnoreMouseEvents(false);
+        win.setIgnoreMouseEvents(true);
+      }
+      if (!applyOverlayShape(_lastOverlayRects, false, _lastVisualRects, _overlayPetPriorityRects)) {
+        emergencyPassthrough('桌面组件的原生区域初始化失败');
+        return;
+      }
+      syncOverlayVisibility();
+    }
+    // Coalesce updates, but never skip a release between identical targets.
+    function flush() {
+      if (closed || pending || busy || (!release && sent === wanted)) return;
+      busy = true;
+      sent = release ? '[]' : wanted;
+      release = false;
+      timeout = setTimeout(fallback, 1500);
+      worker.stdin.write(sent + '\n');
+    }
+    _windowDisposers.push(close);
+    worker.on('error', fallback);
+    worker.stdin.on('error', fallback);
+    worker.stdout.on('error', fallback);
+    worker.once('exit', fallback);
+    worker.stdout.on('data', chunk => {
+      if (closed || !isCurrent(win)) return;
+      if (chunk.toString() !== (pending ? 'R' : 'A')) return fallback();
+      clearTimeout(timeout);
+      if (pending) {
+        pending = false;
+        syncOverlayVisibility();
+      } else {
+        busy = false;
+        flush();
+      }
+    });
+    return {
+      get pending() { return pending; },
+      resetScale() { lastTargets = null; },
+      set(rects) {
+        if (closed || pending || rects === lastTargets) return;
+        const scale = rects.length ? screen.getPrimaryDisplay().scaleFactor || 1 : 1;
+        const pixels = rects.map(({x, y, width, height}) => [
+          Math.floor(x * scale), Math.floor(y * scale),
+          Math.ceil((x + width) * scale) - Math.floor(x * scale),
+          Math.ceil((y + height) * scale) - Math.floor(y * scale)
+        ]);
+        wanted = JSON.stringify(pixels);
+        lastTargets = rects;
+        if (!rects.length && sent !== '[]') release = true;
+        flush();
+      }
+    };
+  }
+
+  // A compositor can present the backing buffer independently of the X shape.
+  // Bound the surface itself, keeping the view in desktop coordinates for
+  // layout, saved anchors and pointer capture.
+  function createViewport(win, desktop, webPreferences) {
+    const View = WebContentsView || require('electron').WebContentsView;
+    const view = new View({ webPreferences });
+    view.setBackgroundColor('#00000000');
+    win.contentView.addChildView(view);
+    // Keep the existing window identity for broadcasts and trusted IPC. The
+    // empty host never loads a page or gets a preload bridge.
+    const contents = view.webContents;
+    Object.defineProperty(win, 'webContents', { value: contents });
+    win.once('closed', () => { if (!contents.isDestroyed()) contents.close(); });
+    let crop;
+    function update(rects, next = desktop) {
+      const left = Math.min(...rects.map(r => r.x));
+      const top = Math.min(...rects.map(r => r.y));
+      const width = Math.max(...rects.map(r => r.x + r.width)) - left;
+      const height = Math.max(...rects.map(r => r.y + r.height)) - top;
+      const bounds = { x: next.x + left, y: next.y + top, width, height };
+      if (!crop || !_overlayShape.equal([crop], [bounds]) || !_overlayShape.equal([desktop], [next])) {
+        // A failed native resize must retry against the new desktop on recovery.
+        crop = null;
+        desktop = next;
+        view.setBounds({ x: -left, y: -top, width: next.width, height: next.height });
+        win.setBounds(bounds);
+        crop = bounds;
+      }
+      return rects.map(r => ({ ...r, x: r.x - left, y: r.y - top }));
+    }
+    function targetsFor(rects) {
+      return _overlayShape.normalize(rects.map(r => ({
+        ...r, x: r.x + desktop.x - crop.x, y: r.y + desktop.y - crop.y
+      })), crop);
+    }
+    return { update, targetsFor, targets: [], getContentBounds: () => desktop, input: createInputRegion(win) };
+  }
 
   let _started = false;
   let _disposed = false;
@@ -111,6 +378,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
   function dispose() {
     if (_disposed) return;
     _setOverlayInputIgnored(true);
+    if (viewport?.input && isCurrent(mainWindow)) mainWindow.hide();
     _disposed = true;
     releaseWindowResources();
     for (const release of _lifecycleDisposers.splice(0)) release();
@@ -152,7 +420,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
    */
   function _overlayContentSize() {
     if (!mainWindow || mainWindow.isDestroyed()) return { width: 1, height: 1 };
-    const b = mainWindow.getContentBounds();
+    const b = (viewport || mainWindow).getContentBounds();
     return { width: b.width, height: b.height };
   }
 
@@ -160,7 +428,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
   let _displayGeometryRevision = 0;
   function _overlayDisplayInfo() {
     // The renderer uses viewport coordinates without saving a replacement desktop anchor.
-    const displays = waylandPanel ? [] : _overlayGeometry.localDisplays(screen, mainWindow);
+    const displays = waylandPanel ? [] : _overlayGeometry.localDisplays(screen, viewport || mainWindow);
     const key = JSON.stringify(displays);
     if (key !== _displayGeometryKey) {
       _displayGeometryKey = key;
@@ -176,11 +444,12 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     const keyboard = mac && !next && !!point &&
       (_macKeyboardRects === null || _overlayShape.containsPoint(_macKeyboardRects, point.x, point.y));
     const pointerOnly = !next && (_nativeCompanionInput || (waylandPanel && _lastPointerOnlyReport));
-    if (_overlayInputIgnored === next && _pointerOnly === pointerOnly && (!mac || _macFocusable === keyboard)) return;
     try {
+      if (viewport?.input && (!next || _overlayInputIgnored !== next)) viewport.input.set(next ? [] : viewport.targets);
+      if (_overlayInputIgnored === next && _pointerOnly === pointerOnly && (!mac || _macFocusable === keyboard)) return;
       if (_overlayInputIgnored !== next) {
         // Windows' forwarded WM_MOUSEMOVE resets the native cursor (Electron #48035).
-        mainWindow.setIgnoreMouseEvents(next, next ? { forward: process.platform !== 'win32' } : undefined);
+        if (!viewport?.input) mainWindow.setIgnoreMouseEvents(next, next ? { forward: process.platform !== 'win32' } : undefined);
         // Publish before changing focus, which can synchronously emit blur.
         _overlayInputIgnored = next;
       }
@@ -254,7 +523,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     // retain keyboard focus or intercept transparent gaps. Guard every shape.
     try {
       const point = screen.getCursorScreenPoint();
-      const local = _overlayGeometry.localPoint(screen, mainWindow, point);
+      const local = _overlayGeometry.localPoint(screen, viewport || mainWindow, point);
       /*
        * The desktop overlay is a full-screen transparent window. If a normal SoduWork
        * window is under the cursor outside a captured gesture, its controls win
@@ -341,13 +610,18 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
       visual.every(v => v.width < bounds.width && v.height < bounds.height &&
         priority.some(p => contains(v, p))) &&
       priority.every(p => visual.some(v => contains(v, p)));
-    const applied = nativeInput ? _overlayShape.normalize(priority, bounds) : _overlayShape.resolve(visual, bounds);
+    const targets = nativeInput ? _overlayShape.normalize(priority, bounds) : normalized;
+    // A changing hit silhouette must not move the window or clip its artwork.
+    let applied = nativeInput ? targets : _overlayShape.resolve(visual, bounds);
+    if (viewport?.input) applied = visual.length ? visual : _overlayShape.parking(bounds);
     try {
       // Lifecycle restores (remember=false) must reapply after show. Normal
       // renderer notifications need no native repaint when the region is unchanged.
       if (!remember || !_overlayShapeEnabled || !_overlayShape.equal(applied, _appliedOverlayShape)) {
-        mainWindow.setShape(applied);
+        const local = viewport ? viewport.update(applied) : applied;
+        if (!viewport?.input) mainWindow.setShape(local);
       }
+      if (viewport?.input) viewport.targets = viewport.targetsFor(targets);
       _overlayShapeEnabled = true;
       if (remember) { _lastOverlayRects = normalized; _lastVisualRects = visual; }
       _appliedOverlayShape = applied;
@@ -660,7 +934,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     // Keep it unmapped until actual content is ready; transient non-interactive
     // feedback counts as content, but must not become a mouse target.
     // Some Wayland compositors defer the first paint until an opaque panel is mapped.
-    if ((!_initialPaintReady && !waylandPanel) || !_rendererReady || !_overlayShapeReported ||
+    if (viewport?.input?.pending || (!_initialPaintReady && !waylandPanel) || !_rendererReady || !_overlayShapeReported ||
         !_lastVisualRects.length || _overlayHiddenByUser || _overlayHiddenByWorkspace || _emergencyMode) {
       _overlayDragging = false;
       _setOverlayInputIgnored(true);
@@ -739,10 +1013,19 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     // Include system bars; renderer work areas keep the pet clear of them.
     const bounds = _overlayDesktop().bounds;
     const title = waylandPanel ? app.name : '';
+    const initialBounds = x11 ? { width: 1, height: 1 } : bounds;
 
+    const webPreferences = {
+      preload: path.join(rendererRoot(), 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      // Keep rendering while unfocused or occluded so desktop animation remains active.
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required'
+    };
     mainWindow = new BrowserWindow({
       ...(waylandPanel ? { width: Math.min(360, bounds.width), height: Math.min(440, bounds.height),
-        useContentSize: true, autoHideMenuBar: true } : bounds),
+        useContentSize: true, autoHideMenuBar: true } : initialBounds),
       frame: waylandPanel,
       transparent: !waylandPanel,
       backgroundColor: waylandPanel ? '#f3f6fb' : '#00000000',
@@ -763,15 +1046,9 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
       show: false,
       title,
       icon: _appIcon(),
-      webPreferences: {
-        preload: path.join(rendererRoot(), 'preload.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        // Keep rendering while unfocused or occluded so desktop animation remains active.
-        backgroundThrottling: false,
-        autoplayPolicy: 'no-user-gesture-required'   // Match the command-line autoplay policy for notification sounds.
-      }
+      webPreferences: x11 ? { sandbox: true } : webPreferences
     });
+    if (x11) viewport = createViewport(mainWindow, bounds, webPreferences);
 
     /*
      * Park the native region at 1x1 before loading until renderer geometry arrives, including
@@ -803,6 +1080,14 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
       if (!_rendererReady && !_emergencyMode) startReadyWatchdog(STARTUP_TIMEOUT_REASON);
       fixOverlayZoom('dom-ready');
     });
+    // A hidden child view need not trigger a paint in its empty parent.
+    const initialView = viewport ? owner.webContents : owner;
+    initialView.once(viewport ? 'did-finish-load' : 'ready-to-show', () => {
+      if (!isCurrent(owner)) return;
+      _initialPaintReady = true;
+      fixOverlayZoom('首帧');
+      syncOverlayVisibility();
+    });
     loadRenderer();
 
     /*
@@ -813,13 +1098,6 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
       if (isCurrent(owner)) mainWindow.setTitle(title);
     });
     mainWindow.setTitle(title);
-
-    mainWindow.once('ready-to-show', () => {
-      if (!isCurrent(owner)) return;
-      _initialPaintReady = true;
-      fixOverlayZoom('首帧');
-      syncOverlayVisibility();
-    });
 
     // Use native passthrough outside shaped regions; unsupported platforms use dynamic full-screen passthrough.
     setOverlayIdleInput();
@@ -856,7 +1134,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     };
     let lastNativeGeometryKey = JSON.stringify(owner.getContentBounds());
     const nativeGeometryChanged = () => {
-      if (!isCurrent(owner)) return;
+      if (!isCurrent(owner) || viewport) return;
       const key = JSON.stringify(owner.getContentBounds());
       if (key === lastNativeGeometryKey) return;
       lastNativeGeometryKey = key;
@@ -875,6 +1153,25 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
         return;
       }
       const desktop = _overlayDesktop();
+      if (viewport) {
+        viewport.input?.resetScale();
+        if (!_overlayShape.equal([desktop.bounds], [viewport.getContentBounds()])) {
+          notifyOverlayBlur();
+          try {
+            const parked = _overlayShape.parking(desktop.bounds);
+            const local = viewport.update(parked, desktop.bounds);
+            if (!viewport.input) mainWindow.setShape(local);
+            _appliedOverlayShape = parked;
+          } catch (error) {
+            console.error('[overlay] Display change failed:', error.message);
+            emergencyPassthrough('桌面组件的原生区域初始化失败');
+            return;
+          }
+        }
+        fixOverlayZoom('display-metrics');
+        publishOverlayDisplays();
+        return;
+      }
       const b = desktop.pixels || desktop.bounds;
       const w = desktop.pixels ? screen.dipToScreenRect(mainWindow, mainWindow.getBounds()) : mainWindow.getBounds();
       if (['x', 'y', 'width', 'height'].some(key => Math.abs(w[key] - b[key]) > 3)) {
@@ -908,6 +1205,7 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
 
     mainWindow.on('closed', () => {
       if (mainWindow !== owner) return;
+      viewport = null;
       releaseWindowResources();
       _navigationId++;
       _rendererReady = false;
@@ -1025,7 +1323,8 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
   });
 
   onIpc('window-move', (event, x, y) => {
-    if (mainWindow) mainWindow.setPosition(Math.round(x), Math.round(y));
+    // The clipped host follows the accepted input regions only.
+    if (mainWindow && !viewport) mainWindow.setPosition(Math.round(x), Math.round(y));
   });
 
   onIpc('window-set-ignore-mouse-events', (event, ignore, opts) => {
@@ -1117,12 +1416,13 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
       if (!Number.isFinite(idleSeconds) || idleSeconds < 0) return null;
       const point = screen.getCursorScreenPoint();
       if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return null;
-      const { x, y } = _overlayGeometry.localPoint(screen, win, point);
+      const { x, y } = _overlayGeometry.localPoint(screen, viewport || win, point);
       return Number.isFinite(x) && Number.isFinite(y) ? { x, y, idleSeconds } : null;
     } catch { return null; }
   });
 
   handleIpc('window-get-bounds', () => {
+    if (viewport) return viewport.getContentBounds();
     if (mainWindow) return mainWindow.getBounds();
     return null;
   });

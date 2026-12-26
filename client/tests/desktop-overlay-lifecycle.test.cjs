@@ -34,7 +34,8 @@ class Clock {
   }
 }
 
-function harness(t, { readyDuringLoad = false, synchronousBlur = false, translate = value => value, platform, ozone } = {}) {
+function harness(t, { readyDuringLoad = false, synchronousBlur = false, translate = value => value,
+  platform, ozone, spawn, session = {} } = {}) {
   const timers = new Clock();
   const app = new EventEmitter();
   if (ozone) app.commandLine = { getSwitchValue: name => name === 'ozone-platform' ? ozone : '' };
@@ -72,6 +73,7 @@ function harness(t, { readyDuringLoad = false, synchronousBlur = false, translat
       this.visible = options.show !== false;
       this.destroyed = false;
       this.calls = [];
+      if (spawn) this.getNativeWindowHandle = () => Buffer.from([123, 0, 0, 0]);
       this.reloads = 0;
       this.focusCount = 0;
       this.focusable = options.focusable !== false;
@@ -117,7 +119,20 @@ function harness(t, { readyDuringLoad = false, synchronousBlur = false, translat
     reload() { this.reloads++; this.loadFile(this.file); }
     close() { this.destroyed = true; this.emit('closed'); }
   }
-  const controller = create({ app, screen, ipcMain, BrowserWindow, globalShortcut, Notification, platform,
+  class WebContentsView {
+    constructor(options) {
+      const win = windows.at(-1);
+      this.webContents = Object.assign(new EventEmitter(), win.webContents);
+      this.webContents.isDestroyed = () => !!this.closed;
+      this.webContents.close = () => { this.closed = true; };
+      this.options = options;
+      win.contentView = { addChildView: view => { win.child = view; } };
+    }
+    setBackgroundColor(color) { this.color = color; }
+    setBounds(bounds) { this.bounds = bounds; }
+  }
+  // Generic lifecycle tests must not inherit the developer's active X11 session.
+  const controller = create({ app, screen, ipcMain, BrowserWindow, WebContentsView, globalShortcut, Notification, platform, spawn, env: session,
     powerMonitor, timers, now: () => timers.time, getRendererRoot: () => 'C:/SoduWork/client',
     getIcon: () => 'icon', translate,
     getWorkWindows: () => workWindows });
@@ -125,6 +140,7 @@ function harness(t, { readyDuringLoad = false, synchronousBlur = false, translat
   function send(channel, win, ...args) { ipcMain.emit(channel, { sender: win.webContents }, ...args); }
   function ready(win) {
     win.emit?.('ready-to-show');
+    if (win.child) win.webContents.emit('did-finish-load');
     send('renderer-ready', win);
     const info = query('window-get-overlay-shape', win);
     send('window-set-overlay-shape', win, [{ x: 100, y: 100, width: 60, height: 180 }], info?.revision);
@@ -144,6 +160,15 @@ function companionFixture(t, options) {
   return { ...h, win, sender, frame, url, read };
 }
 
+for (const ozone of [undefined, 'auto']) test('X11 detects a desktop session with ozone ' + ozone, t => {
+  const h = companionFixture(t, { platform: 'linux', ozone, session: { XDG_SESSION_TYPE: 'x11', DISPLAY: ':1' } });
+  h.ready(h.win);
+  assert.ok(h.win.child, 'use the bounded X11 host even without an explicit backend');
+  assert.ok(h.win.isVisible());
+  assert.ok(h.win.bounds.width < h.screen.display.bounds.width);
+  assert.deepEqual(h.query('window-get-bounds', h.win), h.screen.display.bounds);
+});
+
 test('X11 companion accepts entry without a fresh global cursor sample', t => {
   const h = companionFixture(t, { platform: 'linux', ozone: 'x11' });
   const { win, sender, frame } = h;
@@ -159,7 +184,9 @@ test('X11 companion accepts entry without a fresh global cursor sample', t => {
   h.timers.tick(120);
   assert.equal(win.ignored, false, 'the desktop cannot deliver a first event to a parked window');
   assert.deepEqual(shape().applied, body, 'keep the gap and surrounding desktop clickable');
-  assert.deepEqual(win.calls.filter(call => call[0] === 'shape').at(-1)[1], body);
+  assert.deepEqual(win.calls.filter(call => call[0] === 'shape').at(-1)[1].map(r => ({
+    ...r, x: r.x + win.bounds.x, y: r.y + win.bounds.y,
+  })), body, 'the native targets land at their exact screen coordinates');
   assert.equal(win.focusable, false, 'waiting for a press must not capture keyboard focus');
   h.screen.getCursorScreenPoint = () => { throw Error('global cursor unavailable'); };
   h.timers.tick(80);
@@ -233,6 +260,189 @@ test('X11 keeps the rail grip and buttons reachable with or without a pet and af
   check(report(800, []));
   h.send('window-set-overlay-shape', win, [], shape().revision, [], [], []);
   assert.equal(win.ignored, true);
+});
+
+test('X11 clips the native backing surface while retaining desktop coordinates and discarding old pet pixels', t => {
+  const h = companionFixture(t, { platform: 'linux', ozone: 'x11' });
+  const { win } = h;
+  h.ready(win);
+  const pet = { x: 1600, y: 800, width: 140, height: 180 };
+  const rail = { x: 1872, y: 300, width: 48, height: 160 };
+  const shape = () => h.query('window-get-overlay-shape', win);
+  const send = (r, rev = shape().revision) => h.send('window-set-overlay-shape', win, r, rev, r, r, []);
+  send([pet, rail]);
+  assert.deepEqual(win.bounds, { x: 1600, y: 300, width: 320, height: 680 });
+  assert.equal(win.options.frame, false);
+  assert.equal(win.options.transparent, true);
+  assert.equal(win.child.color, '#00000000');
+  assert.equal(win.child.webContents, win.webContents);
+  assert.equal(win.child.options.webPreferences.contextIsolation, true);
+  assert.equal(win.child.options.webPreferences.nodeIntegration, false);
+  assert.equal(win.options.webPreferences.preload, undefined, 'only the overlay view receives the bridge');
+  send([rail]);
+  assert.deepEqual(win.bounds, rail);
+  h.send('window-move', win, 800, 700);
+  assert.deepEqual(win.bounds, rail, 'the native surface cannot move independently of its hit targets');
+  assert.deepEqual(win.child.bounds, { x: -1872, y: -300, width: 1920, height: 1080 });
+  assert.deepEqual(win.calls.filter(c => c[0] === 'shape').at(-1)[1], [{ ...rail, x: 0, y: 0 }]);
+  const count = win.calls.filter(c => c[0] === 'bounds').length;
+  win.emit('resize');
+  win.emit('move');
+  send([rail]);
+  h.timers.tick(3100);
+  assert.equal(win.calls.filter(c => c[0] === 'bounds').length, count);
+  assert.deepEqual(h.query('window-get-bounds', win), h.screen.display.bounds);
+  assert.equal(shape().awaitingShape, false);
+  h.screen.cursor = { x: 1900, y: 384 };
+  h.powerMonitor.getSystemIdleTime = () => 2;
+  assert.deepEqual(h.read(), { x: 1900, y: 384, idleSeconds: 2 });
+  const rev = shape().revision;
+  h.screen.display.bounds = { x: -1600, y: 30, width: 1600, height: 900 };
+  h.screen.emit('display-metrics-changed');
+  assert.equal(win.ignored, true);
+  send([pet, rail], rev);
+  assert.equal(win.ignored, true);
+  const moved = { ...rail, x: 1552 };
+  send([moved]);
+  assert.deepEqual(win.bounds, { ...moved, x: -48, y: 330 });
+  assert.deepEqual(win.child.bounds, { x: -1552, y: -300, width: 1600, height: 900 });
+  assert.equal(win.ignored, false);
+  win.close();
+  assert.equal(win.child.closed, true);
+});
+
+for (const method of ['setShape', 'setBounds']) test('X11 recovers after display failure in ' + method, t => {
+  const h = companionFixture(t, { platform: 'linux', ozone: 'x11' });
+  const { win } = h;
+  h.ready(win);
+  assert.equal(win.isVisible(), true);
+  const original = win[method];
+  win[method] = () => { throw new Error('native geometry unavailable'); };
+  h.screen.display.bounds = { x: 20, y: 40, width: 1600, height: 900 };
+  h.screen.emit('display-metrics-changed');
+  assert.equal(win.ignored, true);
+  assert.equal(win.isVisible(), false);
+  assert.equal(h.controller.emergency, true);
+  win[method] = original;
+  h.controller.recoverFromEmergency();
+  h.ready(win);
+  assert.equal(win.isVisible(), true);
+  // The legacy single-region shape also contains a detached 1px anchor.
+  assert.deepEqual(win.child.bounds, { x: -98, y: -100, width: 1600, height: 900 });
+  assert.equal(win.bounds.x, 118);
+  const native = win.calls.filter(c => c[0] === 'shape').at(-1)[1];
+  assert.equal(native[0].x + win.bounds.x, 120);
+  assert.equal(win.bounds.y, 140);
+});
+
+function composited(t) {
+  const worker = new EventEmitter();
+  worker.stdin = new EventEmitter();
+  worker.stdout = new EventEmitter();
+  const writes = [];
+  worker.stdin.write = text => writes.push(JSON.parse(text));
+  worker.kill = () => { worker.killed = true; };
+  const fixture = companionFixture(t, { platform: 'linux', ozone: 'x11', spawn: (cmd, args) => {
+    assert.equal(args.at(-1), '123');
+    assert.deepEqual(args.slice(0, 4), ['-I', '-S', '-u', '-c']);
+    return worker;
+  } });
+  const { win, send, query } = fixture;
+  fixture.ready(win);
+  const report = rects => send('window-set-overlay-shape', win, rects,
+    query('window-get-overlay-shape', win).revision, rects, rects, []);
+  const ack = (value = 'A') => worker.stdout.emit('data', Buffer.from(value));
+  return { ...fixture, worker, writes, ack, report };
+}
+
+test('composited X11 paints through the gap, uses separate scaled targets and drops superseded shapes', t => {
+  const { win, screen, worker, writes, ack, report, controller } = composited(t);
+  const pet = { x: 1500, y: 800, width: 62, height: 62 };
+  const rail = { x: 1560, y: 200, width: 33, height: 141 };
+  screen.display.scaleFactor = 1.5;
+  report([pet, rail]);
+  assert.equal(win.isVisible(), false, 'wait for transparent input to be ready');
+  ack('R');
+  assert.equal(win.isVisible(), true);
+  assert.equal(win.ignored, true, 'Chromium always defaults to passthrough');
+  assert.deepEqual(writes, [[[0, 900, 93, 93], [90, 0, 50, 212]]]);
+  report([pet]);
+  report([pet, rail]);
+  report([rail]);
+  assert.equal(writes.length, 1);
+  ack();
+  assert.deepEqual(writes[1], [[0, 0, 50, 212]]);
+  assert.equal(win.calls.some(c => c[0] === 'shape'), false, 'do not discard transparent backing pixels');
+  ack();
+  controller.hide();
+  assert.deepEqual(writes[2], []);
+  assert.equal(win.isVisible(), false);
+  win.close();
+  assert.equal(worker.killed, true);
+  ack();
+  assert.equal(writes.length, 3, 'late acknowledgement cannot restore a closed overlay');
+});
+
+test('X11 keeps the paint envelope stable as only the visible controls change', t => {
+  const { win, writes, ack, send, query } = composited(t);
+  const visual = [{ x: 1600, y: 800, width: 120, height: 120 }];
+  const revision = query('window-get-overlay-shape', win).revision;
+  const paint = x => send('window-set-overlay-shape', win, visual, revision, visual,
+    [{ x, y: 806, width: 66, height: 66 }], []);
+  paint(1606);
+  ack('R');
+  ack();
+  const before = win.calls.filter(c => c[0] === 'bounds').length;
+  paint(1611);
+  assert.deepEqual(win.bounds, visual[0]);
+  assert.equal(win.calls.filter(c => c[0] === 'bounds').length, before);
+  assert.deepEqual(writes, [[[6, 6, 66, 66]], [[11, 6, 66, 66]]]);
+});
+
+test('X11 must release input across blur even when the same controls immediately reappear', t => {
+  const { win, report, writes, ack } = composited(t);
+  const targets = [{ x: 1420, y: 120, width: 40, height: 180 }];
+  report(targets);
+  ack('R');
+  win.emit('blur');
+  report(targets);
+  ack();
+  assert.deepEqual(writes[1], []);
+  ack();
+  assert.deepEqual(writes[2], writes[0]);
+});
+
+test('X11 input timeout returns to bounded native clipping without replaying stale targets', t => {
+  const { win, worker, timers, ack, report, writes } = composited(t);
+  const pet = { x: 1600, y: 840, width: 70, height: 70 };
+  const rail = { x: 1770, y: 200, width: 36, height: 178 };
+  report([pet, rail]);
+  ack('R');
+  report([pet]);
+  timers.tick(1600);
+  assert.equal(worker.killed, true);
+  assert.equal(win.isVisible(), true);
+  assert.deepEqual(win.bounds, pet);
+  assert.deepEqual(win.calls.filter(c => c[0] === 'shape').at(-1)[1], [{ ...pet, x: 0, y: 0 }]);
+  ack();
+  worker.emit('exit', 1);
+  assert.equal(writes.length, 1);
+});
+
+test('missing X11 input helper preserves startup, hidden state and shape recovery', t => {
+  const { win, worker, report, controller, ack, writes } = composited(t);
+  const rail = { x: 1800, y: 270, width: 37, height: 188 };
+  report([rail]);
+  controller.hide();
+  worker.emit('error', new Error('unavailable'));
+  ack('R');
+  assert.equal(win.isVisible(), false);
+  assert.equal(win.ignored, true);
+  controller.show();
+  assert.equal(win.isVisible(), true);
+  assert.deepEqual(win.bounds, rail);
+  assert.equal(win.ignored, false);
+  assert.deepEqual(writes, []);
 });
 
 test('native Wayland bounds input to a visible panel without polling global coordinates', t => {
