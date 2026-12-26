@@ -26,16 +26,34 @@
     const key = storageKey(id);
     try { if (key) global.localStorage?.removeItem(key); } catch (_) { /* Storage may be unavailable at logout. */ }
   }
+  function validHistoryRow(card) {
+    if (!card || typeof card.taskId !== 'string' || !card.taskId ||
+        typeof card.id !== 'string' || !card.id) return false;
+    const result = card.result;
+    if (result == null) return true;
+    if (typeof result !== 'object' || Array.isArray(result)) return false;
+    if (!result.handoff) return typeof result.decision === 'string';
+    return result.handoff === true && ['manual', 'auto'].includes(result.decision) &&
+      typeof result.artifactVersionId === 'string' && Boolean(result.artifactVersionId) &&
+      (result.acceptanceInstruction == null || typeof result.acceptanceInstruction === 'string') &&
+      (result.acceptanceAttachmentIds == null || (Array.isArray(result.acceptanceAttachmentIds) &&
+        result.acceptanceAttachmentIds.every(id => typeof id === 'string')));
+  }
   function rememberHandoff(review) {
     const key = storageKey(review?.sessionId);
     if (!key || !review.taskId || !review.approvalId || !review.artifactVersionId) return false;
     try {
       let history = JSON.parse(global.localStorage?.getItem(key) || 'null');
       if (!Array.isArray(history?.rows)) history = { rows: [] };
+      history.rows = history.rows.filter(validHistoryRow);
       const previous = history.rows.find(card => !card.inline && card.taskId === review.taskId && card.id === review.approvalId);
+      if (previous?.result && !previous.result.handoff && ['approve', 'reject'].includes(previous.result.decision)) return false;
       const card = { ...previous, taskId: review.taskId, id: review.approvalId,
         result: { decision: review.mode === 'auto' ? 'auto' : 'manual', handoff: true,
-          artifactVersionId: review.artifactVersionId } };
+          artifactVersionId: review.artifactVersionId,
+          acceptanceInstruction: review.acceptanceInstruction || '',
+          acceptanceAttachmentIds: (review.acceptanceAttachmentIds || []).slice(0, 60) } };
+      if (!validHistoryRow(card)) return false;
       if (previous) history.rows[history.rows.indexOf(previous)] = card;
       else history.rows.push(card);
       global.localStorage?.setItem(key, JSON.stringify(history));
@@ -76,6 +94,7 @@
         try { savedCards = key && JSON.parse(global.localStorage?.getItem(key) || 'null'); }
         catch (_) { savedCards = null; }
         if (!savedCards || !Array.isArray(savedCards.rows)) savedCards = { rows: [] };
+        savedCards.rows = savedCards.rows.filter(validHistoryRow);
       }
       return savedCards;
     }
@@ -228,6 +247,7 @@
         const retry = savedHandoff(entry, review || {}) && entry.task?.canReview !== false;
         const failed = interrupted(snapshot);
         const reopen = retry ? '<div class="nacceptance-result-buttons"><button type="button" data-acceptance-reopen="' + ctx.esc(entry.taskId) +
+          '" data-acceptance-reopen-version="' + ctx.esc(result.artifactVersionId) +
           '" data-acceptance-reopen-approval="' + ctx.esc(id) + '" data-acceptance-reopen-mode="' + ctx.esc(result.decision) +
           '">重新打开验收草稿</button></div>' : '';
         // Sidebar navigation can restore text without its acceptance send context.
@@ -772,7 +792,8 @@
             const entry = ctx._collabTasks?.get(reopen.dataset.acceptanceReopen);
             const review = entry?.trace?.approvals?.find(row => row.id === reopen.dataset.acceptanceReopenApproval);
             const handoff = review && savedHandoff(entry, review);
-            if (handoff && entry.task?.canReview !== false) {
+            if (handoff && entry.task?.canReview !== false &&
+                reopen.dataset.acceptanceReopenVersion === handoff.artifactVersionId) {
               const generation = epoch, scope = historyKey(), view = ctx._viewEpoch;
               const isCurrent = () => {
                 // History hydration may replace the entry while retaining the same pending review.
@@ -783,7 +804,9 @@
               };
               reopen.disabled = true;
               const pending = Promise.resolve(global.TaskTraceApproval?.openAcceptance(entry.task || {id:entry.taskId}, {
-                approvalId: reopen.dataset.acceptanceReopenApproval, acceptanceMode: reopen.dataset.acceptanceReopenMode, reopenDraft: true,
+                approvalId: reopen.dataset.acceptanceReopenApproval, acceptanceMode: handoff.decision, reopenDraft: true,
+                acceptanceInstruction: handoff.acceptanceInstruction || '',
+                acceptanceAttachmentIds: (handoff.acceptanceAttachmentIds || []).slice(),
                 isCurrent, expectedArtifactVersionId: handoff.artifactVersionId,
               })).catch(error => { if (isCurrent()) global.petSay?.(String(error?.message || error)); })
                 .finally(() => {

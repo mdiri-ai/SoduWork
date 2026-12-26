@@ -123,6 +123,8 @@
         context = await global.SoduWorkAPI.getAcceptanceContext(id);
         assertCurrent();
       }
+      if (mode !== 'auto' && opts.expectedArtifactVersionId && context?.artifactVersionId !== opts.expectedArtifactVersionId)
+        throw new Error('交付版本已变化，请刷新后重试');
       if (mode === 'auto') {
         if (latest?.canReview === false || context?.canDecide === false ||
             (approvalId && context?.approvalId && context.approvalId !== approvalId) ||
@@ -193,7 +195,7 @@
         // against the confirmed target and frozen version before calling its old UI.
         global.ChatAcceptanceResults?.rememberHandoff?.({ sessionId: session.sessionId, taskId: id,
           approvalId: reviewId,
-          artifactVersionId: context?.artifactVersionId, mode });
+          artifactVersionId: context?.artifactVersionId, mode, acceptanceInstruction, acceptanceAttachmentIds });
       }
       await opts.onOpened?.(opts.approvalId || '', mode);
       assertCurrent(false);

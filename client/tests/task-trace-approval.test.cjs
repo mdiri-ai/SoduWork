@@ -946,3 +946,24 @@ test('a satisfied gate in authoritative detail removes the stale blocked notice'
   assert.equal(removed, true);
   assert.equal(f.approve.disabled, false);
 });
+
+test('retry rechecks the frozen version and records choices on the confirmed target after navigation', async () => {
+  const f = fixture({action: 'review'}), recorded = [];
+  let navigations = 0;
+  f.window.ChatAcceptanceResults = {rememberHandoff: receipt => recorded.push(receipt)};
+  f.window.openTaskConversation = async () => {
+    navigations++;
+    f.window.NativeChat = {sessionInfo: () => ({sessionId: 'target', acceptanceSession: true,
+      acceptanceTaskId: 'task-1', acceptanceApprovalId: 'gate-1'})};
+    return true;
+  };
+  const opts = {approvalId: 'gate-1', acceptanceMode: 'auto', acceptanceInstruction: 'Check totals',
+    acceptanceAttachmentIds: ['file'], expectedArtifactVersionId: 'fixed-v1'};
+  await f.api.openAcceptance({id: 'task-1'}, opts);
+  assert.equal(recorded[0].sessionId, 'target');
+  assert.equal(recorded[0].acceptanceInstruction, 'Check totals');
+  assert.deepEqual(Array.from(recorded[0].acceptanceAttachmentIds), ['file']);
+  await assert.rejects(f.api.openAcceptance({id: 'task-1'},
+    {...opts, expectedArtifactVersionId: 'older'}), /需求状态或验收权限已变化/);
+  assert.equal(navigations, 1);
+});
