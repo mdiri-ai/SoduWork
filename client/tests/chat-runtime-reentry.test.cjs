@@ -20,6 +20,7 @@ function fixture(runtime = 'opencode') {
   const ctx = {
     global: {}, document: { getElementById: () => null }, setTimeout: () => 1, clearTimeout() {},
     _ref: '', _sessionId: '', _draftKey: 'new', _busy: false, _viewEpoch: 1, _entryRequest: 0, _readingPosition: null,
+    _pendingDeviceEntry: null, _draftScopeEpoch: 0,
     _openingTask: null, _openingEpoch: -1, _sessionOptions: {}, _snap: null, _pluginMention: null,
     _wd: {}, _mode: 'full', _sessionCaps: [], _sessionInputs: [], _activeCollabTaskId: '', _workModel: () => 'selected-model',
     _collabEntries: () => [], _mount() {}, _render() {}, _paintOpening() {},
@@ -58,6 +59,88 @@ test('moving from an unsent chat to history dismisses the pending plugin questio
   ctx._mount = () => assert.equal(dismissals, 1);
   assert.equal(await ctx.enter('', 'history'), true);
   assert.equal(dismissals, 1);
+});
+
+function deviceFixture() {
+  const { ctx, api, opened } = fixture();
+  const requests = [], released = [], rendered = [], events = [], frames = [];
+  ctx.performance = performance;
+  ctx.context = ctx;
+  ctx._choices = null;
+  ctx.global.ChatComposerBindings = { beginDeviceAccess() {}, finishDeviceAccess() {} };
+  ctx._workCards = null;
+  ctx.global.WorkspaceNavigation = { consumeApplicationRoute: (route, id) => route.chatId === id };
+  ctx.global.requestAnimationFrame = callback => frames.push(callback);
+  ctx._rememberConversationSnapshot = () => {};
+  ctx._paintBar = () => {};
+  ctx._mount = () => events.push('mount');
+  ctx._render = () => rendered.push(ctx._ref);
+  api.release = async ref => released.push(ref);
+  api.readLocalHistory = id => new Promise(resolve => {
+    events.push('read');
+    const ref = id + '-' + requests.length;
+    requests.push((details = {}) => resolve({ ok: true, ref, sessionId: id,
+      snapshot: { devicePage: true, localReplica: true, execution: { canContinueOnDevice: true },
+        messages: Array.from({ length: 40 }, () => ({ role: 'user', text: 'test' })),
+        history: { totalMessages: 15000, messageStart: 14960 } }, ...details }));
+  });
+  const enter = (id, options) => ctx.enter('', id, {
+    applicationRoute: { chatId: id, deviceHistory: true }, passiveHistory: true, ...options,
+  });
+  return { ctx, enter, requests, released, rendered, events, frames, opened };
+}
+
+test('a burst of clicks on one pending device page shares a read, one mount and a single transcript paint', async () => {
+  const f = deviceFixture();
+  f.ctx._cachedConversationSnapshot = () => ({ adapterId: 'pi', messages: [], tools: [] });
+  const pending = Array.from({ length: 8 }, () => f.enter('same'));
+  f.requests.forEach(finish => finish());
+  const results = await Promise.all(pending);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.events, ['read', 'mount']);
+  assert.deepEqual(f.rendered, ['same-0']);
+  assert.deepEqual(f.released, []);
+  assert.deepEqual(f.opened, []);
+  assert.ok(results.every(Boolean));
+});
+
+test('a superseded device read releases its own handle even after returning to the original page', async () => {
+  const f = deviceFixture();
+  const first = f.enter('a'), second = f.enter('b'), last = f.enter('a');
+  f.requests[2](); f.requests[1](); f.requests[0]();
+  assert.deepEqual(await Promise.all([first, second, last]), [false, false, true]);
+  assert.deepEqual(f.rendered, ['a-2']);
+  assert.deepEqual(f.released.sort(), ['a-0', 'b-1']);
+  assert.equal(f.ctx._ref, 'a-2');
+});
+
+test('a renewed owner scope or an explicit restore does not share a pending device request', async () => {
+  const f = deviceFixture();
+  const first = f.enter('a');
+  f.ctx._draftScopeEpoch++;
+  const second = f.enter('a');
+  const last = f.enter('a', { restoreReadingPosition: false });
+  assert.equal(f.requests.length, 3);
+  f.requests.forEach(finish => finish());
+  assert.deepEqual(await Promise.all([first, second, last]), [false, false, true]);
+  assert.deepEqual(f.released.sort(), ['a-0', 'a-1']);
+  assert.deepEqual(f.rendered, ['a-2']);
+  assert.equal(await f.enter('a'), true);
+  assert.deepEqual(f.rendered, ['a-2', 'a-2']);
+  assert.equal(f.requests.length, 3);
+});
+
+test('a failed mount releases its overlapping device read and permits a clean retry', async () => {
+  const f = deviceFixture();
+  f.ctx._mount = () => { throw Error('mount failed'); };
+  await assert.rejects(f.enter('a'), /mount failed/);
+  f.requests[0]();
+  f.ctx._mount = () => {};
+  const retry = f.enter('a');
+  f.requests[1]();
+  assert.equal(await retry, true);
+  assert.deepEqual(f.released, ['a-0']);
+  assert.deepEqual(f.rendered, ['a-1']);
 });
 
 test('returning to a sent chat mounts its cached Agent and model before work cards finish restoring', async () => {

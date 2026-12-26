@@ -43,6 +43,10 @@ const _piSessionIpc = require('./main/pi-session/ipc');
 require('./main/native-theme.cjs').install({ BrowserWindow, ipcMain });
 require('./main/screenshot-service.cjs').install({ getRendererRoot: rendererRoot });
 const _piSessions = require('./main/agent-runtime/pi-session-bridge');
+const _desktopHost = require('./main/desktop-host.cjs').desktop;
+app.once('will-quit', () => {
+  void _desktopHost.close(() => _piSessions.dispose()).catch(error => console.warn('[desktop] shutdown', error));
+});
 let _conversationWarmup;
 function _pauseRunnerForIdentityChange() {
   _conversationWarmup?.reset();
@@ -744,6 +748,10 @@ if (!gotTheLock) {
   });
 
   function startDesktop(credentials) {
+    _desktopHost.mount(() => installDesktop(credentials));
+  }
+
+  function installDesktop(credentials) {
     if (_linuxModelStorage) _linuxModelStorage.bindVault(credentials);
     _deviceAuth.install({ app, ipcMain, safeStorage, credentials, onAuthUnavailable: _pauseRunnerForIdentityChange });
     _runnerRuntime.install({ app, ipcMain, identityOf: _deviceAuth.identity, sessionOf: _deviceAuth.session,
@@ -810,6 +818,7 @@ if (!gotTheLock) {
         _desktopOverlay.createWindow();
       }
     });
+    return () => _conversationWarmup?.reset();
   }
 }
 

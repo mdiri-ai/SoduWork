@@ -51,6 +51,9 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     if (_heartbeatTimer) { clearInterval(_heartbeatTimer); _heartbeatTimer = null; }
     clearReadyWatchdog();
     if (_unresponsiveTimer) { clearTimeout(_unresponsiveTimer); _unresponsiveTimer = null; }
+    _stopOverlayInputGuard();
+  }
+  function _stopOverlayInputGuard() {
     if (_overlayInputGuardTimer) { clearInterval(_overlayInputGuardTimer); _overlayInputGuardTimer = null; }
   }
   function reload() {
@@ -251,13 +254,14 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
        * except at exact pet/ring and rail-control targets. Drawing padding, gaps and passive bubbles
        * never gain that exception, including before native focus events arrive.
        */
-      const onTarget = _overlayShape.containsPoint(_overlayPetPriorityRects, local.x, local.y);
-      if (_isPointOverWorkWindow(point) && !onTarget) {
+      // Only ordinary hit regions need native work-window enumeration. Keep
+      // checking those on every tick, since a window can move under the cursor.
+      const inside = _overlayShape.containsPoint(_overlayInputRects, local.x, local.y);
+      if (inside && !_overlayShape.containsPoint(_overlayPetPriorityRects, local.x, local.y) &&
+          _isPointOverWorkWindow(point)) {
         _setOverlayInputIgnored(true);
         return;
       }
-      const inside = _overlayShape.containsPoint(
-        _overlayInputRects, local.x, local.y);
       _setOverlayInputIgnored(!inside, local);
     } catch (e) {
       /* Enable passthrough when global cursor position is unavailable rather than blocking other applications. */
@@ -281,7 +285,11 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
   }
 
   function _startOverlayInputGuard() {
-    if (_overlayInputGuardTimer) return;
+    if (!_overlayInputRects.length) {
+      _stopOverlayInputGuard();
+      return;
+    }
+    if (_overlayInputGuardTimer || !mainWindow.isVisible()) return;
     _overlayInputGuardTimer = setInterval(() => {
       _syncOverlayInputNow();
     }, 40);
@@ -813,8 +821,15 @@ function create({ app, BrowserWindow, ipcMain, screen, globalShortcut, Notificat
     setOverlayIdleInput();
 
     /* Restore native clipping after explicit tray or crash-recovery shows. */
-    mainWindow.on('hide', () => publishCompanionVisibility(owner));
+    mainWindow.on('hide', () => {
+      if (!isCurrent(owner)) return;
+      _stopOverlayInputGuard();
+      _setOverlayInputIgnored(true);
+      publishCompanionVisibility(owner);
+    });
     mainWindow.on('show', () => {
+      if (!isCurrent(owner)) return;
+      _startOverlayInputGuard();
       publishCompanionVisibility(owner);
       later(() => {
         if (!isCurrent(owner) || _emergencyMode) return;
