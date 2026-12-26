@@ -836,7 +836,7 @@ function create({ app, session, workRoot, replayTaskCopy, identityOf = () => req
     // excludes image bytes and cannot be used to budget the hydrated payload.
     const inlineImages = stored?.snapshot?.tools?.some(tool => tool?.readImages?.some?.(image => image?.data?.length >= 4096));
     if (!inlineImages && version && previewCache.accepts(version.bytes * 3) && stored?.digest === version.digest && version.digest === body?.digest && body.coverage?.complete &&
-        !body.historyProtection && !body.nativeConflict && !body.nativeReadError && !body.imported &&
+        !body.historyProtection && !body.nativeConflict && !body.nativeReadError && !body.imported && !body.localArtifactsPending &&
         !body.pendingUserTail && !body.unconfirmedUserTail && !body.requirementOrdinarySeed &&
         !artifacts?.archivePending && (completeArchive || !artifacts?.archive && !artifacts?.items?.length && !artifacts?.resources?.length) &&
         !require('./tool-terminal-receipts.cjs').hasUnresolvedTools(body) &&
@@ -1563,6 +1563,7 @@ function create({ app, session, workRoot, replayTaskCopy, identityOf = () => req
       // A failure or pause need not publish a completed-turn journal. Preserve
       // rejections and unfinished creator checks through the ordinary refresh.
       try { await deviceHistory.refresh(row.id, { journal: workspace ? undefined : handle.fileChanges || snapshot.fileChanges,
+        liveHandle: handle,
         ...require('./runtime-artifacts.cjs').historyPluginChecks(handle) }); }
       catch (error) {
         // A failed native read keeps the previous complete copy. The runtime
