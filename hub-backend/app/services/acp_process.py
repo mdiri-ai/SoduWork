@@ -25,7 +25,7 @@ def create_windows_job(proc: subprocess.Popen) -> OwnedProcessGroup | None:
     """Attach a Windows process to a private Job so descendants can be reaped."""
     if os.name != "nt":
         return None
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel32.CreateJobObjectW.restype = ctypes.c_void_p
     kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     kernel32.AssignProcessToJobObject.restype = ctypes.c_bool
@@ -43,7 +43,7 @@ def create_windows_job(proc: subprocess.Popen) -> OwnedProcessGroup | None:
 def _terminate_windows_job(ownership: OwnedProcessGroup | None) -> None:
     if not ownership or not ownership.windows_job or not ownership.active:
         return
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     kernel32.TerminateJobObject.restype = ctypes.c_bool
     kernel32.TerminateJobObject(ownership.windows_job, 1)
@@ -53,7 +53,7 @@ def _terminate_windows_job(ownership: OwnedProcessGroup | None) -> None:
 def _close_windows_job(ownership: OwnedProcessGroup | None) -> None:
     if not ownership or not ownership.windows_job:
         return
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle(ownership.windows_job)
     ownership.windows_job = None
