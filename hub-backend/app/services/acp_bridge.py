@@ -41,7 +41,12 @@ if TYPE_CHECKING or __package__:
     )
     from .access_scope import protected
     from .acp_access import AccessError, BridgeAccess
-    from .acp_process import OwnedProcessGroup, ProcessCleanupError, close_process, create_windows_job
+    from .acp_process import (
+        OwnedProcessGroup,
+        ProcessCleanupError,
+        close_process,
+        create_windows_job,
+    )
     from .acp_transition import Transition
 else:  # direct script entry used by source Runner
     import acp_model_options
@@ -58,7 +63,12 @@ else:  # direct script entry used by source Runner
     import zeroclaw_enterprise
     from access_scope import protected
     from acp_access import AccessError, BridgeAccess
-    from acp_process import OwnedProcessGroup, ProcessCleanupError, close_process, create_windows_job
+    from acp_process import (
+        OwnedProcessGroup,
+        ProcessCleanupError,
+        close_process,
+        create_windows_job,
+    )
     from acp_transition import Transition
 
 if __package__:
