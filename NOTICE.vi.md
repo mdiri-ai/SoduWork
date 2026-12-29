@@ -2,9 +2,13 @@
 
 [简体中文](NOTICE.zh-CN.md) · [English](NOTICE.md) · **Tiếng Việt** · [Tài liệu](docs/README.md)
 
-Mã nguồn của chính dự án dùng giấy phép MIT ở thư mục gốc. Mã, phông chữ, tài sản của bên thứ ba và mọi skill được nhập riêng giữ nguyên điều khoản gốc của chúng. Xem `third-party/manifest.json`, `client/THIRD_PARTY_NOTICES.md`, và bất kỳ LICENSE, UPSTREAM.md hoặc ADAPTATIONS.md riêng của từng thành phần.
+[Giấy phép MITNC-1.0 (MIT + NO CLAUDE)](LICENSE) bao phủ tài liệu MDiRi sở hữu hoặc được phép cấp phép theo các điều khoản này. [Thông báo MIT trước đây](third-party/licenses/soduwork-legacy-MIT.txt) chỉ áp dụng cho tài liệu đã phân phối theo MIT. Các đóng góp trước đó giữ điều khoản gốc của chúng trừ khi chủ quyền cho phép thay đổi.
 
-Nguồn gốc của biểu tượng connector được ghi trong `client/assets/connector-brands/sources.json`. Giấy phép của một tài sản không đồng nghĩa với việc bên thứ ba chứng thực thương hiệu.
+Mã, phông chữ, tài sản của bên thứ ba và các skill được cấp phép riêng giữ nguyên điều khoản gốc của chúng. Xem [manifest bên thứ ba](third-party/manifest.json), [thông báo desktop](client/THIRD_PARTY_NOTICES.md), và bất kỳ LICENSE, UPSTREAM.md hoặc ADAPTATIONS.md riêng của từng thành phần.
+
+[Danh mục biểu tượng connector](client/assets/connector-brands/sources.json) liệt kê nguồn của từng biểu tượng. Giấy phép của một tài sản không đồng nghĩa với việc bên thứ ba chứng thực thương hiệu.
+
+Nguồn biểu tượng runtime và hàm băm tệp được ghi trong [danh mục hình ảnh agent](client/assets/agent-brands/sources.json). [Thông báo hình ảnh runtime](client/assets/agent-brands/LICENSE.runtime-brands.txt) đi kèm tài sản desktop.
 
 Các fixture prompt-settlement và tool-preview trong `client/tests/dsh-acp-settlement.test.cjs` giữ lại các trích đoạn từ `@openma/deepseek-harness-acp` 0.4.40/0.4.41. Copyright 2026 The @openma/deepseek-harness-acp authors. Các trích đoạn vẫn theo Apache-2.0; xem `third-party/licenses/deepseek-harness-acp-LICENSE.txt`. Bộ nạp tương thích của SoduWork và các kiểm thử xung quanh là mã của chính dự án.
 

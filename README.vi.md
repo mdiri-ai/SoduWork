@@ -18,6 +18,8 @@
 
 **Đa harness · Đa agent · Tự triển khai**
 
+<img src="docs/assets/soduwork-demo.gif" alt="Demo sản phẩm SoduWork" width="100%" />
+
 Hoạt động với Pi · OpenCode · DeepSeek Harness · Qwen Code · Kimi Code · Codex Harness · Codex
 
 **Chạy từ mã nguồn**
@@ -37,7 +39,7 @@ cd SoduWork
 
 **[Ứng dụng desktop cho Windows](https://github.com/mdiri-ai/SoduWork/releases/latest)** | [Website](https://soduwork.ai) | [Demo trực tiếp](https://soduwork.ai) | [Tài liệu](docs/README.md) | [Website tài liệu](https://dev.soduwork.ai) | [Bản phát hành](https://github.com/mdiri-ai/SoduWork/releases) | [Discord](https://discord.gg/AXYNrAYHy)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/mdiri-ai/SoduWork)](https://github.com/mdiri-ai/SoduWork/releases)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#bắt-đầu-nhanh)
 [![Discord](https://img.shields.io/badge/chat-Discord-5865F2.svg)](https://discord.gg/AXYNrAYHy)
@@ -244,6 +246,8 @@ Một skill cho AI biết cách làm một việc gì đó. Một agent gói AI 
 
 **Từ cuộc trò chuyện của bạn tới cẩm nang của bạn — của riêng bạn hoặc của đội**: tạo hoặc lưu một plugin trong trò chuyện → kiểm tra trước và thử cục bộ → giữ cho riêng mình, hoặc gửi duyệt và công bố lên danh mục của đội. Dùng một mình thì nhẹ nhàng; chia sẻ cho đội thì thêm duyệt, cấp quyền và phiên bản hoá.
 
+Mở **Plugins** để ghim tối đa ba mục yêu thích, tìm một kết nối theo thẻ, thử một skill trong trò chuyện, hoặc duyệt chợ ứng dụng. Các nút tạo mới mở một cuộc trò chuyện thường với trợ lý tích hợp tương ứng. Đổi màu nhấn trong **Appearance** cập nhật cả bốn thẻ khi chúng đang mở.
+
 <details>
 <summary>Ví dụ: một bản tin tuần được kiểm tra đối chiếu với nguồn của nó</summary>
 
@@ -417,6 +421,8 @@ Xin đừng báo cáo vấn đề bảo mật trong các issue công khai. Làm 
 
 ## Giấy phép và ghi công
 
-Mã của chính SoduWork thuộc bản quyền MDiRi và được phát hành theo [Giấy phép MIT](LICENSE). Mã, phông chữ, đồ họa và công cụ đóng gói của bên thứ ba giữ giấy phép riêng của chúng; xem [Thông báo bên thứ ba](https://dev.soduwork.ai/docs/reference/third-party). Tên và logo SoduWork là thương hiệu của MDiRi và không được cấp phép theo MIT.
+MDiRi công bố mã SoduWork của mình theo **[MITNC-1.0 (MIT + NO CLAUDE)](LICENSE)**. Giấy phép source-available này loại trừ Anthropic và các bên khác được định nghĩa trong Mục 2. Hãy giữ thông báo bản quyền, thông báo cấp phép và Mục 2 khi phân phối lại mã.
+
+Các cấp phép MIT trước đây và giấy phép riêng cho mã, phông chữ, đồ họa và công cụ của bên thứ ba vẫn còn hiệu lực. Xem [thông báo giấy phép](NOTICE.md). MDiRi giữ quyền thương hiệu đối với tên và logo SoduWork.
 
 Cảm ơn Electron, React, FastAPI, SQLAlchemy và hệ sinh thái mã nguồn mở rộng lớn hơn, cùng các dự án agent mà SoduWork vận hành. Việc được liệt kê ở đây không có nghĩa là một dự án ủng hộ SoduWork.
