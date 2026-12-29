@@ -36,6 +36,47 @@ class LibraryFormatsTests(unittest.TestCase):
         finally:
             book.close()
 
+    def test_spreadsheet_round_trip_preserves_embedded_tabs_newlines_and_quotes(self):
+        from openpyxl import Workbook, load_workbook
+
+        expected_rows = [
+            ["name", "note"],
+            ["a", "x\ty"],
+            ["b", "line1\nline2"],
+            ["c", 'say "hi"'],
+            ["d", "line1\r\nline2"],
+            ["e", "trailing\n"],
+            ["f", "=1+1"],
+        ]
+        workbook = Workbook()
+        for row in expected_rows:
+            workbook.active.append(row)
+        original = io.BytesIO()
+        workbook.save(original)
+
+        editor_content = library_formats.read("spreadsheet", original.getvalue())
+        self.assertEqual(
+            editor_content,
+            'name\tnote\na\t"x\ty"\nb\t"line1\nline2"\nc\t"say ""hi"""\n'
+            'd\t"line1\r\nline2"\ne\t"trailing\n"\nf\t=1+1',
+        )
+
+        saved, suffix, mime = library_formats.export("spreadsheet", "sample", editor_content)
+        self.assertEqual(suffix, ".xlsx")
+        self.assertEqual(mime, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        reloaded = load_workbook(io.BytesIO(saved), read_only=True)
+        try:
+            actual_rows = [list(row) for row in reloaded.active.iter_rows(values_only=True)]
+        finally:
+            reloaded.close()
+        self.assertEqual(actual_rows, expected_rows)
+        self.assertEqual(library_formats.read("spreadsheet", saved), editor_content)
+
+    def test_spreadsheet_export_rejects_unclosed_quote(self):
+        with self.assertRaisesRegex(ValueError, "无法解析 TSV"):
+            library_formats.export("spreadsheet", "broken", 'name\tnote\na\t"unclosed')
+
     def test_presentation_without_title_or_body_placeholder_is_readable(self):
         from pptx import Presentation
         from pptx.util import Inches
