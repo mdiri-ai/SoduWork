@@ -12,6 +12,7 @@ from .models import Client, Integration, Role, User
 from .permissions import ALL_KEYS
 from .services import client_access, device_auth
 from .services.auth_principals import DevicePrincipal
+from .services.ingest_auth import integration_by_ingest_token
 
 settings = get_settings()
 
@@ -224,8 +225,7 @@ async def current_integration(
     """Resolve an integration from its X-Ingest-Token for ingest and webhook authentication."""
     if not x_ingest_token:
         raise HTTPException(status_code=401, detail="缺少 X-Ingest-Token")
-    res = await session.execute(select(Integration).where(Integration.ingest_token == x_ingest_token))
-    integ = res.scalar_one_or_none()
+    integ = await integration_by_ingest_token(session, x_ingest_token)
     if integ is None:
         raise HTTPException(status_code=401, detail="无效的 ingest token")
     if not integ.enabled:
