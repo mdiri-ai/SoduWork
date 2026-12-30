@@ -54,7 +54,7 @@ def _bounded_package(data):
         raise ValueError('此文件只支持预览和下载') from exc
 
 
-def _csv_rows(content: str, *, delimiter: str, strict: bool):
+def _csv_rows(content: str, *, delimiter: str, strict: bool, label: str = 'CSV'):
     reader = csv.reader(StringIO(content, newline=''), delimiter=delimiter, strict=strict)
     try:
         for row_index, row in enumerate(reader):
@@ -62,7 +62,7 @@ def _csv_rows(content: str, *, delimiter: str, strict: bool):
                 raise ValueError('电子表格最多支持 5000 行和 100 列')
             yield row
     except csv.Error as exc:
-        raise ValueError(f'无法解析 CSV，请检查双引号是否配对，且每个单元格不超过 {csv.field_size_limit()} 个字符') from exc
+        raise ValueError(f'无法解析 {label}，请检查双引号是否配对，且每个单元格不超过 {csv.field_size_limit()} 个字符') from exc
 
 
 def export(kind: str, title: str, content: str, text_format: str | None = None):
@@ -95,13 +95,7 @@ def export(kind: str, title: str, content: str, text_format: str | None = None):
         book = Workbook()
         sheet = book.active
         sheet.title = 'Sheet1'
-        lines = content.splitlines()
-        if len(lines) > 5000:
-            raise ValueError('电子表格最多支持 5000 行')
-        for row_index, line in enumerate(lines, 1):
-            cells = line.split('\t')
-            if len(cells) > 100:
-                raise ValueError('电子表格最多支持 100 列')
+        for row_index, cells in enumerate(_csv_rows(content, delimiter='\t', strict=True, label='TSV'), 1):
             for column, value in enumerate(cells, 1):
                 cell = sheet.cell(row_index, column)
                 if len(value) > XLSX_CELL_CHARACTER_LIMIT:
@@ -152,12 +146,16 @@ def read(kind: str, data: bytes) -> str:
             sheet = book.active
             if not sheet or (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 100:
                 raise ValueError('电子表格最多支持 5000 行和 100 列')
-            rows = []
-            for row in sheet.iter_rows(values_only=True):
-                if len(rows) >= 5000 or len(row) > 100:
+            out = StringIO(newline='')
+            writer = csv.writer(out, delimiter='\t', lineterminator='\n')
+            for row_index, row in enumerate(sheet.iter_rows(values_only=True)):
+                if row_index >= 5000 or len(row) > 100:
                     raise ValueError('电子表格最多支持 5000 行和 100 列')
-                rows.append('\t'.join(str(c) if c is not None else '' for c in row))
-            return '\n'.join(rows)
+                writer.writerow([str(c) if c is not None else '' for c in row])
+            result = out.getvalue()
+            if result.endswith('\n'):
+                result = result[:-1]
+            return result
         finally:
             book.close()
     if kind == 'presentation':
