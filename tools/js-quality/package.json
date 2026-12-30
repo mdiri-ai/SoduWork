@@ -7,6 +7,6 @@
     "lint:files": "cd ../.. && eslint --config tools/js-quality/eslint.config.mjs --max-warnings 0"
   },
   "devDependencies": {
-    "eslint": "10.16.0"
+    "eslint": "10.17.0"
   }
 }
