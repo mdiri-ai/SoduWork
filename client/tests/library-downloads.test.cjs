@@ -7,9 +7,10 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(resolve(__dirname, '../components/panels/library-downloads.js'), 'utf8');
 
-function fixture() {
+function fixture(document) {
   let owner = 'alice', progress, sequence = 0;
   const calls = [], window = new EventTarget();
+  window.document = document;
   window.crypto = { randomUUID: () => 'request-' + ++sequence };
   window.soduWorkAPI = { onLibraryDownloadProgress(callback) { progress = callback; return () => { progress = null; }; } };
   window.SoduWorkAPI = {
@@ -80,6 +81,37 @@ test('progress is scoped to the original request, and saving retains a trustwort
   push('downloading', 1, 2);
   assert.equal(api.get('doc').status, 'cancelled');
   assert.equal(updates.length, count);
+});
+
+test('returning to a downloading ZIP member restores progress after folder navigation clears the row', async () => {
+  const document = new EventTarget();
+  document.documentElement = { lang: 'en-US' };
+  document.createElement = tag => ({ tag, setAttribute() {}, removeAttribute() {} });
+  const row = {
+    hidden: true, classList: { add() {} },
+    replaceChildren(...nodes) { this.firstChild = nodes[0]; this.lastChild = nodes.at(-1); },
+  };
+  const { api, calls, progress } = fixture(document);
+  const member = { path: 'folder/a.txt', archive: true };
+  const pending = api.start('zip', 'docs.zip', member);
+  await Promise.resolve();
+  const { requestId } = calls[0];
+  progress({ requestId, phase: 'downloading', received: 20, total: 100 });
+  api.paint(row, 'zip', member);
+  assert.match(row.firstChild.textContent, /20%/);
+  // The preview pane clears its selected-member row when visiting a folder.
+  row.hidden = true;
+  row.replaceChildren();
+  progress({ requestId, phase: 'downloading', received: 45, total: 100 });
+  assert.equal(api.paint(row, 'zip', member), true);
+  assert.equal(row.hidden, false);
+  assert.match(row.firstChild?.textContent || '', /45%/);
+  assert.equal(row.lastChild.tag, 'progress');
+  assert.equal(row.lastChild.value, 0.45);
+  calls[0].resolve({ cancelled: true });
+  await pending;
+  assert.equal(api.paint(row, 'zip', member), false);
+  assert.equal(row.hidden, true);
 });
 
 test('switching away and back never restores prior requests or result receipts', async () => {

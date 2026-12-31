@@ -64,8 +64,11 @@
     if (!indicator) {
       indicator = { label: doc.createElement('span'), bar: doc.createElement('progress') };
       element.classList.add('library-download-progress');
-      element.replaceChildren(indicator.label, indicator.bar);
       indicators.set(element, indicator);
+    }
+    // Archive navigation clears the member row while a folder is selected.
+    if (element.firstChild !== indicator.label || element.lastChild !== indicator.bar) {
+      element.replaceChildren(indicator.label, indicator.bar);
     }
     const waitingForSave = String(id).startsWith('local-') && !row.hasProgress;
     const label = tx(waitingForSave ? '等待选择保存位置' : row.status === 'saving' ? '正在保存…' :
