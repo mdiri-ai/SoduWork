@@ -65,7 +65,7 @@ def _bundle(installer, *, version="1.12.69", artifact_name=None, release_id=None
 
 
 def _release_row(release_id, version, name, *, enabled=True, platform="linux", arch="x64",
-                 channel="stable"):
+                 channel="stable", download_url=""):
     # Use fixed b"00" content and its matching SHA-256 for real integrity checks.
     return ClientRelease(
         id=release_id, version=version, channel=channel, platform=platform,
@@ -74,6 +74,7 @@ def _release_row(release_id, version, name, *, enabled=True, platform="linux", a
         artifact_size=2, sha256=hashlib.sha256(b"00").hexdigest(),
         key_id="soduwork-client-release-2026b", signature="s" * 88,
         notes="", mandatory=False, min_version="", enabled=enabled,
+        download_url=download_url,
         created_by="test", created_at=None)
 
 
@@ -271,8 +272,9 @@ class MacDownloadRouteTests(_SqliteIsolated):
 
 
 class WindowsDownloadRouteTests(_SqliteIsolated):
-    """Windows public downloads share Linux/macOS sourcing: prefer release channels, then directory
-    fallback.
+    """Windows public downloads share Linux/macOS sourcing: prefer release channels, then
+    directory fallback. Releases with a registered mirror URL redirect instead of streaming
+    from the Hub.
     """
 
     async def test_prefers_release_channel_newest(self):
@@ -309,6 +311,62 @@ class WindowsDownloadRouteTests(_SqliteIsolated):
         self.assertEqual(response.content, b"legacy")
         self.assertEqual(info["filename"], "SoduWork-Setup.exe")
         self.assertIn('filename="SoduWork-Setup.exe"', response.headers["content-disposition"])
+
+    async def test_prefers_registered_mirror_without_local_traffic(self):
+        mirror = "https://files.example.test/soduwork/SoduWork-1.12.67-Setup.exe"
+        rows = [
+            _release_row("w-old", "1.12.57", "SoduWork-1.12.57-Setup.exe",
+                         platform="win32", arch="x64"),
+            _release_row("w-new", "1.12.67", "SoduWork-1.12.67-Setup.exe",
+                         platform="win32", arch="x64", download_url=mirror),
+        ]
+        app = await self._app(rows)
+        with _trust_stub():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://test") as client:
+                info = (await client.get("/api/v1/download/client/info")).json()
+                download_response = await client.get("/api/v1/download/client",
+                                                     follow_redirects=False)
+                release_response = await client.get(
+                    "/api/v1/download/client/releases/w-new", follow_redirects=False)
+        self.assertTrue(info["available"])
+        self.assertEqual(info["version"], "1.12.67")
+        self.assertEqual(info["sha256"], rows[1].sha256)
+        self.assertEqual(download_response.status_code, 302)
+        self.assertEqual(download_response.headers["location"], mirror)
+        self.assertEqual(release_response.status_code, 302)
+        self.assertEqual(release_response.headers["location"], mirror)
+
+    async def test_mirror_release_serves_without_hub_local_copy(self):
+        mirror = "https://files.example.test/soduwork/SoduWork-1.12.67-Setup.exe"
+        app = await self._app([])
+        async with self.sessions() as session:
+            session.add(_release_row("w-mirror", "1.12.67", "SoduWork-1.12.67-Setup.exe",
+                                     platform="win32", arch="x64", download_url=mirror))
+            await session.commit()
+        with _trust_stub():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://test") as client:
+                info = (await client.get("/api/v1/download/client/info")).json()
+                download_response = await client.get("/api/v1/download/client",
+                                                     follow_redirects=False)
+        self.assertTrue(info["available"])
+        self.assertEqual(info["version"], "1.12.67")
+        self.assertEqual(download_response.status_code, 302)
+        self.assertEqual(download_response.headers["location"], mirror)
+
+    async def test_non_http_mirror_falls_back_to_local_artifact(self):
+        rows = [_release_row("w-bad", "1.12.67", "SoduWork-1.12.67-Setup.exe",
+                             platform="win32", arch="x64",
+                             download_url="javascript:alert(1)")]
+        app = await self._app(rows)
+        with _trust_stub():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://test") as client:
+                response = await client.get("/api/v1/download/client",
+                                            follow_redirects=False)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"00")
 
 
 class PublicBetaDownloadTests(_SqliteIsolated):
