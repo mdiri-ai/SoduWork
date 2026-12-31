@@ -197,7 +197,14 @@
     if (dialog?.open) { input.focus(); return; }
     if (document.querySelector('dialog[open]')) return;
     mount(); restoreFocus = document.activeElement; openEpoch++; observedScope = sources.scope(); active = 'all'; selected = 0; input.value = ''; status.textContent = ''; composing = false;
-    service = core.create({ sources: sources.createSources(), scope: sources.scope, update(value) { snapshot = value; renderResults(); } });
+    service = core.create({
+      sources: sources.createSources(), scope: sources.scope,
+      update(value) {
+        const queryChanged = snapshot?.query !== value.query;
+        snapshot = value;
+        renderResults(queryChanged);
+      },
+    });
     dialog.showModal(); translate(); input.focus(); run();
   }
   global.SoduWorkGlobalSearch = { open, close, refreshEntry: translate, isOpen: () => !!dialog?.open };

@@ -118,6 +118,23 @@ if (!process.versions.electron) {
       assert.equal(await run(`cancelRequests.at(-1)`), true);
       assert.equal(await run(`routes.at(-1)[1].chatId`), 'chat-0');
       assert.equal(await run(`document.activeElement.id`), 'wsGlobalSearch');
+      // Both queries have enough cached hits to keep the list scrollable throughout the change.
+      await run(`window.originalProjects = WorkspaceShell.searchProjects;
+        WorkspaceShell.searchProjects = () => ['alpha', 'beta'].flatMap(prefix =>
+          Array.from({length:40}, (_, i) => ({id: prefix + i, name: prefix + i})));
+        SoduWorkGlobalSearch.open();
+        document.querySelector('[data-search-category="projects"]').click();
+        searchInput.value='alpha'; searchInput.dispatchEvent(new Event('input',{bubbles:true}));`);
+      await settle();
+      assert.ok(await run(`document.getElementById('globalSearchResults').scrollTop = 10000;
+        document.getElementById('globalSearchResults').scrollTop`) > 0);
+      await run(`searchInput.value='beta'; searchInput.dispatchEvent(new Event('input',{bubbles:true}));`);
+      assert.equal(await run(`document.getElementById('globalSearchResults').scrollTop`), 0);
+      await settle();
+      assert.equal(await run(`document.getElementById('globalSearchResults').scrollTop`), 0);
+      await run(`searchInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+        WorkspaceShell.searchProjects = originalProjects; delete window.originalProjects;`);
+      assert.deepEqual(await run(`routes.at(-1)`), ['project', 'beta0']);
       await run(`SoduWorkGlobalSearch.open(); fixtureLocale='en-US'; dispatchEvent(new Event('soduwork-locale-change'));`); await settle();
       assert.equal(await run(`document.querySelector('[data-search-category="chats"]').textContent`), 'Conversations');
       assert.equal(await run(`document.querySelector('dialog footer kbd')`), null);
