@@ -282,7 +282,8 @@ async function archivedModelSelection(app, id, { preview = false, includeProvide
   // Only an authenticated owner preview needs the route to disambiguate
   // same-name models. Generic previews keep their name-only contract.
   if (preview && !saved.inherited) return { name: saved.name,
-    ...(includeProvider && saved.providerId ? { providerId: saved.providerId } : {}) };
+    ...(includeProvider && saved.providerId ? { providerId: saved.providerId } : {}),
+    ...(includeProvider && saved.thinkingLevel ? { thinkingLevel: saved.thinkingLevel } : {}) };
   return { name: saved.name, ...(saved.forkAdapterId ? { adapterId: saved.forkAdapterId } : {}),
     ...(saved.providerId ? { providerId: saved.providerId } : {}),
     ...(saved.thinkingLevel ? { thinkingLevel: saved.thinkingLevel } : {}) };

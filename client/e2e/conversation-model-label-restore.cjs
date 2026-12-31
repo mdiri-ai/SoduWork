@@ -72,7 +72,7 @@ app.whenReady().then(async () => {
       { type: 'message', id: 'request', parentId: null, message: { role: 'user', content: 'Request ' + id } },
       { type: 'custom', id: 'permission', parentId: 'request', customType: 'soduwork.access.policy',
         data: require('../main/access-control/policy').create(id === 'chat-a' ? 'full' : 'readonly', profile) },
-      { type: 'custom', id: 'model', parentId: 'permission', customType: 'soduwork.model.selection', data: { name } },
+      { type: 'custom', id: 'model', parentId: 'permission', customType: 'soduwork.model.selection', data: { name, ...(id === 'chat-b' ? { thinkingLevel: 'high' } : {}) } },
       { type: 'message', id: 'done', parentId: 'model', message: { role: 'assistant', model: name, content: [{ type: 'text', text: 'Finished ' + id }] } },
     ].map(item => JSON.stringify(item)).join('\n'));
     return { id, path: archive, adapterId: 'pi', title: id, count: 2, at: 123456, cwd: profile, workOwner: owner,
@@ -191,7 +191,8 @@ app.whenReady().then(async () => {
   assert.equal(replies.get('chat-a').snapshot.execution.continuationAccess.mode, 'full');
   await verifyLabel('GLM 本地', 'The first completed archive must show its local label before opening the picker');
   const local = { name: reference, label: 'GLM 本地', localOnly: true };
-  const hub = name => ({ name: 'deepseek-chat', label: name });
+  const hub = name => ({ name: 'deepseek-chat', label: name, reasoning: true, thinkingMode: 'always',
+    reasoningLevels: ['minimal', 'low', 'medium', 'high'] });
   const directoryFor = label => ({ usable: [local, hub(label)] });
   const hubLabel = 'DeepSeek 新名称';
   await setDirectory(directoryFor('DeepSeek 原名称'));
@@ -199,6 +200,19 @@ app.whenReady().then(async () => {
   assert.equal(await enter('chat-b'), true);
   await waitLabel('DeepSeek 原名称', 'A historical Hub model resolves its label without opening the picker');
   assert.equal(await js('directoryOptions.at(-1).refreshManaged'), true);
+  async function openEffort() {
+    await js("document.querySelector('.nmodel-button').click()");
+    await until("document.querySelector('[data-effort-slider]')", 'Pi effort slider opens');
+    return js("document.querySelector('[data-effort-slider]').value");
+  }
+  assert.equal(await openEffort(), '3', 'Completed Pi chat shows the saved high effort');
+  await js(`(() => { const slider = document.querySelector('[data-effort-slider]');
+    slider.value = '1'; slider.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await until("document.querySelector('[data-effort-label]').textContent === '低'", 'Manual choice is visible');
+  await enter('chat-a');
+  await enter('chat-b');
+  assert.equal(await openEffort(), '1', 'Unsent manual choice wins over archived effort');
+  await js("document.querySelector('.nmodel-button').click()");
   await refreshDirectory(directoryFor(hubLabel));
   await waitLabel(hubLabel, 'A Hub model rename is visible without a click');
   assert.equal(await js("document.querySelector('.nmodel-pop').hidden"), true);
