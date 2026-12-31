@@ -189,7 +189,14 @@ class ScheduleRunnerDispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run.state, "succeeded")
             dispatch.assert_awaited_once()
 
+    async def test_reuse_reclaims_same_timer_after_interruption(self):
+        self.schedule.session_mode = 'reuse'
+        await self._check_reclaimed_timer()
+
     async def test_reclaimed_timer_uses_immutable_identity_when_route_changed_after_claim(self):
+        await self._check_reclaimed_timer()
+
+    async def _check_reclaimed_timer(self):
         await self.due_cloud_timer()
         target = self.schedule.assignee_id
         self.schedule.assignee_id = "local:codex"

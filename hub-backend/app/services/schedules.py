@@ -490,6 +490,17 @@ async def execute_one(session: AsyncSession, s, trigger: str = "timer",
         restored = await _recover_legacy_retry(session, s, idempotency_key)
         if restored is not None:
             return restored
+    # Reuse-mode runs continue one conversation. A still-active run must hold
+    # back the next occurrence — timer or manual — instead of dispatching a
+    # duplicate prompt into that conversation. The skip is truthful (ok: True)
+    # so manual endpoints return it as a successful no-op, not a dispatch
+    # failure; the timer loop ignores the response either way.
+    if str(getattr(s, "session_mode", "") or "fresh") == "reuse":
+        from .schedule_run_contracts import latest_run_active
+        if await latest_run_active(session, s.id, idempotency_key):
+            return {"ok": True, "skipped": True,
+                    "skipReason": "上一轮自动化仍在执行，本次已跳过",
+                    "scheduleRunId": "", "scheduleRunState": "running"}
     claimed = True
     if idempotency_key:
         run, claimed = await claim_run(session, s, trigger, idempotency_key)
@@ -566,12 +577,14 @@ async def execute_one(session: AsyncSession, s, trigger: str = "timer",
                     dict(run.receipt or {}).get("timing", {}).get("every") == "once")
     schedule_id, plan_exists = s.id, True
     # Adapter failures may roll back the transaction and expire both ORM rows.
-    # Capture display/diagnostic values before crossing that boundary.
+    # Capture display/diagnostic values before crossing that boundary. Reuse
+    # runs share one conversation, so their fallback title must be stable too.
+    reuse_mode = str(getattr(s, "session_mode", "") or "fresh") == "reuse"
     run_id = run.id
     timer = trigger in ("timer", "retry") and (run.receipt or {}).get("triggerOrigin") != "manual"
     stamp = (run.receipt or {}).get("scheduledAt") if timer else None
     scheduled_at = datetime.fromisoformat(stamp) if stamp else None
-    conversation_title = automation_conversation_title(s, run.started_at)
+    conversation_title = automation_conversation_title(s, run.started_at, stable=reuse_mode)
     # A previous Hub may have committed the handoff but crashed before linking it.
     # Resolve that identity before live preflight can reject or reroute the target.
     automatic = trigger in ("timer", "retry") and bool(idempotency_key)
