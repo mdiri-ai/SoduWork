@@ -7,7 +7,9 @@ function fixture(count, accountRows, beforeLocalPage) {
   class Element {
     constructor() {
       this.children = []; this.attributes = {}; this.replacements = 0; this.handlers = {};
-      this.classList = { add() {}, remove() {}, contains: () => true, toggle() {} };
+      const classes = new Set();
+      this.classList = { add: name => classes.add(name), remove: name => classes.delete(name),
+        contains: name => classes.has(name), toggle() {} };
     }
     append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } }
     appendChild(item) { this.append(item); return item; }
@@ -243,6 +245,33 @@ test('late archive replies from a previous account cannot replace the current ar
   await new Promise(resolve => setImmediate(resolve));
   const titles = f.elements.get('archiveHistoryList').children.map(item => item.children[0].children[0].textContent);
   assert.deepEqual(titles, ['Saved 0', 'Saved 1', 'Saved 2']);
+});
+
+test('a workspace change while archives are closed leaves no stale actions on reopen, even if loading fails', async () => {
+  const f = fixture(2, []);
+  archivedProject(f, ['archived-0']);
+  const chats = f.elements.get('archiveHistoryList'), projects = f.elements.get('archiveProjectsList');
+  const items = list => list.children.filter(node => node.className === 'archive-history-item');
+  f.window.openArchiveHistory();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(items(chats).length, 2);
+  assert.equal(items(projects).length, 1);
+  f.window.closeArchiveHistory();
+  let reads = 0;
+  f.window.soduWorkAPI.conversationSession.history = async () => {
+    reads++;
+    return { ok: false, reason: 'New workspace unavailable' };
+  };
+  f.window.dispatchEvent(new Event('soduwork-history-workspace-changed'));
+  assert.equal(reads, 0, 'the hidden panel waits for the user to reopen it');
+  f.window.openArchiveHistory();
+  assert.equal(items(chats).length, 0);
+  assert.equal(items(projects).length, 0);
+  assert.equal(f.elements.get('archiveHistoryCount').textContent, '0 条会话 · 0 个项目');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.elements.get('archiveHistoryStatus').textContent, 'New workspace unavailable');
+  assert.equal(items(chats).length, 0);
+  assert.equal(items(projects).length, 0);
 });
 
 test('a revoked archive workspace drops old rows and cursors before its bounded recovery', async () => {

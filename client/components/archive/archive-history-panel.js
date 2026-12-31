@@ -452,8 +452,9 @@
     renderEpoch++;
     activeRead = null;
     archiveChats = []; archiveProjects = [];
+    // Closing only hides the panel. Drop old actions before the next read can stall or fail.
+    renderFiltered();
     if (document.getElementById('archivePanel')?.classList.contains('show')) {
-      renderFiltered();
       if (workspaceChanged && event.detail?.retry === false) message('读取归档历史失败', true);
       else void render(workspaceChanged);
     }
