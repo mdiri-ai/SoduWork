@@ -538,6 +538,11 @@
       o.hint.hidden = !hint;
     }
 
+    function canOpenNativeSvg(row) {
+      return row.file.nativeReference && row.file.previewRef && extension(row.name) === 'svg' &&
+        extension(row.nativePath) === 'svg' && typeof global.ChatWorkbench?.openInput === 'function';
+    }
+
     function paint() {
       if (!tray) return;
       tray.innerHTML = rows.map((row, index) => {
@@ -558,7 +563,7 @@
             '<img src="' + esc(row.url) + '" alt=""></button>' + removeButton +
             '</article>';
         }
-        const openable = image || row.kind === 'text';
+        const openable = row.nativePath ? canOpenNativeSvg(row) : image || row.kind === 'text';
         const badge = row.kind === 'dir' ? '<svg class="catt-dir" viewBox="0 0 24 24" aria-hidden="true">' +
             '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
           : row.kind === 'text' ? '<span class="catt-file">TXT</span>'
@@ -740,6 +745,11 @@
 
     async function openRowPreview(row) {
       if (!row) return;
+      if (row.nativePath) {
+        // Use the session-bound preview of the staged copy, never a file URL.
+        if (canOpenNativeSvg(row) && !global.ChatWorkbench.openInput(row.file)) notify('图片暂时无法打开');
+        return;
+      }
       // Draft thumbnails already have a local image URL. Sent images use a narrower native reader.
       const imageUrl = row.url;
       const api = o.api || (global.soduWorkAPI &&

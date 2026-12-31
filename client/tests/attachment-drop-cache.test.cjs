@@ -360,6 +360,36 @@ test('draft images open their thumbnail URL without expanding sent image support
   }
 });
 
+test('native SVG chips reopen only the staged workbench preview with its original reference', () => {
+  let click;
+  const opened = [], notices = [];
+  const window = { ChatWorkbench: { openInput(file) { opened.push(file); return true; } } };
+  const overlay = { addEventListener() {}, querySelector: () => ({ focus() {} }) };
+  const document = { createElement: () => overlay, body: { appendChild() {} }, addEventListener() {} };
+  const api = loadComponent(null, { window, document });
+  const tray = { ...fakeTray(), addEventListener: (_, listener) => { click = listener; } };
+  const picker = api.create({ tray, say: message => notices.push(message) });
+  const file = { nativeReference: true, name: 'diagram.SVG', path: 'C:/fixture/staged/diagram.SVG',
+    size: 200, type: 'image/svg+xml', previewRef: 'att.fixture' };
+  const open = () => click({ target: { closest: key =>
+    key.startsWith('.catt-openable') ? { dataset: { cattOpen: '0' } } : null } });
+  picker.addReferences([file]);
+  assert.match(tray.innerHTML, /catt-openable/);
+  assert.doesNotMatch(tray.innerHTML, /staged|att\.fixture/);
+  open();
+  assert.equal(opened[0], picker.files()[0]);
+  assert.equal(opened[0].path, file.path);
+  assert.equal(opened[0].previewRef, file.previewRef);
+  assert.deepEqual(notices, []);
+  for (const unsupported of [{ ...file, previewRef: '' }, { ...file, name: 'wrong.txt' }, { ...file, path: 'C:/fixture/wrong.txt' }]) {
+    picker.clear();
+    picker.addReferences([unsupported]);
+    assert.doesNotMatch(tray.innerHTML, /catt-openable/);
+    open();
+  }
+  assert.equal(opened.length, 1);
+});
+
 test('a draft SVG opens as a passive image and copies only a bounded PNG from the decoded preview', async () => {
   let copied, decoded, drawn, open, click;
   const image = { naturalWidth: 10000, naturalHeight: 5000, decode: async () => { decoded = true; } };
