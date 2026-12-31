@@ -33,6 +33,8 @@ from .api import (
     cloud_conversations,
     cloud_environments,
     cloud_execution_sync,
+    connector_reads,
+    connector_reviews,
     conversation_content_migrations,
     conversation_handoffs,
     conversation_projects,
@@ -203,6 +205,7 @@ async def lifespan(app: FastAPI):
         cloud_recovery,
         dispatch_reconcile,
         managed_grant_cleanup,
+        plugin_cover_backfill,
         pty_term,
         repository_catalog,
         repository_issue_worker,
@@ -224,6 +227,7 @@ async def lifespan(app: FastAPI):
     from .services import account_mail, account_privacy, task_notifications
     from .services import im_worker
     factories = [
+        ("plugin_cover_backfill", plugin_cover_backfill.run),
         ("account_mail", account_mail.worker_loop),
         ("account_privacy", account_privacy.tick_loop),
         ("managed_grant_cleanup", managed_grant_cleanup.sweep_loop),
@@ -448,7 +452,7 @@ for _r in (cloud_execution_sync.router, legal_documents.router, legal_documents.
            admin.router, business_records.router, quotas.router, model_runtime_api.router, model_capabilities_api.router,
            release.router, environments.router, project_issue_delivery.router, repomap.router,
            repositories.router, repository_issues.router, attachments.router, ingest.router,
-           library.router, deliveries.router,
+           library.router, deliveries.router, connector_reads.router, connector_reviews.router,
            plugins.router, plugins.run_router, plugin_publishers.router, plugin_client_catalog.router, plugin_client_runs.router, plugin_activity.router, plugin_permissions.router, plugin_permissions.admin_router, updates.router, download.router,
            client_updates.router, client_updates.admin_router, client_updates.deployment_router,
            client_release_notes.router, client_release_notes.admin_router,
