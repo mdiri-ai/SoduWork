@@ -9,7 +9,7 @@ from alembic.operations import Operations
 import sqlalchemy as sa
 
 revision = "0098_model_key_length"
-down_revision = "0106_cloud_history_hide"
+down_revision = "0108_merge_history_reviews"
 branch_labels = None
 depends_on = None
 

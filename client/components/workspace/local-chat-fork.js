@@ -148,7 +148,8 @@
     const agents = global.AgentBrand?.transcript({ turnScoped: true });
     const parts = [], seenTools = [], grouped = new Map();
     view.groups = new Set();
-    for (const tool of tools) {
+    const timeline = ctx._commandTimeline?.(snapshot, tools, { historicalPage: true, finals });
+    for (const tool of timeline?.tools || tools) {
       if (!grouped.has(tool.after)) grouped.set(tool.after, []);
       grouped.get(tool.after).push(tool);
     }
@@ -161,7 +162,7 @@
       if (final) positions.set(snapshot.history.messageIndices[i], turn);
       const summary = turns.get(i);
       agents?.before(parts, user ? null : message.sourceAgent, anchor, !user);
-      parts.push(ctx._historyMessageHtml(snapshot, i, final, summary?.lastToolBlock ?? -1, plugins));
+      parts.push(ctx._historyMessageHtml(snapshot, i, final, summary?.lastToolBlock ?? -1, plugins, timeline?.folded.has(i)));
       if (user && summary) parts.push(summaries.html(summary, ''));
       const steps = grouped.get(i);
       if (steps) global.ChatTools.appendTimeline(parts, steps, seenTools, anchor, false, ctx._toolHtml, view.groups);
@@ -313,7 +314,9 @@
     let version = row.version, pending = Promise.resolve(), failed = false;
     input.addEventListener('input', () => {
       const text = input.value;
-      const blocked = global.ConnectorSecretFile?.marked(text) || global.CreationCredentials?.contains(text);
+      const credentials = global.CreationCredentials;
+      const blocked = global.ConnectorSecretFile?.marked(text) || credentials?.sensitiveSubmission?.(text) ||
+        credentials?.configuration?.(text) || credentials?.contains(text);
       const draft = blocked ? '' : text;
       pending = pending.then(async () => {
         if (failed) return;

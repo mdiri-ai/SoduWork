@@ -4,7 +4,7 @@ const { File } = require('node:buffer');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 
-function fixture() {
+function fixture({ studio = true } = {}) {
   const requests = [], notices = [], listeners = new Map(), callbacks = new Set();
   let root, timer, flow, scope = 'a', receipts = 0, disposed = 0;
   const el = () => ({
@@ -30,7 +30,8 @@ function fixture() {
   const sandbox = { window, Event, URLSearchParams, File, atob,
     setTimeout(fn) { callbacks.add(fn); return timer = fn; }, clearTimeout: fn => callbacks.delete(fn) };
   for (const file of ['../../core/creator-registry', '../../core/connector-setup', 'connector-config', '../../core/connector-database-input',
-    'connector-chat-guide', 'package-chat-guide', 'package-creators', 'mcp-studio-creator', 'creation-dialogue'])
+    'connector-chat-guide', 'package-chat-guide', 'package-creators', ...(studio ? ['mcp-studio-creator'] : []),
+    'connector-runtime-prompts', 'creation-dialogue'])
     vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../components/panels/' + file + '.js'), 'utf8'), sandbox);
   window.SoduWorkConnectorChat = { ...window.SoduWorkConnectorChat, start(local, data) {
     requests.push(data);
@@ -161,6 +162,46 @@ test('local answers never echo free text, and stale clicks cannot approve anothe
   assert.doesNotMatch(JSON.stringify([f.root, f.notices]), /ya29|private-value|SECRET_V1/);
 });
 
+test('local database questions keep answers outside chat and close with the owning turn', () => {
+  for (const mode of ['answer', 'cancel', 'timeout', 'account', 'navigation']) {
+    const f = fixture(), answers = [], anchor = {};
+    f.ctx._mount = () => ({ querySelector: query => query === '.nbox' ? anchor : undefined });
+    let active, closed = 0;
+    f.window.SoduWorkQuestions = { askUserQuestion(options) {
+      active = options;
+      return { close() { closed++; options.onCancel('dismiss'); } };
+    } };
+    f.sync();
+    f.flow.questions({ questions: [{ key: 'targets', type: 'text' }] }, result => {
+      answers.push(result.targets);
+      f.flow.finish('done');
+    });
+    assert.equal(active.anchor, anchor);
+    assert.equal(f.send('private_target'), false);
+    if (mode === 'cancel') active.onCancel('cancel');
+    if (mode === 'timeout') f.timeout();
+    if (mode === 'account') f.changeOwner();
+    if (mode === 'navigation') { f.ctx._viewEpoch++; f.sync(false); }
+    active.onAnswer({ targets: 'private_target' });
+    active.onAnswer({ targets: 'late' });
+    assert.deepEqual(answers, mode === 'answer' ? ['private_target'] : []);
+    assert.equal(closed, 1);
+    assert.equal(f.disposed, 1);
+    assert.doesNotMatch(JSON.stringify(f.root), /private_target|late/);
+  }
+});
+
+test('local questions that cannot mount cancel setup instead of changing the permission flow', async () => {
+  const f = fixture();
+  f.window.SoduWorkQuestions = { askUserQuestion: () => null };
+  f.sync();
+  f.flow.questions({ questions: [] }, assert.fail);
+  await Promise.resolve();
+  assert.equal(f.disposed, 1);
+  assert.equal(f.receipts, 0);
+  assert.equal(f.callbacks.size, 0);
+});
+
 test('cancellation, expiry, account switch and navigation invalidate every continuation', () => {
   for (const change of [f => f.send('取消'), f => f.timeout(), f => f.changeOwner(), f => {
     f.ctx._viewEpoch++; f.sync(false);
@@ -228,9 +269,76 @@ test('package deliveries wait for a click even after the current turn settles an
   }
 });
 
+function longTurn(f) {
+  const acc = require('../main/pi-session/event-stream').create();
+  acc.state.messages.push({ ...f.user, blocks: [], done: true });
+  for (let i = 0; i < 171; i++) acc.state.messages.push({
+    role: 'assistant', blocks: [{ kind: 'text', index: 0, text: 'progress' }], done: true,
+  });
+  f.ctx._snap = acc.uiSnapshot();
+  return acc;
+}
+
+function pagedReview(skill = false) {
+  const f = fixture(), acc = longTurn(f);
+  const entry = f.window.SoduWorkCreatorRegistry.get(skill ? 'skill' : 'plugin');
+  const card = { dataset: { pluginDraftRevision: 'v1', skillPackage: String(skill) }, style: {} };
+  const button = { dataset: { installPluginDraft: 'draft', pluginDraftRef: 'local' },
+    closest: selector => selector === '#nchatList' ? f.list : selector === entry.artifact.selector ? button :
+      selector === '.nplugin-draft' || selector.startsWith('.nmsg.ai') ? card : null };
+  f.list.querySelectorAll = () => [button];
+  const reviews = [];
+  f.window.SoduWorkPackageChat = { start(flow, draft) {
+    reviews.push({ flow, draft });
+    flow.ask('Review', '', []);
+  } };
+  return { f, acc, reviews, button, open: () => f.dialogue.openTarget(f.ctx, button) };
+}
+
+test('manual plugin review survives paging the same long turn and expires on a new submission', () => {
+  const { f, acc, reviews, open } = pagedReview();
+  f.sync();
+  assert.equal(reviews.length, 0);
+  open();
+  assert.equal(reviews.length, 1);
+  const { flow, draft } = reviews[0];
+  assert.equal(draft.revision, 'v1');
+  for (const messageLimit of [80, 160, 240, 80]) {
+    f.ctx._snap = acc.uiSnapshot({ messageLimit });
+    f.sync();
+    assert.equal(flow.current(), true);
+  }
+  f.ctx._snap.history.leadingUserSubmissionId = 'next';
+  assert.equal(flow.current(), false);
+  f.sync();
+  assert.equal(f.dialogue.active(f.ctx), false);
+});
+
+test('paged review still requires a settled latest page, matching chat and submission ID', () => {
+  for (const mode of ['skill', 'missing', 'older', 'pending', 'permissions', 'running', 'foreign', 'queue']) {
+    const { f, reviews, button, open } = pagedReview(mode === 'skill');
+    const snap = f.ctx._snap;
+    if (mode === 'missing') delete snap.history.leadingUserSubmissionId;
+    if (mode === 'older') snap.history.messageEnd--;
+    if (mode === 'pending') f.ctx._pending = true;
+    if (mode === 'permissions') snap.pendingPermissions = [{}];
+    if (mode === 'running') f.window.ChatDeliveries = { isSettled: () => false };
+    if (mode === 'foreign') button.dataset.pluginDraftRef = 'other';
+    if (mode === 'queue') f.ctx._localQueue = [{}];
+    assert.equal(open(), true);
+    assert.equal(reviews.length, 0, mode);
+    assert.equal(f.notices.length, 1, mode);
+    if (mode === 'missing') assert.match(f.notices[0], /无法确认.*提问/);
+    if (mode === 'permissions') assert.match(f.notices[0], /待确认/);
+    if (['pending', 'running', 'queue'].includes(mode)) assert.match(f.notices[0], /本轮对话/);
+    if (['foreign', 'older'].includes(mode)) assert.equal(f.notices[0], '请在当前对话打开最新成果');
+  }
+});
+
 test('plugin review closes with its owner and cannot replay a stale click or typed confirmation', async () => {
-  for (const mode of ['scope', 'session', 'timeout', 'cancel', 'typed', 'click']) {
+  for (const mode of ['scope', 'session', 'timeout', 'cancel', 'typed', 'click', 'paged-click', 'paged-session']) {
     const f = fixture(), draft = { key: 'orders', name: 'Orders', version: '1.0.0', template: 'app' };
+    if (mode.startsWith('paged-')) longTurn(f);
     const calls = [];
     let choose, dismiss;
     f.window.soduWorkAPI = {
@@ -260,16 +368,17 @@ test('plugin review closes with its owner and cannot replay a stale click or typ
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(card.style.display, 'none');
     if (mode === 'scope') f.changeOwner();
-    if (mode === 'session') { f.ctx._ref = 'different'; f.sync(); }
+    if (mode.startsWith('paged-')) f.sync();
+    if (mode.endsWith('session')) { f.ctx._ref = 'different'; f.sync(); }
     if (mode === 'timeout') f.timeout();
     if (mode === 'cancel') dismiss();
     if (mode === 'typed') assert.ok(f.send('仅安装'));
-    if (mode === 'click') choose(true);
+    if (mode.endsWith('click')) choose(true);
     choose(true);
     assert.equal(f.send('安装并打开'), false);
     await new Promise(resolve => setImmediate(resolve));
-    const done = mode === 'typed' || mode === 'click';
-    const expected = mode === 'click' ? ['close', 'install', 'local:orders'] : done ? ['close', 'install'] : ['close'];
+    const done = mode === 'typed' || mode.endsWith('click');
+    const expected = mode.endsWith('click') ? ['close', 'install', 'local:orders'] : done ? ['close', 'install'] : ['close'];
     assert.deepEqual(calls, expected, mode);
     assert.equal(f.receipts, Number(done));
     assert.equal(card.style.display, '');
@@ -457,21 +566,28 @@ test('unloading a creator disposes a local turn and blocks replay after registra
   assert.equal(f.dialogue.active(f.ctx), true);
 });
 
-test('SQL stays in the local card and only an explicit click answers the checkpoint', () => {
+test('SQL stays in the local question panel and only an explicit click answers the checkpoint', () => {
   const sql = "UPDATE orders\nSET note = '<em>原样</em>'\nWHERE id = 42;";
   for (const warning of ['', '请核对目标。\n注意外键级联。']) {
-    const f = fixture(), answers = [];
+    const f = fixture({ studio: !warning }), answers = [];
+    f.window.SoduWorkCreation.enabled = () => false;
     f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push({ ...data }); return { ok: true }; } });
     f.ctx._snap.pendingUi = { method: 'connector', requestId: 'one', kind: 'confirm', title: '确认修改记录？',
       label: 'Orders', previewFormat: 'sql', preview: warning ? warning + '\n\n' + sql : sql };
     f.sync();
     const card = f.root.children.at(-1);
-    const block = card.children.find(node => node.className === 'connector-sql');
+    assert.match(card.className, /ask-panel/);
+    const [body, footer] = card.children;
+    const block = body.children.find(node => node.className === 'connector-sql');
     assert.equal(block.dataset.userContent, '');
     assert.deepEqual(block.children.map(node => node.textContent), ['Orders', warning, sql].filter(Boolean));
     assert.equal(f.send('确认执行'), false);
     assert.deepEqual(answers, []);
-    const approve = card.children.find(node => node.className === 'nask-btns').children[0];
+    const [actions] = footer.children;
+    assert.equal(actions.className, 'ask-actions');
+    const [cancel, approve] = actions.children;
+    assert.equal(cancel.dataset.creationChoice, 'cancel');
+    assert.equal(approve.dataset.creationChoice, 'approve');
     approve.click();
     approve.click();
     assert.deepEqual(answers, [{ method: 'connector', requestId: 'one', action: 'approve' }]);
@@ -479,7 +595,7 @@ test('SQL stays in the local card and only an explicit click answers the checkpo
   }
 });
 
-test('a removed runtime handler can only cancel its existing checkpoint', async () => {
+test('removing Quick Setup during a host confirmation keeps the original one-time decision', () => {
   const f = fixture(), registry = f.window.SoduWorkCreatorRegistry;
   const answers = [];
   f.ctx._api = () => ({ answerUi: async (ref, data) => { answers.push({ ref, ...data }); return { ok: true }; } });
@@ -492,10 +608,92 @@ test('a removed runtime handler can only cancel its existing checkpoint', async 
   assert.equal(f.send('确认执行'), false);
   const approve = f.root.children.at(-1).children.find(node => node.className === 'nask-btns').children[0];
   registry.remove(registry.get('connector'));
-  approve.click();
+  f.sync();
   assert.equal(f.send('确认执行'), false);
-  assert.equal(f.send('取消'), true);
-  assert.deepEqual(answers, [{ ref: 'local', method: 'connector', requestId: 'one', action: 'cancel' }]);
+  approve.click();
+  approve.click();
+  assert.equal(f.send('取消'), false);
+  assert.deepEqual(answers, [{ ref: 'local', method: 'connector', requestId: 'one', action: 'approve' }]);
+});
+
+test('reader selection uses the native question and sends only a matched key for the current prompt', () => {
+  for (const mode of ['click', 'type', 'unknown', 'cancel', 'account', 'timeout']) {
+    const f = fixture({ studio: false }), answers = [], anchor = {};
+    f.ctx._mount = () => ({ querySelector: query => query === '.nbox' ? anchor : undefined });
+    f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push({ ...data }); return { ok: true }; } });
+    let active;
+    f.window.SoduWorkQuestions = { askUserQuestion(options) {
+      active = options;
+      return { close: () => options.onCancel() };
+    } };
+    f.ctx._snap.pendingUi = { method: 'connector', requestId: 'reader', kind: 'select', reader: true, title: 'Choose',
+      options: [{ key: 'opaque-1', name: '#east' }, { key: 'opaque-2', name: '#west' }] };
+    f.sync(false);
+    assert.equal(active.anchor, anchor);
+    assert.deepEqual(Array.from(active.questions[0].options, item => item.label), ['#east', '#west']);
+    assert.equal(active.questions[0].allowCustom, true);
+    assert.equal(active.validateReply('west'), undefined);
+    for (const input of ['we', 'east west', 'opaque-1', 'custom-answer']) assert.ok(active.validateReply(input));
+    if (mode === 'cancel') active.onCancel();
+    if (mode === 'account') f.changeOwner();
+    if (mode === 'timeout') f.timeout();
+    active.onAnswer({ connection: { click: '#west', type: 'west' }[mode] || 'custom-answer' });
+    active.onAnswer({ connection: '#east' });
+    const answer = { method: 'connector', requestId: 'reader' };
+    if (['click', 'type'].includes(mode)) assert.deepEqual(answers, [{ ...answer, action: 'select', key: 'opaque-2' }]);
+    else if (['cancel', 'unknown'].includes(mode)) assert.deepEqual(answers, [{ ...answer, action: 'cancel' }]);
+    else assert.deepEqual(answers, []);
+    assert.doesNotMatch(JSON.stringify([f.root, f.ctx._snap.messages]), /custom-answer|opaque-|#west/);
+  }
+});
+
+test('host owns selection, pause, resume and retry without depending on Quick Setup', () => {
+  for (const mode of ['missing', 'disabled', 'replaced']) {
+    const f = fixture({ studio: mode !== 'missing' }), answers = [];
+    f.window.SoduWorkConnectorTags = require('../core/connector-tags');
+    f.ctx._snap.messages = [];
+    f.window.SoduWorkCreation.current = () => undefined;
+    if (mode === 'disabled') f.window.SoduWorkCreation.enabled = () => false;
+    if (mode === 'replaced') {
+      const { pending } = f.window.SoduWorkCreatorRegistry.get('connector');
+      replaceConnector(f, { pending: { ...pending, start: () => { throw Error('unexpected setup'); } } });
+    }
+    f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push({ ...data }); return { ok: true }; } });
+    const ask = (requestId, question, response, expected) => {
+      const request = { method: 'connector', requestId, title: 'Choose', ...question };
+      f.ctx._snap.pendingUi = request;
+      f.sync(false);
+      assert.equal(f.send(response), true, mode + ' ' + requestId);
+      assert.equal(f.send(response), false);
+      assert.deepEqual(answers.pop(), { method: 'connector', requestId, ...expected });
+    };
+    const select = { kind: 'select', options: [
+      { key: '0', name: 'A', source: 'personal', tags: [] },
+      { key: '1', name: 'B', source: 'service', tags: ['test'] },
+    ] };
+    ask('select', select, '2', { action: 'select', key: '1' });
+    ask('pause', select, '取消', { action: 'pause' });
+    ask('resume', { ...select, paused: true }, '继续', { action: 'resume' });
+    ask('retry', { kind: 'retry', retry: true, label: 'A' }, '重试', { action: 'retry' });
+    ask('cancel', { kind: 'setup', setup: true, paused: true }, '结束本次请求', { action: 'cancel' });
+    assert.deepEqual(answers, []);
+    assert.deepEqual(f.requests, []);
+    assert.equal(f.receipts, 0);
+  }
+});
+
+test('repainting before IPC resolves cannot replay an approval for the same request', () => {
+  const f = fixture({ studio: false }), answers = [];
+  f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push(data.action); return { ok: true }; } });
+  f.ctx._snap.pendingUi = { method: 'connector', requestId: 'one', kind: 'confirm', title: 'Review',
+    preview: 'preview', label: 'Request' };
+  f.sync();
+  const actions = () => f.root.children.at(-1).children.find(node => node.className === 'nask-btns').children;
+  actions()[0].click();
+  f.root.remove();
+  f.sync();
+  assert.deepEqual(actions().map(node => node.dataset.creationChoice), ['cancel']);
+  assert.deepEqual(answers, ['approve']);
 });
 
 test('a registered post-install step is scoped to its owner and finalizes only once', () => {
@@ -588,11 +786,14 @@ test('reused choices cannot activate a later question via stale controls or time
 });
 
 test('disabled, broken and unknown checkpoint handlers leave a single safe cancellation', async () => {
-  for (const mode of ['disabled', 'failed', 'unknown', 'invalid-action']) {
+  for (const mode of ['disabled', 'removed', 'failed', 'unknown', 'invalid-action', 'missing-preview']) {
     const f = fixture(), answers = [];
     const old = f.window.SoduWorkCreatorRegistry.get('connector').pending;
     f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push(data.action); return { ok: true }; } });
     f.ctx._snap.pendingUi = { method:'connector', requestId:'one', title:'Review', expiresAt:Date.now() + 10000 };
+    if (mode === 'missing-preview') f.ctx._snap.pendingUi.kind = 'confirm';
+    else if (mode !== 'unknown') Object.assign(f.ctx._snap.pendingUi, { kind: 'setup', setup: true });
+    if (mode === 'removed') f.window.SoduWorkCreatorRegistry.remove(f.window.SoduWorkCreatorRegistry.get('connector'));
     if (mode === 'disabled') f.window.SoduWorkCreation.enabled = () => false;
     if (mode === 'failed') replaceConnector(f, { pending: { ...old, start: async () => { throw Error('private'); } } });
     if (mode === 'invalid-action') replaceConnector(f, { pending: { ...old,
@@ -609,19 +810,25 @@ test('disabled, broken and unknown checkpoint handlers leave a single safe cance
   }
 });
 
-test('disabling an open checkpoint invalidates its approval before repaint', () => {
-  const f = fixture(), answers = [];
-  f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push(data.action); return { ok: true }; } });
-  f.ctx._snap.pendingUi = { method:'connector', requestId:'one', kind:'confirm', title:'Confirm', label:'Action', preview:'details' };
-  f.sync();
-  const approve = f.root.children.at(-1).children.at(-1).children[0];
-  f.window.SoduWorkCreation.enabled = () => false;
-  approve.click();
-  f.sync();
-  approve.click();
-  assert.deepEqual(answers, []);
-  assert.equal(f.send('取消'), true);
-  assert.deepEqual(answers, ['cancel']);
+test('disabling or removing Quick Setup invalidates active setup and renewal callbacks', () => {
+  for (const renewing of [true, false]) {
+    const f = fixture(), answers = [], registry = f.window.SoduWorkCreatorRegistry;
+    f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push(data.action); return { ok: true }; } });
+    f.ctx._snap.pendingUi = { method: 'connector', requestId: 'one', kind: 'setup', setup: true,
+      title: 'Connect', provider: 'feishu', renewing, reconnectId: renewing ? 'original' : undefined };
+    f.sync();
+    assert.equal(f.requests[0].renewing, renewing);
+    const stale = f.flow;
+    if (renewing) registry.remove(registry.get('connector'));
+    else f.window.SoduWorkCreation.enabled = () => false;
+    stale.finish('Saved', '', true, 'stale');
+    f.sync();
+    stale.finish('Saved', '', true, 'stale');
+    assert.equal(f.disposed, 1);
+    assert.deepEqual(answers, []);
+    assert.equal(f.send('取消'), true);
+    assert.deepEqual(answers, ['cancel']);
+  }
 });
 
 test('a failing dependency hook still records the installation exactly once', () => {
@@ -692,7 +899,7 @@ test('a checkpoint without a prompt or with an unsolicited approval only allows 
     const { pending } = f.window.SoduWorkCreatorRegistry.get('connector');
     replaceConnector(f, { pending:{ ...pending, start } });
     f.ctx._api = () => ({ answerUi: async (_, data) => { answers.push(data.action); return {ok:true}; } });
-    f.ctx._snap.pendingUi = { method:'connector', requestId:'one', kind:'confirm', title:'Review',
+    f.ctx._snap.pendingUi = { method:'connector', requestId:'one', kind:'setup', setup:true, title:'Review',
       label:'Action', preview:'details', expiresAt:Date.now() + 10000 };
     f.sync();
     await new Promise(resolve => setImmediate(resolve));

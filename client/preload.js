@@ -344,12 +344,12 @@ function observeOverlayShapeState(info) {
   return info;
 }
 
-function publishOverlayShape() {
+function publishOverlayShape(movingWidget = false) {
   ipcRenderer.send('window-set-overlay-shape', lastOverlayShapeRects, overlayShapeRevision,
-    lastOverlayVisualRects, lastOverlayPetPriorityRects, lastOverlayKeyboardRects);
+    lastOverlayVisualRects, lastOverlayPetPriorityRects, lastOverlayKeyboardRects, ...(movingWidget === true ? [true] : []));
 }
 
-function sendOverlayShape(rects, visualRects, petPriorityRects = [], keyboardRects) {
+function sendOverlayShape(rects, visualRects, petPriorityRects = [], keyboardRects, movingWidget = false) {
   lastOverlayShapeRects = Array.isArray(rects)
     ? rects.map(rect => rect && typeof rect === 'object' ? { ...rect } : rect)
     : rects;
@@ -360,7 +360,8 @@ function sendOverlayShape(rects, visualRects, petPriorityRects = [], keyboardRec
     ? petPriorityRects.map(rect => rect && typeof rect === 'object' ? { ...rect } : rect) : [];
   lastOverlayKeyboardRects = Array.isArray(keyboardRects)
     ? keyboardRects.map(rect => ({ ...rect })) : undefined;
-  publishOverlayShape();
+  // Blur can replay geometry, but must never replay a gesture.
+  publishOverlayShape(movingWidget);
 }
 
 ipcRenderer.on('overlay-window-blur', (_event, revision) => {
@@ -377,6 +378,13 @@ const soduWorkBridge = {
     clear: () => { pageIpcEpoch++; pageIpcEvents.length = 0; },
   },
   automationPreflight: payload => ipcRenderer.invoke('automation-preflight', payload || {}),
+  connectorBrowserEnabled: typeof process !== 'undefined' && process.platform !== 'win32' &&
+    process.env?.SODUWORK_BROWSER_READS === '1' && process.env.SODUWORK_CONNECTOR_READS === '1' &&
+    process.env.SODUWORK_CHAT_CONNECTOR_READS !== '0',
+  connectorImportEnabled: typeof process !== 'undefined' && process.env?.SODUWORK_CONNECTOR_IMPORT === '1',
+  connectorBindingsEnabled: typeof process !== 'undefined' && process.env?.SODUWORK_CONNECTOR_BINDINGS === '1' &&
+    process.env.SODUWORK_CONNECTOR_READS === '1' && process.env.SODUWORK_CHAT_CONNECTOR_READS !== '0',
+  connectorDefinitions: (action, input, expected) => ipcRenderer.invoke('connector-definitions', action, input, expected),
   personalConnector: (action, input, expected) => ipcRenderer.invoke('personal-connector', action, input, expected),
   automationConversationsWake: payload => ipcRenderer.invoke('automation-conversations-wake', payload || {}),
   platformConnections: Object.fromEntries(['status','refresh','prepare','connect','cancel','disconnect','openAuth',
