@@ -116,7 +116,8 @@ async def prepare(session, schedule, client, repo, run_id, adapter, personal, *,
         return {'ok': True, 'deduplicated': True, 'scheduleRunId': run.id, 'scheduleRunState': run.state}
     existing = dict(run.receipt or {})
     conversation_title = str(existing.get('conversationTitle') or
-                              automation_conversation_title(schedule, run.started_at))
+                              automation_conversation_title(
+                                  schedule, run.started_at, stable=getattr(schedule, 'session_mode', '') == 'reuse'))
     if existing.get('executionMode') == PROTOCOL:
         return {'ok': True, 'executionMode': PROTOCOL, 'conversationId': existing.get('conversationId', ''),
                 'conversationTitle': conversation_title, 'waitingForDevice': True}

@@ -350,54 +350,68 @@
   }
   function apiUrl(path) { return base() + '/api/v1' + path; }
   async function localConnector(action, input = {}) {
+    return localConnectorRequest(window.soduWorkAPI?.personalConnector, action, input);
+  }
+  async function localConnectorRequest(invoke, action, input) {
     const before = taskStorageKey('ops');
     if (!_clientUser?.id) throw staleTaskScope();
-    if (typeof window.soduWorkAPI?.personalConnector !== 'function') throw Error('本机连接器不可用，请更新或重启桌面客户端');
-    const value = await window.soduWorkAPI.personalConnector(action, input, {
+    if (typeof invoke !== 'function') throw Error('本机连接器不可用，请更新或重启桌面客户端');
+    const value = await invoke(action, input, {
       clientId: device(), hub: base(), uid: _clientUser?.id || '',
     });
     if (before !== taskStorageKey('ops')) throw staleTaskScope();
     return value;
   }
-  function combineConnectors(remote, local) {
+  let remoteDirectory, directoryRevision = 0;
+  function combineConnectors(local, revision, remote) {
     const ids = new Set(local.personal.map(row => row.id));
     const scope = taskStorageKey('ops');
-    if (remoteDirectory?.scope === scope) remoteDirectory.localIds = ids;
-    const legacy = (remote.personal || []).filter(row => !ids.has(row.id)).map(row => ({
+    if (remoteDirectory?.scope !== scope) remoteDirectory = { scope, localRevision: 0, hubRevision: 0 };
+    // A slow tab refresh must not roll back a newer selection or route a local edit to the Hub.
+    if (revision > remoteDirectory.localRevision) {
+      remoteDirectory.localIds = ids;
+      remoteDirectory.localRevision = revision;
+    }
+    if (remote !== undefined && revision > remoteDirectory.hubRevision) {
+      // Keep only routing IDs during an outage, so a pending Hub retry cannot become a local edit.
+      if (remote) remoteDirectory.hubIds = new Set((remote.personal || []).map(row => row.id));
+      remoteDirectory.value = remote && { ...remote };
+      if (remoteDirectory.value) delete remoteDirectory.value.warning;
+      remoteDirectory.hubRevision = revision;
+    }
+    // The cache is for local operations. A writer must receive its own result and warning.
+    const directory = (remote === undefined ? remoteDirectory.value : remote) || {
+      company: [], enabledCompany: [], personal: [], companyUnavailable: true,
+    };
+    const legacy = (directory.personal || []).filter(row => !ids.has(row.id)).map(row => ({
       ...row, storage: 'hub',
     }));
-    return { ...remote, ...local, ok: remote.ok !== false && local.ok !== false,
+    return { ...directory, ...local, ok: directory.ok !== false && local.ok !== false,
       personal: [...local.personal, ...legacy] };
   }
-  let remoteDirectory;
   async function localDirectory(action = 'list', input) {
-    const scope = taskStorageKey('ops');
+    const scope = taskStorageKey('ops'), revision = ++directoryRevision;
     const local = await localConnector(action, input);
     // Local changes do not make a network request. The company view is
     // presentation-only and is never used to authorize a conversation.
-    if (action === 'list') {
-      const value = await jfetch('/mcp-servers', { taskScope: scope }).catch(() => null);
-      if (scope !== taskStorageKey('ops')) throw staleTaskScope();
-      remoteDirectory = { scope, value };
-    }
-    const remote = remoteDirectory?.scope === scope && remoteDirectory.value;
-    return combineConnectors(remote || {
-      company: [], enabledCompany: [], personal: [], companyUnavailable: true,
-    }, local);
+    if (action !== 'list') return combineConnectors(local, revision);
+    const value = await jfetch('/mcp-servers', { taskScope: scope }).catch(() => null);
+    if (scope !== taskStorageKey('ops')) throw staleTaskScope();
+    return combineConnectors(local, revision, value ?? null);
   }
   async function remoteChange(path, options) {
     const scope = taskStorageKey('ops');
     const remote = await jfetch(path, { ...options, taskScope: scope });
     if (!Array.isArray(remote?.personal)) return remote;
     if (scope !== taskStorageKey('ops')) throw staleTaskScope();
+    const revision = ++directoryRevision;
     const local = await localConnector('list');
-    remoteDirectory = { scope, value: remote };
-    return combineConnectors(remote, local);
+    return combineConnectors(local, revision, remote);
   }
   function legacyConnector(id) {
     return remoteDirectory?.scope === taskStorageKey('ops') &&
       !remoteDirectory.localIds?.has(id) &&
-      remoteDirectory.value?.personal?.some(row => row.id === id);
+      remoteDirectory.hubIds?.has(id);
   }
   const selfServiceProvider = id => typeof id === 'string' && /^managed:self-[a-f0-9]{32}$/.test(id);
   function hubBinding(spec) {
@@ -2797,6 +2811,9 @@
     async probeCompanyMcp(id) {
       return jfetch('/mcp-servers/company/' + encodeURIComponent(id) + '/probe', {method:'POST', taskScope:taskStorageKey('ops'), signal:_abortSignal(150000)});
     },
+    connectorDefinitions(action, input = {}) {
+      return localConnectorRequest(window.soduWorkAPI?.connectorDefinitions, action, input);
+    },
     async myMcpServers() { return localDirectory(); },
     async updateConnectorTags(id, tags, originalTags, company = false) {
       if (!company && !legacyConnector(id))
@@ -3188,18 +3205,59 @@
      * Queue a message on the execution record rather than attaching to a TTY. Pending work
      * receives it in the next run; active work is not interrupted.
      */
-    async aiSay(tid, text) {
-      var r = await jfetch('/tasks/' + encodeURIComponent(tid) + '/ai-say',
-        { method: 'POST', body: JSON.stringify({ text: text || '' }) });
-      mark(true); return r;
+    async aiSay(tid, text, expectedRef) {
+      // Persist only a pending submission ID. The fingerprint finds a retry after
+      // a lost response or a renderer restart without saving the message text.
+      const scope = taskStorageKey('ops');
+      const failure = message => Object.assign(Error(message), { consoleMessage: message });
+      const bytes = new TextEncoder().encode(JSON.stringify([scope, tid, expectedRef, text]));
+      const hash = await global.crypto.subtle.digest('SHA-256', bytes);
+      const key = 'soduwork-console-pending:' + Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+      const send = async () => {
+        if (scope !== taskStorageKey('ops')) throw staleTaskScope();
+        let pending, messageId;
+        try {
+          pending = localStorage.getItem(key);
+          messageId = pending ?? global.crypto.randomUUID();
+          if (!/^[a-f0-9-]{36}$/i.test(messageId)) throw Error();
+          if (pending === null) localStorage.setItem(key, messageId);
+          if (localStorage.getItem(key) !== messageId) throw Error();
+        } catch (_) { throw failure('无法保存发送记录，请检查客户端存储后重试'); }
+        const clear = () => {
+          if (localStorage.getItem(key) === messageId) localStorage.removeItem(key);
+        };
+        let r;
+        try {
+          r = await jfetch('/tasks/' + encodeURIComponent(tid) + '/ai-say', {
+            method: 'POST', taskScope: scope, body: JSON.stringify({ text, messageId, expectedRef }),
+          });
+        } catch (error) {
+          // A refusal on a later attempt does not resolve a previous lost ACK.
+          if (!pending && [400, 403, 404, 409, 413, 422].includes(error.status)) clear();
+          throw error;
+        }
+        if (r?.messageId !== messageId || r.pending || r.uncertain ||
+            !(r.delivery === 'rejected' || (r.ok && ['accepted', 'queued'].includes(r.delivery)))) {
+          throw Error('Missing or uncertain console message receipt');
+        }
+        clear();
+        if (r.delivery === 'rejected') throw failure(r.error || '执行机未接收这条消息，请重试');
+        return r;
+      };
+      // Do not queue a second window's click behind a successful submission.
+      if (!global.navigator?.locks) return send();
+      return global.navigator.locks.request(key, { ifAvailable: true }, lock => {
+        if (!lock) throw failure('正在发送这条消息，请稍后查看');
+        return send();
+      });
     },
     /*
      * Request cancellation of the active local run. Hosted noninteractive agents without
      * cancellation support return 409 with a reason.
      */
-    async aiStop(tid) {
+    async aiStop(tid, expectedRef) {
       var r = await jfetch('/tasks/' + encodeURIComponent(tid) + '/ai-stop',
-        { method: 'POST', body: '{}' });
+        { method: 'POST', taskScope: taskStorageKey('ops'), body: JSON.stringify({ expectedRef }) });
       mark(true); return r;
     },
     /* Request delivery by adding a reminder to the execution record. */

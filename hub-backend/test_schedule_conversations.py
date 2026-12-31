@@ -65,6 +65,14 @@ class ConversationProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.run.receipt['conversationInput'], reference)
         self.assertEqual(await self.input(), envelope)
 
+    async def test_reuse_keeps_title_and_skips_an_overlapping_occurrence(self):
+        self.schedule.session_mode = 'reuse'
+        await self.session.commit()
+        result = await schedules.execute_one(self.session, self.schedule, trigger='manual')
+        self.assertTrue(result['skipped'])
+        await self.prepare()
+        self.assertEqual((await self.input())['conversationTitle'], '自动化 · 自动化标题')
+
     async def test_saved_creation_request_executes_work_instead_of_recreating_plan(self):
         note = '创建晨报，每天09:00，只回复 AUTO-OK，不调用工具、不读写文件、不联网，先暂停保存。'
         self.schedule.note = note

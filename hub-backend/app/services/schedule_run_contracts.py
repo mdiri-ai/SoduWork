@@ -36,13 +36,17 @@ MODEL_SOURCES = ("managed", "device")
 ACTIVE_RUN_STATES = ("starting", "running", "waiting")
 
 
-async def latest_run_active(session: AsyncSession, schedule_id: str) -> bool:
+async def latest_run_active(session: AsyncSession, schedule_id: str, occurrence_key: str) -> bool:
     """Return whether this schedule's newest run is still being executed."""
     latest = await session.scalar(select(models.AiScheduleRun).where(
         models.AiScheduleRun.schedule_id == str(schedule_id or "")
     ).order_by(models.AiScheduleRun.started_at.desc(),
                models.AiScheduleRun.id.desc()).limit(1))
-    return latest is not None and str(getattr(latest, "state", "") or "") in ACTIVE_RUN_STATES
+    if latest is None or latest.state not in ACTIVE_RUN_STATES:
+        return False
+    # Let claim_run recover the same occurrence after an interrupted handoff.
+    key = str(occurrence_key or "").strip()[:180]
+    return not key or latest.idempotency_key != key
 
 
 def clean_schedule_model_reference(value) -> str:
@@ -352,6 +356,8 @@ def _new_run(s, trigger: str, idempotency_key: str = ""):
         trigger=trigger, attempt=attempt, state="starting",
         plan_activation_at=getattr(s, "activation_at", None) or getattr(s, "created_at", None),
         receipt={"schema": "soduwork.automation-receipt/v1", "mode": mode,
+                 "conversationTitle": automation_conversation_title(s, started_at, stable=reuse),
+                 "plugin": plugin, "sessionMode": "reuse" if reuse else "fresh",
                  "route": {"requested": requested}, "timing": snapshot(s), **origin},
         started_at=started_at,
     )
@@ -413,15 +419,24 @@ def cloud_schedule_request_id(schedule_id: str, run_id: str) -> str:
 
 
 async def manual_cloud_handoff(session, run):
-    from ..conversation_handoff_models import ConversationHandoff
+    if not (run.idempotency_key or "").startswith("manual-submission:"):
+        return None
     requested = ((run.receipt or {}).get("route") or {}).get("requested") or {}
-    if not (run.idempotency_key or "").startswith("manual-submission:") or not str(
-            requested.get("assigneeId") or "").startswith("runner:"):
+    if not str(requested.get("assigneeId") or "").startswith("runner:"):
+        return None
+    return await cloud_handoff_for_run(session, run)
+
+
+async def cloud_handoff_for_run(session, run):
+    """Read only the original owner's handoff, including after a lost commit reply."""
+    from ..conversation_handoff_models import ConversationHandoff
+    if not run.owner_user_id or not run.owner_client_id:
         return None
     return await session.scalar(select(ConversationHandoff).where(
         ConversationHandoff.owner_client_id == run.owner_client_id,
         ConversationHandoff.owner_user_id == run.owner_user_id,
-        ConversationHandoff.transfer_id == cloud_schedule_request_id(run.schedule_id, run.id)))
+        ConversationHandoff.transfer_id == cloud_schedule_request_id(run.schedule_id, run.id)
+    ).execution_options(populate_existing=True))
 
 
 async def manual_submission_receipt(session, run) -> dict:
@@ -431,6 +446,8 @@ async def manual_submission_receipt(session, run) -> dict:
     if run.state in ("failed", "cancelled"):
         return {**result, "submissionState": "failed", "error": run.error,
                 **({"code": MANUAL_REJECTED} if receipt.get("manualSubmissionRejected") else {})}
+    if run.state == "starting" and receipt.get("phase") == "cloud_pending":
+        return {**result, "submissionState": "pending"}
     if run.state != "starting" or receipt.get("executionMode"):
         return {**result, "submissionState": "accepted",
                 "conversationId": receipt.get("conversationId", "")}
@@ -475,7 +492,9 @@ def apply_attempt_outcome(run, out: dict, now: datetime | None = None) -> None:
     run.receipt = receipt
     if out.get("ok"):
         run.state, run.error, run.finished_at = "running", "", None
-        if out.get('waitingForDevice'):
+        if out.get("cloudPending"):
+            run.state = "starting"
+        elif out.get('waitingForDevice'):
             run.state = 'waiting'
     else:
         run.state = "failed"
