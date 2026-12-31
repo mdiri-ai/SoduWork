@@ -67,6 +67,7 @@ test('ordinary preview stays name-only while authorized fork creation can recove
     { type: 'custom', customType: 'soduwork.model.selection', data }]);
   assert.deepEqual(await sessions.archivedModelSelection(f.app, 'original'), data);
   assert.deepEqual(await sessions.archivedModelSelection(f.app, 'original', { preview: true }), { name: data.name });
+  assert.deepEqual(await sessions.archivedModelSelection(f.app, 'original', { preview: true, includeProvider: true }), data);
 });
 
 function tracked(root, reader = readSummary) {

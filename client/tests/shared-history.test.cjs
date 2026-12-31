@@ -34,8 +34,11 @@ function setup(t) {
     switch(value) { current = value; } };
 }
 
-for (const segmented of [false, true]) test('the owner’s Pi preview keeps the saved model provider ' +
-    (segmented ? 'from the active segment' : 'from the selected archive branch'), async t => {
+for (const { source, segmented, thinkingLevel } of [
+  { source: 'the selected archive branch', thinkingLevel: 'high' },
+  { source: 'an archive without saved effort' },
+  { source: 'the active segment', segmented: true, thinkingLevel: 'high' },
+]) test('the owner’s Pi preview keeps the saved model provider from ' + source, async t => {
   const f = setup(t), cwd = fs.realpathSync(f.root), id = f.row.id, auth = identity();
   const owner = require('../main/conversation/history-access').actor(f.app, auth);
   const name = 'shared-name';
@@ -43,12 +46,12 @@ for (const segmented of [false, true]) test('the owner’s Pi preview keeps the 
   fs.mkdirSync(path.dirname(file));
   fs.unlinkSync(f.file);
   f.session.historyEntry = require('../main/pi-session/session').historyEntry;
-  const selection = (key, providerId) => ({ type: 'custom', customType: 'soduwork.model.selection',
-    id: key, parentId: 'user', data: { name, providerId, thinkingLevel: 'high' } });
+  const selection = (key, providerId, level) => ({ type: 'custom', customType: 'soduwork.model.selection',
+    id: key, parentId: 'user', data: { name, providerId, thinkingLevel: level } });
   fs.writeFileSync(file, [
     { type: 'session', id, cwd },
     { type: 'message', id: 'user', parentId: null, message: { role: 'user', content: 'question' } },
-    selection('chosen', 'archive-provider'), selection('discarded', 'discarded-provider'),
+    selection('chosen', 'archive-provider', thinkingLevel), selection('discarded', 'discarded-provider', 'low'),
     { type: 'message', id: 'answer', parentId: 'chosen', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
   ].map(entry => JSON.stringify(entry)).join('\n'));
   Object.assign(f.row, { path: file, cwd, workOwner: owner.owner });
@@ -68,9 +71,10 @@ for (const segmented of [false, true]) test('the owner’s Pi preview keeps the 
   assert.equal(own.execution.canContinueOnDevice, true);
   assert.equal(own.modelSelection.name, name);
   assert.equal(own.modelSelection.providerId, segmented ? 'segment-provider' : 'archive-provider');
-  assert.equal(own.thinking, undefined);
+  assert.deepEqual(own.thinking, segmented || !thinkingLevel ? undefined : { level: thinkingLevel });
   f.switch(identity('two'));
   const shared = await preview();
+  assert.equal(shared.thinking, undefined);
   assert.equal(shared.modelSelection.providerId, undefined);
   assert.equal(shared.modelSelection.name, undefined);
 });

@@ -229,6 +229,10 @@
         const pref = global.AccessPreferences?.snapshot?.();
         previewAccessMode = explicitAccessMode || (adapterId === 'pi' && pref?.loaded ? pref.mode : undefined);
       } else if (!loaded && explicitAccessMode) previewAccessMode = explicitAccessMode;
+      // Display the archived Pi choice without turning a preview into an explicit send override.
+      const archivedEffort = adapterId === 'pi' && devicePreview() && ctx._snap.adapterId === adapterId &&
+        !ctx._sessionOptions.deviceRuntimeSelected && !ctx._sessionOptions.deviceModelSelected &&
+        ctx._snap.modelSelection?.name === ctx._sessionOptions.modelName ? ctx._snap.thinking?.level : '';
       return {draftOnly:true, devicePreview:devicePreview(), archivedModelName:ctx._sessionOptions.archivedModelName,
         draftId:ctx._sessionId || 'new:' + ctx._viewEpoch, adapterId,
         displayName:runtime?.displayName || (previewAdapter && ctx._snap.displayName) || ctx._sessionOptions.displayName,
@@ -242,7 +246,7 @@
             label:ctx._sessionOptions.modelLabel || ctx._sessionOptions.modelName} : null},
         ...(adapterId === 'pi' || adapterId === 'codex' || runtime?.vendorModels || Array.isArray(runtime?.managedReasoning)
           ? {thinking:{level:(adapterId === 'codex' || global.SoduWorkModelChoice?.parseVendorModelRef?.(ctx._sessionOptions.modelName)
-            ? ctx._sessionOptions.reasoningEffort : ctx._sessionOptions.thinkingLevel) || ''}} : {})};
+            ? ctx._sessionOptions.reasoningEffort : ctx._sessionOptions.thinkingLevel || archivedEffort) || ''}} : {})};
     }
     return {active, state, prepareAccess() {
         if (active() && (ctx._snap?.devicePage || continuationAccess()) &&
