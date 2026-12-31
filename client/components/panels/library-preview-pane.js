@@ -237,7 +237,11 @@
       const ticket = request; b.disabled = true;
       try { await fn(); }
       catch (error) { if (pane && ticket === request && account() === scope && !missingFile(error)) status.textContent = error.message || tx('操作失败，请重试'); }
-      finally { if (b.isConnected) b.disabled = fileMissing || b.hidden || (b === archiveDownload ? false : !selectedFile); }
+      finally {
+        // The same button may now belong to a different download in progress.
+        if (b.isConnected) b.disabled = b.dataset.libraryDownloadBusy === 'true' || fileMissing || b.hidden ||
+          (b !== archiveDownload && !selectedFile);
+      }
     }
     function mount() {
       if (pane) return;

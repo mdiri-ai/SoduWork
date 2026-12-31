@@ -45,6 +45,36 @@ const notice = '.library-download-notice';
 const action = '.library-download-notice-action';
 const status = '[data-library-download-status="remote-one"]';
 
+async function verifyConcurrentArchiveDownloads() {
+  const first = await js('downloadFixture.calls.length');
+  await js(`
+    SoduWorkAPI.getLibraryArchive = async () => ({ archive: { files: [
+      { path: 'a.txt', size: 100 }, { path: 'b.txt', size: 100 }
+    ] } });
+    SoduWorkAPI.readLibraryArchiveFile = async (_, path) => ({ content: path });
+    window.archivePreview = SoduWorkLibraryPreview.create({ root: document.body });
+    archivePreview.open({ id: 'remote-zip', filename: 'files.zip', backend: 'nfs' });
+  `);
+  for (const name of ['a.txt', 'b.txt']) {
+    await click(`[data-archive-file="${name}"]`);
+    await click('[data-preview-download]');
+    await until(`downloadFixture.calls.at(-1)?.member?.path === "${name}"`);
+  }
+  const button = select('[data-preview-download]');
+  await js(`
+    downloadFixture.progress({ requestId: downloadFixture.calls.at(-1).requestId, phase: 'downloading', received: 30, total: 100 });
+    downloadFixture.calls[${first}].finish({ cancelled: true });
+    void 0;
+  `);
+  await until('SoduWorkLibraryDownloads.get("remote-zip", {path: "a.txt", archive: true})?.status === "cancelled"');
+  assert.match(await js(`${select('.library-preview-download-feedback')}.textContent`), /30%/);
+  assert.equal(await js(`${button}.disabled`), true, 'Finishing A must not enable the still downloading B');
+  assert.equal(await js(`${button}.getAttribute('aria-busy')`), 'true');
+  await js('downloadFixture.calls.at(-1).finish({ cancelled: true }); void 0');
+  await until(`!${button}.disabled && !${button}.hasAttribute('aria-busy')`);
+  await js('archivePreview.close()');
+}
+
 async function verifyNativeBridge() {
   const body = Buffer.from('实际落盘的资料字节');
   const clientId = 'library-feedback-fixture';
@@ -288,6 +318,7 @@ app.whenReady().then(async () => {
   `);
   await until('SoduWorkLibraryDownloads.get("remote-one") === null');
   assert.equal(await js(`!!${select(notice)}`), false);
+  await verifyConcurrentArchiveDownloads();
   await verifyNativeBridge();
   console.log('Library download feedback E2E passed: list, grid and preview UI, trusted preload, loopback HTTP download and exact saved-file reveal.');
 }).catch(error => {
