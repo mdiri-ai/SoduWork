@@ -123,7 +123,7 @@ function _rnCapabilitiesHtml(report, runner, working) {
 function _rnAgo(sec) {
   const d = Date.now() / 1000 - Number(sec || 0);
   if (!sec) return '从未上线';
-  if (d < 50) return '刚刚';
+  if (d < 60) return '刚刚';
   if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
   if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
   return Math.floor(d / 86400) + ' 天前';

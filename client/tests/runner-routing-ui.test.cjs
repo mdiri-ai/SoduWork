@@ -29,6 +29,16 @@ function preferredId(html) {
     .filter(match => match[2].split(' ').includes('is-preferred')).map(match => match[1]);
 }
 
+test('Runner cards show just now until a full minute has elapsed', () => {
+  const { context, server, render } = fixture();
+  const now = 1700000000;
+  context.Date = { now: () => now * 1000 };
+  const card = seconds => render([{ ...server, online: false, lastSeen: now - seconds }]);
+  for (const seconds of [49, 50, 59]) assert.match(card(seconds), /最后在线 刚刚/);
+  assert.match(card(60), /最后在线 1 分钟前/);
+  assert.match(card(3600), /最后在线 1 小时前/);
+});
+
 test('empty Runner view exposes escaped local connection diagnostics', () => {
   const f = fixture();
   f.context._agData = { localRunnerReason: '后台未确认上线 <fixture>' };
