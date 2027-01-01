@@ -106,6 +106,63 @@ test('draft identity survives hydration and native cloning but never merges dist
   assert.equal(refs[0].path, native.path); assert.deepEqual(unreadable, []);
 });
 
+test('picker and drop keep distinct same-metadata inputs and deduplicate the original after caching', async () => {
+  const paths = new WeakMap();
+  const api = loadComponent();
+  const picker = api.create({ api: { pathForFile: file => paths.get(file) || '' } });
+  function source(folder, content) {
+    const file = new File([content], 'report.txt', { lastModified: 1 });
+    if (folder) paths.set(file, folder + '/report.txt');
+    return file;
+  }
+  const a = source('first', 'A'), b = source('second', 'B');
+  picker.add([a], 'picker');
+  await tick();
+  assert.notEqual(picker.files()[0], a);
+  picker.add([b, source('first', 'A')], 'drop');
+  await tick();
+  assert.deepEqual(Array.from(await picker.refs({}), row => Buffer.from(row.data).toString()), ['A', 'B']);
+
+  const cached = picker.files();
+  picker.clear();
+  picker.add(cached, 'draft');
+  picker.add([source('second', 'B')], 'picker');
+  assert.equal(picker.files().length, 2);
+  picker.clear();
+  const x = source('', 'X'), y = source('', 'Y');
+  picker.add([x, y, x], 'picker');
+  assert.equal(picker.files().length, 2);
+  assert.equal(picker.files()[0], x);
+  assert.equal(picker.files()[1], y);
+  picker.add([x, x], 'paste');
+  assert.equal(picker.files().length, 4);
+  picker.clear();
+  picker.add([source('first', ''), source('second', ''), source('first', '')], 'drop', ['dir', 'dir', 'dir']);
+  assert.equal(picker.files().length, 2);
+});
+
+test('workbench references deduplicate only the same revision across draft hydration', async () => {
+  const api = loadComponent(), picker = createPicker(api);
+  const make = () => new File(['<svg/>'], 'diagram.svg', { type: 'image/svg+xml', lastModified: 1 });
+  function reference(key, hash) {
+    const file = make();
+    api.registerWorkbenchReference(file, key, hash);
+    picker.add([file], 'workbench');
+  }
+  reference('first', 'v1');
+  await tick();
+  const draft = picker.files();
+  picker.clear();
+  picker.add(draft, 'draft');
+  reference('first', 'v1');
+  assert.equal(picker.files().length, 1);
+  reference('second', 'v1');
+  reference('first', 'v2');
+  picker.add([make()], 'picker');
+  assert.equal(picker.files().length, 4);
+  picker.clear();
+});
+
 test('a dropped directory retains its original File and path without reading file bytes', async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'soduwork-folder-drop-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

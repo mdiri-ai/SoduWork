@@ -28,6 +28,11 @@
   const inputTexts = new WeakMap();
   const fileOrigins = new WeakMap();
   const fileIdentity = file => fileOrigins.get(file) || file;
+  // Repeated workbench references create new, pathless Files for the same verified revision.
+  const workbenchReferences = new WeakMap();
+  function registerWorkbenchReference(file, key, hash) {
+    workbenchReferences.set(file, JSON.stringify([key, hash]));
+  }
   const TEXT_EXT = new Set([
     'txt', 'md', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'html', 'htm', 'yaml', 'yml',
     'log', 'sql', 'css', 'scss', 'less', 'js', 'jsx', 'ts', 'tsx', 'py', 'java',
@@ -576,6 +581,23 @@
       tray.classList.toggle('show', rows.length > 0);
     }
 
+    function sameSelection(row, file, kind) {
+      if (row.kind !== kind || row.nativePath) return false;
+      // Hydration replaces small files with memory copies. Only the original
+      // File can identify a repeated selection from the same local path.
+      const previous = fileIdentity(row.file), current = fileIdentity(file);
+      if (previous === current) return true;
+      const reference = workbenchReferences.get(current);
+      if (reference) return reference === workbenchReferences.get(previous);
+      if (previous.name !== current.name || previous.size !== current.size ||
+          previous.lastModified !== current.lastModified) return false;
+      const api = o.api || global.soduWorkAPI?.conversationSession || global.soduWorkAPI?.piSession;
+      try {
+        const path = api?.pathForFile?.(current);
+        return Boolean(path && path === api.pathForFile(previous));
+      } catch { return false; }
+    }
+
     function add(files, source, kinds) {
       const native = Array.from(files || []).filter(file => file?.nativeReference && file.path);
       if (native.length) addReferences(native);
@@ -589,9 +611,8 @@
         if (kind === 'dir') fileKinds.set(file, kind);
         const fileSize = kind === 'dir' ? 0 : Number(file.size || 0);
         if (total + fileSize > MAX_BYTES) { notify('本次附件总大小不能超过 256 MB'); break; }
-        const key = [file.name, fileSize, file.lastModified].join(':');
         // Clear the draft before full restoration; preserve separate entries for repeated pastes of the same image.
-        if (source !== 'paste' && source !== 'draft' && rows.some((row) => row.key === key)) continue;
+        if (source !== 'paste' && source !== 'draft' && rows.some(row => sameSelection(row, file, kind))) continue;
         const name = source === 'paste' && mime(file.type).startsWith('image/')
           ? pastedName(file, rows.length) : (file.name || '附件');
         const svg = kind !== 'dir' && isSvg(name, file.type);
@@ -600,7 +621,7 @@
         // as the source of an img, preserving the original file and its identity.
         const preview = svg && file.type !== type ? new Blob([file], { type }) : file;
         const url = /^image\//i.test(type) ? global.URL.createObjectURL(preview) : '';
-        const row = { file, name, size: fileSize, type, key, url, kind };
+        const row = { file, name, size: fileSize, type, url, kind };
         rows.push(row);
         // Folding a typed prompt is only a display change. Do not upload it to
         // the library or replace its trusted in-memory File during hydration.
@@ -952,7 +973,7 @@
 
   global.ConversationAttachments = {
     create, size, messageHtml, hydrateMessageImages, resetMessageImages, openMessageImage, closeMessagePreview, openMessageFile, openTaskAttachment, taskAttachmentError, copyOutputImage, MAX_FILES, MAX_BYTES,
-    ANALYSIS_MAX_FILES, ANALYSIS_MAX_BYTES, sniffMime, fileIdentity, understandingHint,
+    ANALYSIS_MAX_FILES, ANALYSIS_MAX_BYTES, sniffMime, fileIdentity, registerWorkbenchReference, understandingHint,
     inputText: file => inputTexts.get(file),
   };
 })(window);

@@ -106,7 +106,11 @@ async function referenceSvg(tab, dispatch) {
           const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
           if (hashes.some(hash => String(hash).toLowerCase() !== hex)) throw Error(changed);
         }
-        if (current()) dispatch(new File([bytes], file.name, { type: 'image/svg+xml', lastModified: file.at }));
+        if (current()) {
+          const attachment = new File([bytes], file.name, { type: 'image/svg+xml', lastModified: file.at });
+          global.ConversationAttachments?.registerWorkbenchReference?.(attachment, previewKey(file), hashes[0]);
+          dispatch(attachment);
+        }
       } catch (error) {
         if (current()) global.petSay?.(error?.message === changed ? changed : unavailable);
       }
