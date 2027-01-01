@@ -19,12 +19,20 @@ import uuid
 from datetime import datetime
 from urllib.parse import urlparse
 
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models
 from ..db import SessionLocal
 from ..realtime import hub
-from . import ai_prompts, llm, local_artifacts, storage, task_events
+from . import (
+    ai_prompts,
+    delivery_collections,
+    llm,
+    local_artifacts,
+    storage,
+    task_events,
+)
 
 log = logging.getLogger("uvicorn.error")
 
@@ -193,6 +201,13 @@ def _collect_files_sync(ws: str, task_id: str) -> list[dict]:
             if fn == "opencode.json" or len(got) >= _MAX_FILES:
                 continue
             fp = os.path.join(root, fn)
+            name = os.path.relpath(fp, ws).replace(os.sep, "/")
+            if len(name) > 256:  # Attachment.filename
+                continue
+            try:
+                delivery_collections.safe_path(name)
+            except HTTPException:
+                continue
             try:
                 size = os.path.getsize(fp)
             except OSError:
@@ -205,9 +220,9 @@ def _collect_files_sync(ws: str, task_id: str) -> list[dict]:
             except OSError:
                 continue
             ctype = mimetypes.guess_type(fn)[0] or "application/octet-stream"
-            key = f"agent/{task_id}/{uuid.uuid4().hex[:8]}-{fn}"
+            key = f"agent/{task_id}/v2/{uuid.uuid4().hex}"
             backend = storage.put(key, data, ctype)
-            got.append({"filename": fn, "content_type": ctype, "size": size,
+            got.append({"filename": name, "content_type": ctype, "size": size,
                         "storage_key": key, "backend": backend})
     return got
 

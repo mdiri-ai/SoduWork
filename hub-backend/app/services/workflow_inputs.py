@@ -10,7 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import automation_models as am
 from .. import models
-from . import file_io, plugin_packages, skills, storage, workflow_contracts
+from . import (
+    agent_outputs,
+    file_io,
+    plugin_packages,
+    skills,
+    storage,
+    workflow_contracts,
+)
 
 _DECISION_REASONS = {
     "ready", "missing_toolchain", "missing_credentials", "missing_input",
@@ -201,7 +208,7 @@ async def all_files(session: AsyncSession, task_id: str, *,
     ).order_by(*models.Attachment.chronological_order()))).scalars().all())
     excluded = {_logical_filename(name) for name in (exclude_names or set())}
     latest: dict[str, tuple[int, models.Attachment]] = {}
-    for index, row in enumerate(rows):
+    for index, row in enumerate(agent_outputs.current_rows(rows, task_id)):
         logical = _logical_filename(row.filename)
         basename = logical.rsplit("/", 1)[-1]
         if not logical or logical in excluded or basename in excluded:
