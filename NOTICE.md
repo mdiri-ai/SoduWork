@@ -1,6 +1,6 @@
 # Third-party notices
 
-[简体中文](NOTICE.zh-CN.md) · **English** · [Documentation](docs/README.md)
+[简体中文](NOTICE.zh-CN.md) · **English** · [Tiếng Việt](NOTICE.vi.md) · [Documentation](docs/README.md)
 
 The [MITNC-1.0 (MIT + NO CLAUDE) license](LICENSE) covers material MDiRi owns or has permission to license under these terms. The [previous MIT notice](third-party/licenses/soduwork-legacy-MIT.txt) applies only to material already distributed under MIT. Prior contributions retain their original terms unless the rights holders authorize a change.
 
