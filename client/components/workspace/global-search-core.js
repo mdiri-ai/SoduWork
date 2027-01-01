@@ -33,23 +33,45 @@
   function createCache({ scope, ttl = 5000, maxEntries = 48, clock = Date.now }) {
     let owner = scope(), revision = 0;
     const entries = new Map();
+    function touch(key, entry) {
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.value;
+    }
     function clear() { entries.clear(); owner = scope(); revision++; }
     function sync() { if (scope() !== owner) clear(); }
     function peek(key) {
       sync(); const entry = entries.get(key);
-      return entry && entry.expires > clock() ? entry.value : undefined;
+      if (!entry || entry.pending) return undefined;
+      if (entry.expires > clock()) return touch(key, entry);
+      entries.delete(key);
+      return undefined;
     }
     function load(key, loader) {
       sync(); const existing = entries.get(key);
       if (existing?.pending) return existing.pending;
-      if (existing?.expires > clock()) return Promise.resolve(existing.value);
+      if (existing?.expires > clock()) return Promise.resolve(touch(key, existing));
+      if (existing) entries.delete(key);
       const actor = owner, ticket = revision, entry = {};
       entries.set(key, entry);
-      while (entries.size > maxEntries) entries.delete(entries.keys().next().value);
-      entry.pending = Promise.resolve().then(loader).then(value => {
+      while (entries.size > Math.max(0, maxEntries)) {
+        // Prefer a completed entry over evicting a request another caller can join.
+        let victim = entries.keys().next().value;
+        for (const [candidate, value] of entries) {
+          if (value !== entry && !value.pending) { victim = candidate; break; }
+        }
+        entries.delete(victim);
+      }
+      function checkScope() {
         if (actor !== scope() || ticket !== revision) throw Error('STALE_SEARCH_SCOPE');
+      }
+      entry.pending = Promise.resolve().then(() => {
+        checkScope();
+        return loader();
+      }).then(value => {
+        checkScope();
         entry.value = value; entry.expires = clock() + ttl; entry.pending = null; return value;
-      }, error => { if (entries.get(key) === entry) entries.delete(key); throw error; });
+      }).catch(error => { if (entries.get(key) === entry) entries.delete(key); throw error; });
       return entry.pending;
     }
     return { peek, load, clear };
