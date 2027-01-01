@@ -9,6 +9,7 @@ function create() {
   const files = new Map();
   return async function page(file, options, guard = () => {}) {
     const stat = await fs.promises.stat(file);
+    guard();
     const version = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
     let cached = files.get(file);
     if (!cached || cached.version !== version) {
@@ -22,13 +23,20 @@ function create() {
     const items = [], input = fs.createReadStream(file, { start, highWaterMark: 64 * 1024 });
     function line(raw, nextByte) {
       let event;
-      try { event = JSON.parse(raw.toString('utf8')); } catch (_) { return true; }
-      const message = event.type === 'message' ? event.message : null;
+      try {
+        const bom = nextByte - raw.length <= 1 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
+        event = JSON.parse(raw.toString('utf8', bom ? 3 : 0));
+      } catch (_) { return true; }
+      const message = event?.type === 'message' ? event.message : null;
       if (!message || !['user', 'assistant'].includes(message.role)) return true;
-      if (index < offset) { index++; return true; }
+      if (index < offset) {
+        index++;
+        if (index % 128 === 0) checkpoint(index, nextByte);
+        return true;
+      }
       if (items.length >= limit) { more = true; return false; }
       const rawText = typeof message.content === 'string' ? message.content :
-        (Array.isArray(message.content) ? message.content : []).filter(block => block.type === 'text').map(block => String(block.text || '')).join('\n');
+        (Array.isArray(message.content) ? message.content : []).filter(block => block?.type === 'text').map(block => String(block.text || '')).join('\n');
       // Archives retain runtime input; public history must expose the same
       // user text as the live composer, including for relay acknowledgement.
       const text = message.role === 'user' ? connectorContext.strip(rawText) : rawText;
@@ -42,14 +50,17 @@ function create() {
       const timestamp = message.role === 'user' ? timed.sentAt : timed.completedAt;
       items.push({ id: String(event.id || index), role: message.role, text,
         timestamp: timestamp ? new Date(timestamp).toISOString() : '',
-        hasNonTextContent: Array.isArray(message.content) && message.content.some(block => block.type !== 'text') });
-      cached.points.set(index, nextByte);
+        hasNonTextContent: Array.isArray(message.content) && message.content.some(block => block?.type !== 'text') });
+      checkpoint(index, nextByte);
+      return true;
+    }
+    function checkpoint(position, nextByte) {
+      cached.points.set(position, nextByte);
       if (cached.points.size > 2048) {
         const keys = cached.points.keys(); let oldest = keys.next().value;
         if (oldest === 0) oldest = keys.next().value;
         cached.points.delete(oldest);
       }
-      return true;
     }
     try {
       outer: for await (const chunk of input) {
@@ -58,6 +69,8 @@ function create() {
         while ((end = chunk.indexOf(10, consumed)) >= 0) {
           const nextByte = byte + end + 1;
           let raw = chunk.subarray(consumed, end);
+          if (fragmentBytes + raw.length > 8 * 1024 * 1024)
+            throw Error('会话存档单行过大，请在原执行底座查看');
           if (fragments.length) {
             fragments.push(raw);
             raw = Buffer.concat(fragments, fragmentBytes + raw.length);
@@ -82,6 +95,7 @@ function create() {
     if ([current.dev, current.ino, current.size, current.mtimeMs, current.ctimeMs].join(':') !== version) {
       files.delete(file); throw Error('会话正在更新，请稍后重新读取');
     }
+    guard();
     return { items, nextOffset: more ? offset + items.length : null };
   };
 }
